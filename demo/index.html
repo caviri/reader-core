@@ -3004,6 +3004,7 @@
     let flickVx = 0;
     let flickVy = 0;
     let flickRaf = 0;
+    let swipeSettleRaf = 0;
 
     // Coalesced RAF visual scale + 140 ms sharp-render settle timer
     let isZooming = false;
@@ -3213,6 +3214,10 @@
       if (flickRaf) {
         cancelAnimationFrame(flickRaf);
         flickRaf = 0;
+      }
+      if (swipeSettleRaf) {
+        cancelAnimationFrame(swipeSettleRaf);
+        swipeSettleRaf = 0;
       }
       flickVx = 0;
       flickVy = 0;
@@ -4615,6 +4620,11 @@
       if (activeTouches.size !== 2) return false;
       cancelStripHold();
       cancelPageHold();
+      if (pageDrag && pageDrag.swipeAxis === 1) {
+        panX = pageDrag.ox;
+        panY = pageDrag.oy;
+        applyPageVisualInstant();
+      }
       stripDrag = null;
       pageDrag = null;
       stripStage.classList.remove("panning");
@@ -4788,7 +4798,58 @@
       enterPageFromBroadsheet(Number(leafEl.dataset.page));
     });
 
-    // Free 2D Drag-to-Pan + 2-Finger Pinch-to-Zoom + Touch Double-Tap Return + Long-Hold Hint in PAGE/SPREAD mode!
+    function animatePageSwipePan(targetX, targetY, durationMs = 150) {
+      if (swipeSettleRaf) {
+        cancelAnimationFrame(swipeSettleRaf);
+        swipeSettleRaf = 0;
+      }
+      const startX = panX;
+      const startY = panY;
+      if (Math.hypot(targetX - startX, targetY - startY) < 0.5) {
+        panX = targetX;
+        panY = targetY;
+        applyPageVisualInstant();
+        return;
+      }
+      const t0 = performance.now();
+      const step = (now) => {
+        if (mode !== "page") {
+          swipeSettleRaf = 0;
+          return;
+        }
+        const p = Math.min(1, (now - t0) / Math.max(1, durationMs));
+        const ease = 1 - Math.pow(1 - p, 3);
+        panX = startX + (targetX - startX) * ease;
+        panY = startY + (targetY - startY) * ease;
+        applyPageVisualInstant();
+        if (p < 1) {
+          swipeSettleRaf = requestAnimationFrame(step);
+        } else {
+          swipeSettleRaf = 0;
+          panX = targetX;
+          panY = targetY;
+          applyPageVisualInstant();
+        }
+      };
+      swipeSettleRaf = requestAnimationFrame(step);
+    }
+
+    function stepPageSpread(dir, fromSwipe = false) {
+      const curSp = getSpreadForPage(currentPage);
+      const targetSp = dir > 0 ? getNextSpread(curSp) : getPrevSpread(curSp);
+      if (targetSp.length === 0) return false;
+      stopMotion();
+      currentPage = targetSp[0];
+      panX = fromSwipe ? (dir > 0 ? 32 : -32) : 0;
+      panY = 0;
+      playSlideSound(dir);
+      updateUi();
+      renderSinglePage(true);
+      if (fromSwipe) animatePageSwipePan(0, 0, 145);
+      return true;
+    }
+
+    // Free 2D Drag-to-Pan + Touch Horizontal Swipe Page-Turn + 2-Finger Pinch-to-Zoom + Tap Return + Long-Hold Hint in PAGE/SPREAD mode!
     pageStage.addEventListener("pointerdown", (e) => {
       if (mode !== "page") return;
       if (e.pointerType === "touch") {
@@ -4804,6 +4865,12 @@
       }
       stopMotion();
       const moveThresh = e.pointerType === "touch" ? 8 : 5;
+      const stageW = pageStage.clientWidth || window.innerWidth;
+      const holderW = pageHolder.offsetWidth || 0;
+      const overflowX = Math.max(0, (holderW - stageW) * 0.5);
+      const atBaseZoom = pageZoom <= 1.02 || overflowX <= 4;
+      const atRightEdge = atBaseZoom || panX <= -overflowX + 12;
+      const atLeftEdge = atBaseZoom || panX >= overflowX - 12;
       const dragRec = {
         pointerId: e.pointerId,
         pointerType: e.pointerType || "mouse",
@@ -4816,6 +4883,12 @@
         lastT: performance.now(),
         ox: panX,
         oy: panY,
+        atBaseZoom,
+        atLeftEdge,
+        atRightEdge,
+        swipeAxis: 0, // 0 = undecided, 1 = tactile horizontal swipe, -1 = free 2D pan
+        instVxPxMs: 0,
+        hasMoveSample: false,
         clickedOnPage: Boolean(e.target instanceof Element && e.target.closest("#page-holder")),
         moved: false,
         longHeld: false,
@@ -4851,12 +4924,40 @@
       const stepY = e.clientY - pageDrag.lastY;
       pageDrag.vx = pageDrag.vx * 0.5 + (stepX / dt) * 16 * 0.5;
       pageDrag.vy = pageDrag.vy * 0.5 + (stepY / dt) * 16 * 0.5;
+      const sampleVxPxMs = stepX / dt;
+      pageDrag.instVxPxMs = pageDrag.hasMoveSample ? pageDrag.instVxPxMs * 0.4 + sampleVxPxMs * 0.6 : sampleVxPxMs;
+      pageDrag.hasMoveSample = true;
       pageDrag.lastX = e.clientX;
       pageDrag.lastY = e.clientY;
       pageDrag.lastT = now;
 
-      panX = pageDrag.ox + (e.clientX - pageDrag.startX);
-      panY = pageDrag.oy + (e.clientY - pageDrag.startY);
+      const dx = e.clientX - pageDrag.startX;
+      const dy = e.clientY - pageDrag.startY;
+      if (pageDrag.pointerType === "touch") {
+        const adx = Math.abs(dx);
+        const ady = Math.abs(dy);
+        if (pageDrag.swipeAxis === 0) {
+          const dir = dx < 0 ? 1 : -1;
+          const canSwipe = dir > 0 ? pageDrag.atRightEdge : pageDrag.atLeftEdge;
+          if (canSwipe && adx > ady * 1.35) {
+            pageDrag.swipeAxis = 1;
+          } else if (!pageDrag.atBaseZoom || ady >= adx) {
+            pageDrag.swipeAxis = -1;
+          }
+        }
+        if (pageDrag.swipeAxis === 1) {
+          const sp = getSpreadForPage(currentPage);
+          const hasNeighbor = dx < 0 ? getNextSpread(sp).length > 0 : getPrevSpread(sp).length > 0;
+          const resist = hasNeighbor ? 0.48 : 0.16;
+          panX = pageDrag.ox + dx * resist;
+          panY = pageDrag.oy;
+          applyPageVisualInstant();
+          return;
+        }
+      }
+
+      panX = pageDrag.ox + dx;
+      panY = pageDrag.oy + dy;
       applyPageVisualInstant();
     });
     const endPageDrag = (e) => {
@@ -4876,7 +4977,14 @@
       try {
         pageStage.releasePointerCapture(e.pointerId);
       } catch {}
-      if (e.type === "pointercancel") return;
+      if (e.type === "pointercancel") {
+        if (d.swipeAxis === 1) {
+          panX = d.ox;
+          panY = d.oy;
+          applyPageVisualInstant();
+        }
+        return;
+      }
       const now = performance.now();
       const heldMs = now - d.downAt;
       if (!d.moved) {
@@ -4899,6 +5007,32 @@
             return;
           }
           lastPageTap = { t: now, x: d.startX, y: d.startY };
+        }
+        return;
+      }
+      if (d.pointerType === "touch") {
+        const dx = e.clientX - d.startX;
+        const dy = e.clientY - d.startY;
+        const adx = Math.abs(dx);
+        const ady = Math.abs(dy);
+        const durMs = Math.max(1, heldMs);
+        const avgVx = dx / durMs;
+        const peakVx = Math.sign(d.instVxPxMs) === Math.sign(dx) ? d.instVxPxMs : 0;
+        const effVx = Math.abs(peakVx) > Math.abs(avgVx) ? peakVx : avgVx;
+        const horizDominant = adx > ady * 1.35;
+        const isLeftSwipe = dx <= -45 || (effVx <= -0.35 && adx >= 24);
+        const isRightSwipe = dx >= 45 || (effVx >= 0.35 && adx >= 24);
+        if (horizDominant && durMs < 600 && isLeftSwipe && d.atRightEdge) {
+          if (!stepPageSpread(1, true)) animatePageSwipePan(d.ox, d.oy, 150);
+          return;
+        }
+        if (horizDominant && durMs < 600 && isRightSwipe && d.atLeftEdge) {
+          if (!stepPageSpread(-1, true)) animatePageSwipePan(d.ox, d.oy, 150);
+          return;
+        }
+        if (d.swipeAxis === 1) {
+          animatePageSwipePan(d.ox, d.oy, 150);
+          return;
         }
       }
       if (d.moved && Math.hypot(d.vx, d.vy) > 1.2) {
@@ -5014,26 +5148,10 @@
     }
 
     btnPrev.addEventListener("click", () => {
-      const prevSp = getPrevSpread(getSpreadForPage(currentPage));
-      if (prevSp.length > 0) {
-        currentPage = prevSp[0];
-        panX = 0;
-        panY = 0;
-        playSlideSound(-1);
-        updateUi();
-        renderSinglePage(true);
-      }
+      stepPageSpread(-1);
     });
     btnNext.addEventListener("click", () => {
-      const nextSp = getNextSpread(getSpreadForPage(currentPage));
-      if (nextSp.length > 0) {
-        currentPage = nextSp[0];
-        panX = 0;
-        panY = 0;
-        playSlideSound(1);
-        updateUi();
-        renderSinglePage(true);
-      }
+      stepPageSpread(1);
     });
 
     btnZoomIn.addEventListener("click", () => zoomBy(1.24));
