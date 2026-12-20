@@ -1,0 +1,9 @@
+/target/
+/demo/pkg/
+*.ppm
+*.png
+!docs/*.png
+*.pdf
+!demo/samples/*.pdf
+.DS_Store
+Thumbs.db
