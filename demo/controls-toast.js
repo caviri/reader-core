@@ -26,8 +26,9 @@ const CONTROLS_COMBOS_STATIC = [
 
 const TOUCH_GESTURES = [
   { id: "pinch", keys: "PINCH", action: "ZOOM", accent: true },
+  { id: "swipe-page", keys: "SWIPE \u2190/\u2192", action: "PREV / NEXT PAGE", accent: true },
   { id: "drag", keys: "DRAG", action: "PAN" },
-  { id: "tap-open", keys: "TAP / DOUBLE-TAP", action: "OPEN · GRID" },
+  { id: "tap-open", keys: "TAP / DOUBLE-TAP", action: "OPEN \xB7 GRID" },
   { id: "hold-hint", keys: "HOLD", action: "HINT" }
 ];
 
