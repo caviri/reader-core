@@ -916,6 +916,9 @@ export class RemoteRangePdf {
     await Promise.all(Array.from({ length: Math.min(10, groups.length) }, worker));
 
     const bitmap = await createImageBitmap(canvas);
+    // Explicitly release temporary canvas backing store immediately (prevents iOS WebKit GPU OOM!)
+    canvas.width = 0;
+    canvas.height = 0;
     return { bitmap, bytes, tier: useAlt ? "Alternates" : "Tiled-350DPI" };
   }
 }

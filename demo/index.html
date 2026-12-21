@@ -6210,7 +6210,8 @@
       if (!rpdf || myDoc !== docGen) return;
       if (desiredEdge <= 512 && overviewCache.has(pageIdx)) return;
       const wantHi = desiredEdge > 1650;
-      const targetEdge = wantHi ? 4800 : Math.min(1650, Math.max(800, Math.round(desiredEdge)));
+      const maxEdge = IS_MOBILE_DEVICE ? 2400 : 4800;
+      const targetEdge = wantHi ? maxEdge : Math.min(1650, Math.max(800, Math.round(desiredEdge)));
       const cached = lruGet(pageIdx);
       if (cached && cached.edge >= targetEdge * 0.88) return;
       const active = streamPageInFlight.get(pageIdx);
@@ -6853,13 +6854,25 @@
         hideLoadingWheel();
         controlsToast.showOnce?.();
 
-        // 3) Background stream of the full PDF in 4-way parallel 4 MiB HTTP Range chunks
-        //    with live topbar progress (`Stop` on hover; stopping keeps viewport Range streaming alive!)
+        // 3) Background stream of the full PDF into WASM:
+        //    On mobile devices (iOS WebKit Jetsam / Android Chrome OOM limit ~700 MB), allocating
+        //    a >110 MB PDF buffer + duplicating it into WASM linear memory crashes the browser tab!
+        //    So on mobile we keep pure on-demand HTTP Range streaming active (~20 MB total RAM, 0 crashes!).
+        const totalBytes = info.fileSize;
+        const totalMb = Math.max(1, Math.round(totalBytes / 1048576));
+        const MAX_MOBILE_WASM_STREAM_BYTES = 110 * 1024 * 1024;
+        if (IS_MOBILE_DEVICE && totalBytes > MAX_MOBILE_WASM_STREAM_BYTES) {
+          updateBgStreamPill("", false, 0);
+          pushLog(
+            "STREAM",
+            `mobile low-RAM guard (${totalMb} MB > 110 MB): staying in pure on-demand HTTP Range mode (zero-crash)`,
+          );
+          return true;
+        }
+
         const bgController = new AbortController();
         activeBgStreamAbort = bgController;
         const signal = bgController.signal;
-        const totalBytes = info.fileSize;
-        const totalMb = Math.max(1, Math.round(totalBytes / 1048576));
         updateBgStreamPill(`Stream 0% · 0/${totalMb} MB`, true, 0);
 
         void (async () => {
