@@ -41,7 +41,10 @@ fn one_page(media: (u32, u32), resources: &str, content: &str, extra: Vec<Vec<u8
         stream("", content.as_bytes()),
     ];
     objects.extend(extra);
+    document(objects)
+}
 
+fn document(objects: Vec<Vec<u8>>) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::with_capacity(objects.len());
     for (i, body) in objects.iter().enumerate() {
@@ -412,6 +415,511 @@ fn fine_dashes_beside_an_image_keep_the_image() {
     let drawn = draw(&pdf, 400);
     assert_ne!(drawn.path, Some(RenderPath::FastVector));
     assert_near(drawn.at((40.0, 40.0), SQUARE), RED, "the image");
+}
+
+// Subdividing a segment, retracing an outline and splitting a content stream
+// are useful controls: they exercise different code paths for the same ink.
+#[test]
+fn subdividing_an_edge_preserves_paint_order() {
+    let draw_square = |edge: &str| {
+        let ops = format!(
+            "1 0 0 rg 20 20 m {edge} 180 20 l 180 180 l 20 180 l f
+             0 0 1 rg 50 50 100 100 re f"
+        );
+        draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200)
+    };
+    let short = draw_square("");
+    let long = draw_square(&"100 20 l\n".repeat(40_000));
+    assert_eq!(long.path, Some(RenderPath::FastVector));
+    for image in [short, long] {
+        assert_near(image.at((30., 30.), SQUARE), RED, "first paint");
+        assert_near(image.at((90., 90.), SQUARE), BLUE, "overprint");
+        assert_near(image.at((10., 10.), SQUARE), WHITE, "outside");
+    }
+}
+
+#[test]
+fn winding_is_evaluated_before_averaging_coverage() {
+    // Repeating this contour leaves a quarter of a pixel of ink for nonzero
+    // winding. An even number of copies leaves none for the even-odd rule.
+    let contours = "10 99.125 180 .25 re\n".repeat(40_000);
+    for (op, gray) in [("f", 191), ("f*", 255)] {
+        let content = format!("{contours} {op}");
+        let drawn = draw(&one_page(SQUARE, "<< >>", &content, vec![]), 200);
+        assert_eq!(drawn.path, Some(RenderPath::FastVector));
+        assert_near(drawn.at((80., 99.), SQUARE), [gray; 3], op);
+        assert_near(drawn.at((80., 98.), SQUARE), WHITE, "adjacent row");
+    }
+}
+
+#[test]
+fn dense_and_short_streams_agree_on_strokes_and_graphics_state() {
+    let content = "q 1 0 0 1 20 20 cm 0 0 130 140 re W n
+        0 0 1 RG 12 w [20 20] 5 d 0 40 m 0 40 80 40 v 160 40 160 40 y S
+        [] 0 d 1 J 1 0 0 RG 20 w 50 100 m 50 100 l S
+        2 J 90 100 m 90 100 l S Q 0 .6 0 rg 155 150 30 30 re f";
+    let plain = draw(&one_page(SQUARE, "<< >>", content, vec![]), 200);
+    let padded = format!("{}{content}", "% empty\n".repeat(4 * 1024 * 1024));
+    let dense = draw(&one_page(SQUARE, "<< >>", &padded, vec![]), 200);
+    for image in [&plain, &dense] {
+        assert_near(image.at((27., 60.), SQUARE), BLUE, "dash");
+        assert_near(image.at((45., 60.), SQUARE), WHITE, "gap");
+        assert_near(image.at((151., 60.), SQUARE), WHITE, "clip");
+        assert_near(image.at((170., 165.), SQUARE), GREEN, "restored state");
+    }
+    for image in [&plain, &dense] {
+        assert_near(image.at((70., 120.), SQUARE), RED, "round cap");
+        assert_near(image.at((110., 120.), SQUARE), WHITE, "square cap");
+    }
+}
+
+#[test]
+fn only_round_caps_paint_zero_length_contours() {
+    let data = "1 0 0 RG 12 w 2 J
+        20 60 m 20 60 l 60 60 m 110 60 l 140 60 m 140 60 l S
+        1 J 20 110 m h 60 110 m 60 110 60 110 60 110 c
+        110 110 m 110 110 l 110 110 l 150 110 m S";
+    let drawn = draw(&one_page(SQUARE, "<< >>", data, vec![]), 400);
+    for p in [(20., 60.), (140., 60.), (150., 110.)] {
+        assert_near(drawn.at(p, SQUARE), WHITE, "empty contour");
+    }
+    for p in [(56., 60.), (20., 110.), (60., 110.), (110., 110.)] {
+        assert_near(drawn.at(p, SQUARE), RED, "visible cap");
+    }
+}
+
+#[test]
+fn a_clip_takes_effect_after_the_current_paint() {
+    for op in ["W S", "W* s", "W B"] {
+        let data = format!(
+            "q 0 0 1 RG 12 w 40 40 100 100 re {op}
+             1 0 0 rg 0 0 200 200 re f Q 0 .6 0 rg 165 10 20 20 re f"
+        );
+        let drawn = draw(&one_page(SQUARE, "<< >>", &data, vec![]), 200);
+        assert_near(drawn.at((38., 80.), SQUARE), BLUE, "outside half of stroke");
+        assert_near(drawn.at((45., 80.), SQUARE), RED, "inside clip");
+        assert_near(drawn.at((25., 80.), SQUARE), WHITE, "outside clip");
+        assert_near(drawn.at((175., 20.), SQUARE), GREEN, "restored clip");
+    }
+}
+
+#[test]
+fn an_invisible_layer_stays_invisible_after_a_long_path() {
+    let ops = format!(
+        "{} f /OC /Hidden BDC 1 0 0 rg 20 20 120 120 re f EMC
+         0 0 1 rg 155 40 15 100 re f",
+        "1 1 2 2 re\n".repeat(10_001)
+    );
+    let pdf = document(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties
+             << /OCGs [5 0 R] /D << /BaseState /ON /OFF [5 0 R] >> >> >>"
+            .to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R
+             /Resources << /Properties << /Hidden 5 0 R >> >> >>"
+            .to_vec(),
+        stream("", ops.as_bytes()),
+        b"<< /Type /OCG /Name (Corrections) >>".to_vec(),
+    ]);
+    let drawn = draw(&pdf, 400);
+    assert_near(drawn.at((80., 90.), SQUARE), WHITE, "hidden layer");
+    assert_near(drawn.at((160., 90.), SQUARE), BLUE, "after the layer");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_extracted(data: &[u8], name: &str) -> Raster {
+    let path = std::env::temp_dir().join(format!("reader-{name}-{}.pdf", std::process::id()));
+    std::fs::write(&path, data).unwrap();
+    let mut stream = reader_core::StreamingPdf::open(&path).unwrap();
+    let result = stream.render_fit(0, 400);
+    drop(stream);
+    std::fs::remove_file(path).unwrap();
+    result.unwrap()
+}
+
+#[test]
+fn inherited_layer_definitions_apply_at_every_scale() {
+    let pdf = document(vec![
+        b"<< /Type /Catalog /Pages 3 0 R /OCProperties
+             << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>"
+            .to_vec(),
+        stream(
+            "",
+            b"/OC /Note BDC 1 0 0 rg 0 0 150 200 re f EMC
+                     0 0 1 rg 150 0 50 200 re f",
+        ),
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 200 200]
+             /Resources << /Properties << /Note 5 0 R >> >> >>"
+            .to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /Contents 2 0 R >>".to_vec(),
+        b"<< /Type /OCG /Name (Annotations) >>".to_vec(),
+    ]);
+    for side in [100, 400, 800] {
+        let drawn = draw(&pdf, side);
+        assert_near(drawn.at((80., 90.), SQUARE), WHITE, "hidden correction");
+        assert_near(drawn.at((180., 90.), SQUARE), BLUE, "page contents");
+        #[cfg(not(target_arch = "wasm32"))]
+        if side == 400 {
+            assert!(draw_extracted(&pdf, "inherited").rgba == drawn.raster.rgba);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn extracting_one_page_preserves_the_catalogs_layer_defaults() {
+    // Source object 2 is an ordinary resource. Only the newly assembled
+    // document uses that number for the page tree.
+    let pdf = document(vec![
+        b"<< /Type /Catalog /Pages 3 0 R /OCPr#6Fperties 7 0 R >>".to_vec(),
+        b"<< /Type /OCG /Name (Labels) >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 200 200] >>".to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /Contents 5 0 R
+             /Resources << /Properties << /Labels 2 0 R /Notes 6 0 R /Both 10 0 R >> >> >>"
+            .to_vec(),
+        stream(
+            "",
+            b"/OC /Labels BDC 0 0 1 rg 10 20 40 160 re f EMC
+                     /OC /Notes BDC 1 0 0 rg 80 20 40 160 re f EMC
+                     /OC /Both BDC 0 1 0 rg 150 20 40 160 re f EMC",
+        ),
+        b"<< /Type /OCG /Name (Notes) >>".to_vec(),
+        b"<< /OCGs [2 0 R 6 0 R 11 0 R] /D 8 0 R >>".to_vec(),
+        b"<< /BaseState 12 0 R /ON 9 0 R >>".to_vec(),
+        b"[2 0 R]".to_vec(),
+        b"<< /Type /OCMD /OCGs [2 0 R 6 0 R] /P /AllOn >>".to_vec(),
+        b"<< /Type /OCG /Name (Unused on this page) >>".to_vec(),
+        b"/O#46F".to_vec(),
+    ]);
+    let expected = draw(&pdf, 400);
+    assert_near(expected.at((30., 80.), SQUARE), BLUE, "visible labels");
+    assert_near(expected.at((100., 80.), SQUARE), WHITE, "hidden notes");
+    assert_near(expected.at((170., 80.), SQUARE), WHITE, "membership policy");
+    assert!(draw_extracted(&pdf, "layers").rgba == expected.raster.rgba);
+}
+
+#[test]
+fn mixed_content_streams_carry_operands_paths_and_cancellation() {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    // Stored DEFLATE blocks force a streaming read without an enormous
+    // test file. Split a number at a window edge and an operand list and
+    // a contour across streams. A late image requires a full retry.
+    let mut data = vec![b' '; 3 * 256 * 1024 - 1];
+    data.extend_from_slice(b"40.5 40 l 140 140 l 40 140 l");
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::none());
+    encoder.write_all(&data).unwrap();
+    let compressed = encoder.finish().unwrap();
+    for (filter, with_image) in [
+        ("/Filter [/FlateDecode]", false),
+        ("/Filter [/FlateDecode] /DecodeParms [null]", false),
+        (
+            "/Filter /FlateDecode /DecodeParms << /Predictor 1 >>",
+            false,
+        ),
+        ("/Filter /FlateDecode /DecodeParms << >>", true),
+    ] {
+        let mut last = String::from("h f Q 0 .6 0 rg 155 115 20 20 re f");
+        if with_image {
+            last.push_str(" q 20 0 0 20 155 50 cm /Im Do Q");
+        }
+        let pdf = document(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200]
+                 /Resources << /XObject << /Im 8 0 R >> >>
+                 /Contents [4 0 R 5 0 R 6 0 R 7 0 R] >>"
+                .to_vec(),
+            stream("", b"q 0 0"),
+            stream("", b"1 rg 40 40 m"),
+            stream(filter, &compressed),
+            stream("", last.as_bytes()),
+            red_image(),
+        ]);
+        let drawn = draw(&pdf, 400);
+        assert_eq!(
+            drawn.path == Some(RenderPath::MassiveFlate),
+            !with_image,
+            "{filter}"
+        );
+        assert_near(drawn.at((70., 110.), SQUARE), BLUE, "open contour");
+        assert_near(drawn.at((160., 120.), SQUARE), GREEN, "restored fill");
+        assert_near(
+            drawn.at((160., 60.), SQUARE),
+            if with_image { RED } else { WHITE },
+            "late image",
+        );
+    }
+}
+
+#[test]
+fn harmless_state_changes_do_not_erase_tiny_labels() {
+    use std::fmt::Write;
+    let render = |size: &str, scale: &str, gap: &str| {
+        let mut content = format!("BT /Map {size} Tf ET\n");
+        for y in 0..18 {
+            for x in 0..72 {
+                let (u, v) = (60.01 + x as f64 / 18., 60.01 + y as f64 / 18.);
+                writeln!(content, "BT {scale} 0 0 {scale} {u} {v} Tm (M) Tj ET {gap}").unwrap();
+            }
+        }
+        // Cover just the middle of the text run. The next label is clipped
+        // out and must stay invisible when Q restores the outer clip.
+        content.push_str(
+            "1 0 0 rg 61 60 2 1 re f q 1 1 1 1 re W n
+            0 g BT /Map .45 Tf 61 60 Td (M) Tj ET Q",
+        );
+        draw(
+            &one_page(
+                SQUARE,
+                "<< /Font << /Map 5 0 R >> >>",
+                &content,
+                vec![b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()],
+            ),
+            200,
+        )
+    };
+    let baseline = render(".05", "1", "");
+    assert!(baseline.at((60., 60.), SQUARE)[0] < 225);
+    assert_eq!(baseline.at((61., 60.), SQUARE), RED);
+    for gap in ["1 w", "0 g", "q Q", "0 0 m n"] {
+        let other = render("5", ".01", gap);
+        assert!(baseline.raster.rgba == other.raster.rgba, "{gap}");
+    }
+}
+
+#[test]
+fn cached_label_ink_matches_interpreted_text_with_explicit_spacing() {
+    use std::fmt::Write;
+    let render = |show: &str| {
+        let mut content = String::from("0 w 0 0 m 200 0 l S 0 0 1 rg BT /Map .38 Tf ET\n");
+        for i in 0..150 {
+            writeln!(content, "BT 1 .12 -.15 1 80.1 {i}.4 Tm {show} ET").unwrap();
+        }
+        draw(
+            &one_page(
+                SQUARE,
+                "<< /Font << /Map 5 0 R >> >>",
+                &content,
+                vec![b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica
+                          /Encoding /WinAnsiEncoding >>"
+                    .to_vec()],
+            ),
+            200,
+        )
+    };
+    let cached = render("[(AB) <4358> (YZAB)] TJ");
+    let direct = render("[(AB) 0 (CXYZAB)] TJ");
+    assert_eq!(cached.path, Some(RenderPath::FastVector));
+    assert!(cached.at((80., 80.), SQUARE)[0] < 253, "small text has ink");
+    for (a, b) in cached.raster.rgba.iter().zip(&direct.raster.rgba) {
+        assert!(a.abs_diff(*b) <= 1, "glyph metrics changed coverage");
+    }
+}
+
+#[test]
+fn a_state_with_a_dash_is_not_reduced_to_its_line_width() {
+    let pdf = one_page(
+        SQUARE,
+        "<< /ExtGState << /Style 5 0 R >> >>",
+        &format!(
+            "{} f /Style gs 1 0 0 RG 20 90 m 180 90 l S",
+            "1 1 2 2 re\n".repeat(10_001)
+        ),
+        vec![b"<< /Type /ExtGState /D [[20 20] 0] /LW 8 /LC 1 >>".to_vec()],
+    );
+    let drawn = draw(&pdf, 400);
+    assert_near(drawn.at((30., 90.), SQUARE), RED, "on");
+    assert_near(drawn.at((50., 90.), SQUARE), WHITE, "gap from gs");
+    assert_near(drawn.at((18., 90.), SQUARE), RED, "cap from gs");
+}
+
+#[test]
+fn a_stroke_is_the_union_of_its_contours() {
+    use std::fmt::Write;
+    // Each family of lines covers 1/4 of the area. Their intersection
+    // counts once, so (3/4)^2 of each interior pixel stays white.
+    let mut lattice = String::new();
+    for i in 0..400 {
+        let p = 50.125 + f64::from(i) * 0.25;
+        writeln!(lattice, "{p} 50 m {p} 150 l 150 {p} m 50 {p} l").unwrap();
+    }
+    for repeats in [1, 2, 32] {
+        let ops = format!(
+            "q 40 60 160 100 re W n .0625 w 0 0 1 RG {} S Q
+             1 0 0 rg 90 90 20 20 re f",
+            lattice.repeat(repeats)
+        );
+        let drawn = draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200);
+        assert_near(drawn.at((130., 120.), SQUARE), [143, 143, 255], "crossing");
+        assert_near(drawn.at((70., 52.), SQUARE), WHITE, "clip");
+        assert_near(drawn.at((100., 100.), SQUARE), RED, "later fill");
+    }
+}
+
+#[test]
+fn a_local_stroke_mask_follows_the_pen_transform_and_clip() {
+    // Both lines cross x = 78.5 in device space. The transformed width
+    // is 1/4 pixel, even when the second line runs in reverse.
+    let ops = "q 70 60 20 15 re W n 0 1 -.5 .25 80 50 cm
+        .5 w 0 3 m 40 3 l 40 3 m 0 3 l S Q
+        1 0 0 rg 77 80 4 4 re f";
+    let drawn = draw(&one_page(SQUARE, "<< >>", ops, vec![]), 200);
+    assert_near(drawn.at((78., 67.), SQUARE), [191; 3], "retraced stroke");
+    assert_near(drawn.at((79., 67.), SQUARE), WHITE, "beside the stroke");
+    assert_near(drawn.at((78., 55.), SQUARE), WHITE, "outside the clip");
+    assert_near(drawn.at((78., 82.), SQUARE), RED, "later unmasked fill");
+}
+
+#[test]
+fn a_positive_width_keeps_its_coverage_after_scaling() {
+    // A quarter-pixel stroke through a pixel centre is one quarter ink.
+    // Setting the width before a transform or restoring the default cap
+    // must not turn it into a zero-width device hairline.
+    for program in [
+        ".25 w 20 50.5 m 180 50.5 l S",
+        "1 J 0 J .25 w 20 50.5 m 180 50.5 l S",
+        "1 w .25 0 0 .25 0 0 cm 80 202 m 720 202 l S",
+        ".25 0 0 .25 0 0 cm 80 202 m 720 202 l S",
+        ".25 w q 3 w Q 20 50.5 m 180 50.5 l S",
+    ] {
+        let drawn = draw(&one_page(SQUARE, "<< >>", program, vec![]), 200);
+        assert_near(drawn.at((90., 50.), SQUARE), [191; 3], program);
+    }
+}
+
+#[test]
+fn dash_visibility_depends_on_the_transform_at_stroke_time() {
+    for style in ["[1 1] 0 d", "[1 1] 0 % offset\n d", "[1 1] 0 d q [] 0 d Q"] {
+        let ops = format!("{style} .1 0 0 .1 0 0 cm 20 w 100 300 m 1800 300 l S");
+        let drawn = draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200);
+        assert_eq!(drawn.path, Some(RenderPath::FastVector), "{style}");
+        assert_near(drawn.at((90., 30.), SQUARE), [128; 3], "half ink");
+    }
+}
+
+#[test]
+fn device_hairlines_are_invariant_under_anisotropic_scaling() {
+    // Both pairs have exactly the same geometry and dash lengths in pixels.
+    let program = "0 w q 20 0 0 1 10 0 cm 0 40 m 8 40 l S
+        [.5 .5] 0 d 0 120 m 8 120 l S Q
+        10 80 m 170 80 l S [10 10] 0 d 10 160 m 170 160 l S";
+    let drawn = draw(&one_page(SQUARE, "<< >>", program, vec![]), 200);
+    for x in 10..170 {
+        let at = |y| drawn.at((x as f64, y as f64), SQUARE)[0];
+        assert!(at(40) < 200, "visible solid hairline");
+        assert!(at(40).abs_diff(at(80)) < 3);
+        assert!(at(120).abs_diff(at(160)) < 3);
+    }
+    assert!(drawn.at((12., 120.), SQUARE)[0] < 200);
+    assert_near(drawn.at((24., 120.), SQUARE), WHITE, "hairline gap");
+}
+
+#[test]
+fn zero_length_dashes_keep_the_cap_of_the_underlying_stroke() {
+    let program = "8 w 2 J [0 14] 0 d 10 30 m 180 30 l S
+        [0 .125] 0 d 10 60 m 180 60 l S
+        [0 10 5 15] 0 d 10 90 m 180 90 l S
+        1 J [0 14] 0 d 10 120 m 180 120 l S";
+    let drawn = draw(&one_page(SQUARE, "<< >>", program, vec![]), 400);
+    // ISO 32000-1 8.5.3.2 distinguishes dashes on an oriented path
+    // from an entire subpath that degenerates to a point.
+    for p in [(24., 30.), (70., 60.), (10., 90.), (40., 90.)] {
+        assert_near(drawn.at(p, SQUARE), [0; 3], "zero-length square dash");
+    }
+    assert_near(drawn.at((31., 30.), SQUARE), WHITE, "gap");
+    assert_near(drawn.at((22., 90.), SQUARE), [0; 3], "positive dash");
+    assert_near(drawn.at((24., 120.), SQUARE), [0; 3], "round dash");
+}
+
+#[test]
+fn repeated_fractional_coverage_leaves_the_page_opaque() {
+    use std::fmt::Write;
+    let mut ops = String::from("0 .55 .8 RG 5.3 w\n");
+    for i in 0..40 {
+        let (y0, y1) = (40. + 0.117 * i as f64, 110. - 0.02 * i as f64);
+        writeln!(ops, "[.{} .456] 0 d 10 {y0} m 168 {y1} l S", i * 13 + 1).unwrap();
+    }
+    let drawn = draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200);
+    let min_alpha = drawn.raster.rgba.chunks_exact(4).map(|p| p[3]).min();
+    assert_eq!(min_alpha, Some(255));
+}
+
+#[test]
+fn fine_dashes_include_cap_coverage_in_the_gap() {
+    let ops = "8 w [.05 .05 .05] 0 d
+        0 J 10 30 m 190 30 l S 1 J 10 90 m 190 90 l S 2 J 10 150 m 190 150 l S";
+    let drawn = draw(&one_page(SQUARE, "<< >>", ops, vec![]), 400);
+    assert_near(drawn.at((90., 30.), SQUARE), [128; 3], "butt caps");
+    assert_near(drawn.at((90., 90.), SQUARE), [0; 3], "round caps");
+    assert_near(drawn.at((90., 150.), SQUARE), [0; 3], "square caps");
+}
+
+#[test]
+fn intersected_clips_reveal_earlier_fills_and_restore_the_outer_clip() {
+    use std::fmt::Write;
+    let mut content = String::from("q 10 10 150 180 re W n q 1 0 0 rg 0 0 200 200 re f\n");
+    for margin in 20..60 {
+        let size = 200 - 2 * margin;
+        let rgb = if margin < 40 { "0 0 1" } else { "0 .6 0" };
+        writeln!(
+            content,
+            "{margin} {margin} {size} {size} re W* n {rgb} rg
+             200 0 m 200 200 l 0 200 l 0 0 l h f"
+        )
+        .unwrap();
+    }
+    content.push_str("Q 1 0 0 rg 140 105 60 14 re f Q 0 .6 0 rg 178 175 10 10 re f");
+    let drawn = draw(&one_page(SQUARE, "<< >>", &content, vec![]), 200);
+    assert_eq!(drawn.path, Some(RenderPath::FastVector));
+    for (p, color) in [
+        ((15., 95.), RED),
+        ((30., 95.), BLUE),
+        ((55., 95.), GREEN),
+        ((150., 110.), RED),
+        ((170., 110.), WHITE),
+        ((180., 180.), GREEN),
+    ] {
+        assert_near(drawn.at(p, SQUARE), color, "cumulative clip");
+    }
+}
+
+#[test]
+fn subsequent_marks_use_the_surviving_clip_until_restore() {
+    let content = format!(
+        "q 15 20 165 160 re W n q {} 0 0 1 rg 0 95 200 20 re f
+         Q 1 0 0 rg 0 50 200 10 re f Q 0 .6 0 rg 182 12 10 10 re f",
+        "45 30 95 130 re 70 70 40 60 re W* n\n".repeat(64)
+    );
+    let drawn = draw(&one_page(SQUARE, "<< >>", &content, vec![]), 200);
+    for (p, color) in [
+        ((22., 100.), WHITE),
+        ((50., 100.), BLUE),
+        ((90., 100.), WHITE),
+        ((22., 55.), RED),
+        ((5., 55.), WHITE),
+        ((185., 15.), GREEN),
+    ] {
+        assert_near(drawn.at(p, SQUARE), color, "surviving clip");
+    }
+}
+
+#[test]
+fn signed_rectangles_cancel_and_count_all_four_edges() {
+    let rects = "12 20 120 8 re 132 20 -120 8 re\n".repeat(5_001);
+    let ops = format!(
+        "0 0 1 rg 0 0 200 200 re f 1 0 0 rg {rects} f
+        {} f",
+        "10 99.125 180 .25 re\n".repeat(10_001)
+    );
+    let drawn = draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200);
+    assert_near(drawn.at((50., 24.), SQUARE), BLUE, "opposite directions");
+    assert_near(
+        drawn.at((80., 99.), SQUARE),
+        [64, 0, 191],
+        "quarter coverage",
+    );
 }
 
 // ---------------------------------------------------------------------------
