@@ -553,9 +553,6 @@ body:not(.on-cover) .ct-toast {
   background: rgba(8, 8, 8, 0.22);
   backdrop-filter: none;
 }
-body:not(.on-cover) .ct-toast.is-live-preview {
-  background: rgba(8, 8, 8, 0.05);
-}
 .ct-toast *, .ct-toast *::before, .ct-toast *::after { box-sizing: border-box; }
 
 .ct-card {
@@ -572,7 +569,7 @@ body:not(.on-cover) .ct-toast.is-live-preview {
   background: var(--_bg);
   padding: 26px 32px 22px;
   transform: scale(0.96);
-  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease, background 150ms ease;
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
   clip-path: polygon(
     0.4% 1.2%, 24% 0.3%, 53% 0.9%, 81% 0.4%, 99.5% 1.3%,
     99.8% 36%, 99.3% 72%, 99.7% 98.6%,
@@ -580,13 +577,6 @@ body:not(.on-cover) .ct-toast.is-live-preview {
     0.1% 63%, 0.6% 28%
   );
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.68);
-}
-body:not(.on-cover) .ct-card {
-  background: color-mix(in srgb, var(--_bg) 82%, transparent);
-}
-body:not(.on-cover) .ct-toast.is-live-preview .ct-card {
-  opacity: 0.66;
-  background: color-mix(in srgb, var(--_bg) 68%, transparent);
 }
 .ct-card::-webkit-scrollbar { width: 6px; }
 .ct-card::-webkit-scrollbar-track { background: transparent; }
