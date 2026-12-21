@@ -40,6 +40,12 @@ jobs:
             -o demo/samples/whole-earth-1968-ultimate.pdf
           ls -lh demo/samples/whole-earth-1968-ultimate.pdf
 
+      - name: Build viewport-first streaming tiers (512px thumbs, 1440px med, 350 DPI hi, OCR)
+        run: |
+          python3 -m pip install --quiet pymupdf pillow
+          python3 demo/scripts/prepare_stream_tiers.py demo/samples/whole-earth-1968-ultimate.pdf demo/samples/wec68-stream
+          du -sh demo/samples/wec68-stream
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 

@@ -1612,12 +1612,88 @@
 
     .ink-btn.is-downloading {
       border-color: var(--accent);
-      color: var(--accent);
+      color: var(--ink);
+      background: linear-gradient(
+        90deg,
+        rgba(196, 35, 35, 0.34) 0%,
+        rgba(196, 35, 35, 0.34) var(--stream-pct, 0%),
+        transparent var(--stream-pct, 0%),
+        transparent 100%
+      );
     }
 
     .ink-btn.is-downloading:hover {
       background: var(--accent);
       color: var(--paper);
+    }
+
+    .cover-add-wrap {
+      position: relative;
+      display: inline-flex;
+    }
+
+    .cover-add-btn {
+      min-width: 46px;
+      font-size: 20px;
+      line-height: 1;
+      padding: 6px 14px;
+    }
+
+    .cover-add-menu {
+      position: absolute;
+      top: calc(100% + 10px);
+      right: 0;
+      min-width: 280px;
+      padding: 10px;
+      background: var(--bg);
+      border: 2px solid var(--ink);
+      border-radius: 18px 220px 20px 210px / 200px 18px 210px 16px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 80;
+      text-align: left;
+    }
+
+    .cover-add-menu.open {
+      display: flex;
+    }
+
+    .cover-add-divider {
+      height: 1px;
+      background: var(--ink);
+      opacity: 0.2;
+      margin: 2px 0;
+    }
+
+    .cover-url-label {
+      font: 700 10px/1.2 "Courier New", Courier, ui-monospace, monospace;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .cover-url-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .cover-url-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 7px 9px;
+      background: transparent;
+      color: var(--ink);
+      border: 1.5px solid var(--ink);
+      border-radius: 8px;
+      font: 600 12px/1.2 "Courier New", Courier, ui-monospace, monospace;
+      outline: none;
+    }
+
+    .cover-url-input:focus {
+      border-color: var(--accent);
     }
 
     .archivist-glove[data-state="turn-right-press"] svg {
@@ -2050,7 +2126,18 @@
             <div class="cover-actions">
               <button id="btn-stream-wec" class="ink-btn" data-sample="whole-earth">Stream Whole Earth</button>
               <button id="btn-download-wec" class="ink-btn" data-download-sample="whole-earth">Download Whole Earth</button>
-              <label class="ink-btn accent-btn" for="file-input">+ Drop PDF</label>
+              <div class="cover-add-wrap">
+                <button id="btn-cover-add" class="ink-btn accent-btn cover-add-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Open local PDF or paste URL to stream">+</button>
+                <div id="cover-add-menu" class="cover-add-menu" role="menu">
+                  <label id="btn-cover-open-local" class="ink-btn" for="file-input" style="width:100%;justify-content:center;">Load Local PDF</label>
+                  <div class="cover-add-divider"></div>
+                  <div class="cover-url-label">Paste PDF URL to stream</div>
+                  <form id="cover-url-form" class="cover-url-row">
+                    <input id="cover-url-input" class="cover-url-input" type="url" placeholder="https://.../book.pdf" autocomplete="off" spellcheck="false" />
+                    <button class="ink-btn accent-btn" type="submit">Go</button>
+                  </form>
+                </div>
+              </div>
             </div>
             <div class="cover-credit">
               Specimen: Whole Earth Catalog (Fall 1968, 68p &middot; Linearized + OCG + 1024px Tiled + /Alternates + /Thumb + OCR)
@@ -2174,7 +2261,7 @@
     const SAMPLES = {
       "whole-earth": {
         url: "./samples/whole-earth-1968-ultimate.pdf",
-        rangesUrl: "./samples/whole-earth-1968-ultimate.ranges.json",
+        streamManifestUrl: "./samples/wec68-stream/manifest.json",
         releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
         downloadName: "Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
         label: "Whole Earth 1968",
@@ -3505,6 +3592,8 @@
     let docOverviewEdge = 160;
     let docHasEmbeddedThumbs = false;
     let docStreamingPending = false;
+    let docStreamManifest = null;
+    const streamPageInFlight = new Map(); // pageIdx -> { edge, controller }
     let activeBgStreamAbort = null;
     let embedThumbHydrating = false;
     let warmIdleHandle = 0;
@@ -5376,6 +5465,11 @@
         }
       }
 
+      if (docStreamingPending && docStreamManifest) {
+        streamViewportPageTier(pageIdx, desiredPx, myDoc);
+        return;
+      }
+
       const spNow = mode === "page" ? getSpreadForPage(currentPage) : [];
       const currentDrawn =
         mode !== "page"
@@ -6043,13 +6137,85 @@
       else renderSinglePage(true);
     }
 
+    function cancelStreamPageFetches() {
+      for (const rec of streamPageInFlight.values()) {
+        try { rec.controller.abort(); } catch {}
+      }
+      streamPageInFlight.clear();
+    }
+
+    /**
+     * Viewport-first, zoom-adaptive on-demand page streaming:
+     * Fetches ONLY the exact page(s) currently visible in the viewport at the exact tier needed:
+     *   - <= 512 px   : already painted from `thumbs.bin` (0 ms!)
+     *   - 513..1440px : streams `med/pNN.jpg` (~327 KB, ~80 ms!)
+     *   - > 1440 px   : streams `hi/pNN.jpg` (~3.4 MB, full 350 DPI, ~250 ms!)
+     */
+    function streamViewportPageTier(pageIdx, desiredEdge, myDoc) {
+      const m = docStreamManifest;
+      if (!m || myDoc !== docGen) return;
+      if (desiredEdge <= 512) return;
+      const wantHi = desiredEdge > (m.medMaxEdge || 1440) * 1.05;
+      const targetEdge = wantHi ? (m.hiMaxEdge || 4863) : (m.medMaxEdge || 1440);
+      const cached = lruGet(pageIdx);
+      if (cached && cached.edge >= targetEdge * 0.92) return;
+      const active = streamPageInFlight.get(pageIdx);
+      if (active && active.edge >= targetEdge) return;
+      if (active) {
+        try { active.controller.abort(); } catch {}
+        streamPageInFlight.delete(pageIdx);
+      }
+      const tpl = wantHi ? m.hiUrlTemplate : m.medUrlTemplate;
+      if (!tpl) return;
+      const url = tpl.replace("{page2}", String(pageIdx).padStart(2, "0"));
+      const controller = new AbortController();
+      streamPageInFlight.set(pageIdx, { edge: targetEdge, controller });
+      const tierTag = wantHi ? "350 DPI" : "1440px";
+      pushLog("VIEW", `streaming p${pageIdx + 1} (${tierTag}) on-demand for viewport`);
+      fetch(url, { signal: controller.signal })
+        .then(async (resp) => {
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const blob = await resp.blob();
+          const bitmap = await createImageBitmap(blob);
+          if (myDoc !== docGen || controller.signal.aborted) {
+            bitmap.close();
+            return;
+          }
+          const edge = Math.max(bitmap.width, bitmap.height);
+          const stored = lruSet(pageIdx, { edge, bitmap }, docFingerprint, myDoc);
+          const leaf = stripLeaves.get(pageIdx);
+          if (leaf && (mode === "strip" || mode === "grid")) {
+            paintEntryAtomically(leaf.canvas, stored, leaf);
+          }
+          if (mode === "page") {
+            const sp = getSpreadForPage(currentPage);
+            if (sp[0] === pageIdx) {
+              pagePaintState.page = pageIdx;
+              paintEntryAtomically(pageCanvas, stored, pagePaintState);
+            } else if (sp.length === 2 && sp[1] === pageIdx) {
+              pagePaintStateRight.page = pageIdx;
+              paintEntryAtomically(pageCanvasRight, stored, pagePaintStateRight);
+            }
+          }
+          pushLog("VIEW", `p${pageIdx + 1} sharpened to ${bitmap.width}×${bitmap.height} (${(blob.size / 1024).toFixed(0)} KB)`);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (streamPageInFlight.get(pageIdx)?.controller === controller) {
+            streamPageInFlight.delete(pageIdx);
+          }
+        });
+    }
+
     async function openPdfBytes(buffer, title, sampleKey = null) {
       if (activeBgStreamAbort) {
         activeBgStreamAbort.abort();
         activeBgStreamAbort = null;
       }
+      cancelStreamPageFetches();
       docStreamingPending = false;
-      btnStreamStatus?.classList.add("hidden");
+      docStreamManifest = null;
+      updateBgStreamPill("", false, 0);
       wasmHint.classList.remove("visible");
       docWhisper.textContent = "— OPENING...";
       const docBytes = buffer.byteLength;
@@ -6331,13 +6497,16 @@
       return buf;
     }
 
-    // Live topbar background-stream pill: hover shows "Stop", click cancels cleanly
+    // Live topbar background-stream pill with visual progress fill: hover shows "Stop", click cancels cleanly
     let bgStreamHover = false;
     let bgStreamLiveText = "Stream 0%";
-    function updateBgStreamPill(text, visible = true) {
+    function updateBgStreamPill(text, visible = true, pct = null) {
       if (!btnStreamStatus) return;
       bgStreamLiveText = text;
       btnStreamStatus.classList.toggle("hidden", !visible);
+      if (typeof pct === "number" && Number.isFinite(pct)) {
+        btnStreamStatus.style.setProperty("--stream-pct", `${Math.max(0, Math.min(100, pct))}%`);
+      }
       if (visible) {
         btnStreamStatus.textContent = bgStreamHover ? "Stop" : bgStreamLiveText;
       }
@@ -6354,14 +6523,14 @@
       if (activeBgStreamAbort) {
         activeBgStreamAbort.abort();
         activeBgStreamAbort = null;
-        pushLog("ABORT", "background HiRes stream stopped by user (512px preview stays active)");
+        pushLog("ABORT", "background full-PDF stream stopped (viewport on-demand 512px/1440px/350DPI stays active!)");
       }
-      updateBgStreamPill("", false);
+      updateBgStreamPill("", false, 0);
     });
 
     /**
      * Hot-swap a fully streamed PDF into the WASM worker WITHOUT resetting the user's
-     * current mode, page, zoom, scroll position, or already-painted 512px overview thumbnails!
+     * current mode, page, zoom, scroll position, or already-painted thumbnails/pages!
      */
     async function hotSwapStreamedPdfToWasm(buffer, myDocGen, spec, sampleKey) {
       if (myDocGen !== docGen) return;
@@ -6397,9 +6566,10 @@
       }
       docHasEmbeddedThumbs = Boolean(res.hasEmbeddedThumbs);
       docStreamingPending = false;
-      updateBgStreamPill("", false);
+      cancelStreamPageFetches();
+      updateBgStreamPill("", false, 100);
       void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultCopy, sampleKey);
-      pushLog("STREAM", `full 350 DPI + OCR + 64x zoom active (${(docBytes / 1048576).toFixed(1)} MB)`);
+      pushLog("STREAM", `full WASM engine hot-swapped (${(docBytes / 1048576).toFixed(1)} MB · 350 DPI + OCR + 64x zoom)`);
       if (mode === "page") {
         renderSinglePage(true);
       } else {
@@ -6409,231 +6579,281 @@
     }
 
     /**
-     * TRUE instant HTTP Range streaming:
-     *   1) Fetch tiny ~2.3 KB `.ranges.json` index -> IMMEDIATELY open the 68-page Grid reader (<100 ms!).
-     *   2) Stream the contiguous 2.95 MiB `/Thumb` slice via real HTTP `Range: bytes=...` (`206 Partial Content`)
-     *      in 4 parallel slices -> paint ALL 68 pages at crisp 512px in <1 second!
-     *   3) Stream the remaining full 431 MB PDF in the background via parallel HTTP Range chunks (reusing the
-     *      already-fetched `/Thumb` bytes!) with a cancelable topbar pill (`Stop` on hover) and hot-swap WASM in-place!
+     * TRUE Viewport-First, Zero-Blank-Pages Streaming:
+     *   1) Download tiny `thumbs.bin` (2.94 MiB) FIRST with live cover progress & cancelable Stop,
+     *      decode ALL 68 crisp 512px thumbnails BEFORE entering the Grid -> ZERO white pages!
+     *   2) Immediately stream viewport-visible pages on-demand at 1440px (`med/`) or 350 DPI (`hi/`)
+     *      as you zoom/browse, plus `ocr.json` so text selection works right away!
+     *   3) Stream full 431 MB PDF in the background (single clean stream on 200 OK, or 4-way parallel
+     *      Range on 206!) with a live filled progress bar in the topbar (`Stop` on hover) and hot-swap WASM!
      */
     async function streamSampleLive(key, spec, originEl = null) {
       if (activeBgStreamAbort) {
         activeBgStreamAbort.abort();
         activeBgStreamAbort = null;
       }
-      const rangeResp = await fetch(spec.rangesUrl);
-      if (!rangeResp.ok) return false;
-      const meta = await rangeResp.json();
-      if (!meta || !Array.isArray(meta.sizes) || !Array.isArray(meta.thumbs) || meta.thumbs.length === 0) {
-        return false;
-      }
-
-      // 1) Immediately reset reader state and enter the live Grid view!
-      docGen += 1;
-      const myDocGen = docGen;
-      laneQueues[0].length = 0;
-      laneQueues[1].length = 0;
-      laneQueues[2].length = 0;
-      lruClear();
-      for (const leaf of stripLeaves.values()) {
-        leaf.canvas.width = 0;
-        leaf.canvas.height = 0;
-      }
-      stripLeaves.clear();
-      visibleStripPages.clear();
-      stripTrack.innerHTML = "";
-      textCache.clear();
-      pageEdgeColors.clear();
-      inFlightBucket.clear();
-      failedRenderBucket.clear();
-      pageTextLayer.innerHTML = "";
-      pageTextLayerRight.innerHTML = "";
-      delete pageTextLayer.dataset.populatedFor;
-      delete pageTextLayerRight.dataset.populatedFor;
-      pagePaintState.page = -1;
-      pagePaintState.drawnEdge = 0;
-      pagePaintState.paintedEntry = null;
-      pagePaintStateRight.page = -1;
-      pagePaintStateRight.drawnEdge = 0;
-      pagePaintStateRight.paintedEntry = null;
-
-      docName = spec.label;
-      pageCount = meta.pageCount;
-      pageSizes = meta.sizes;
-      docHasEmbeddedThumbs = true;
-      docStreamingPending = true;
-      docFingerprint = `${docName}:${meta.pdfSize}`;
-      docOverviewEdge = IS_MOBILE_DEVICE ? 256 : 512;
-      vaultCoverCapturedForDoc = -1;
-      currentPage = 0;
-      stripZoom = 1.0;
-      gridZoom = 0.58;
-      pageZoom = 1.0;
-      panX = 0;
-      panY = 0;
-      targetScrollLeft = 0;
-      stripStage.scrollLeft = 0;
-      stripStage.scrollTop = 0;
-      stopDitherCover();
-      coverStage.classList.add("hidden");
-      document.body.classList.remove("on-cover");
-      playPageRiffleSound();
-      setMode("grid");
-      hideLoadingWheel();
-      controlsToast.showOnce?.();
-
-      const totalBytes = meta.pdfSize;
-      const totalMb = Math.max(1, Math.round(totalBytes / 1048576));
-      const bgController = new AbortController();
-      activeBgStreamAbort = bgController;
-      const signal = bgController.signal;
-      updateBgStreamPill(`Stream /Thumb…`, true);
-      pushLog("STREAM", `entered live Grid (${pageCount}p) · fetching 2.95 MB /Thumb slice via HTTP Range`);
-
-      // 2) Fetch the contiguous `/Thumb` slice in 4 parallel HTTP Range requests -> paint all 68 pages in <1s!
-      const thumbStart = Math.min(...meta.thumbs.map((t) => t[0]));
-      const thumbEnd = Math.max(...meta.thumbs.map((t) => t[0] + t[1]));
-      const thumbSpan = thumbEnd - thumbStart;
-      const thumbBuf = new Uint8Array(thumbSpan);
-      const tThumb0 = performance.now();
-
-      const GROUPS = 4;
-      const perGroup = Math.ceil(meta.thumbs.length / GROUPS);
-      let thumbRangeSupported = true;
-      await Promise.all(
-        Array.from({ length: GROUPS }, async (_, g) => {
-          const i0 = g * perGroup;
-          const i1 = Math.min(meta.thumbs.length, i0 + perGroup);
-          if (i0 >= i1) return;
-          const rStart = meta.thumbs[i0][0];
-          const rEnd = meta.thumbs[i1 - 1][0] + meta.thumbs[i1 - 1][1] - 1;
-          const resp = await fetch(spec.url, { headers: { Range: `bytes=${rStart}-${rEnd}` }, signal });
-          if (resp.status !== 206) {
-            thumbRangeSupported = false;
-            return;
-          }
-          const sliceBytes = new Uint8Array(await resp.arrayBuffer());
-          if (myDocGen !== docGen || signal.aborted) return;
-          thumbBuf.set(sliceBytes, rStart - thumbStart);
-          await Promise.all(
-            Array.from({ length: i1 - i0 }, async (_, k) => {
-              const pIdx = i0 + k;
-              const [off, len] = meta.thumbs[pIdx];
-              const localOff = off - rStart;
-              const jpeg = sliceBytes.subarray(localOff, localOff + len);
-              try {
-                const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
-                if (myDocGen !== docGen) {
-                  bitmap.close();
-                  return;
-                }
-                const entry = { edge: Math.max(bitmap.width, bitmap.height), bitmap };
-                overviewCache.set(pIdx, entry);
-                const leaf = stripLeaves.get(pIdx);
-                if (leaf && leaf.drawnEdge === 0) {
-                  paintEntryAtomically(leaf.canvas, entry, leaf);
-                }
-                if (mode === "page") {
-                  const sp = getSpreadForPage(currentPage);
-                  if (sp[0] === pIdx && pagePaintState.drawnEdge === 0) {
-                    pagePaintState.page = pIdx;
-                    paintEntryAtomically(pageCanvas, entry, pagePaintState);
-                  } else if (sp.length === 2 && sp[1] === pIdx && pagePaintStateRight.drawnEdge === 0) {
-                    pagePaintStateRight.page = pIdx;
-                    paintEntryAtomically(pageCanvasRight, entry, pagePaintStateRight);
-                  }
-                }
-              } catch {
-                // ignore corrupt thumb
-              }
-            }),
-          );
-        }),
-      );
-
-      if (myDocGen !== docGen || signal.aborted) return true;
-      if (thumbRangeSupported) {
-        const ms = Math.round(performance.now() - tThumb0);
-        pushLog("RANGE", `206 Partial Content · painted ${overviewCache.size}/${pageCount} /Thumb pages in ${ms} ms`);
-      }
-
-      // 3) Stream the full 431 MB PDF silently in the background via parallel HTTP Range chunks
-      //    (reusing the already-fetched 2.95 MiB `/Thumb` slice!) and hot-swap WASM in-place when done.
-      void (async () => {
-        try {
-          const out = new Uint8Array(totalBytes);
-          let received = 0;
-          if (thumbRangeSupported) {
-            out.set(thumbBuf, thumbStart);
-            received = thumbBuf.byteLength;
-          }
-          const tStart = performance.now();
-          const CHUNK = 4 * 1024 * 1024;
-          const ranges = [];
-          if (thumbRangeSupported) {
-            for (let pos = 0; pos < thumbStart; pos += CHUNK) {
-              ranges.push([pos, Math.min(thumbStart - 1, pos + CHUNK - 1)]);
-            }
-            for (let pos = thumbEnd; pos < totalBytes; pos += CHUNK) {
-              ranges.push([pos, Math.min(totalBytes - 1, pos + CHUNK - 1)]);
-            }
-          } else {
-            for (let pos = 0; pos < totalBytes; pos += CHUNK) {
-              ranges.push([pos, Math.min(totalBytes - 1, pos + CHUNK - 1)]);
-            }
-          }
-
-          let nextIdx = 0;
-          const CONCURRENCY = IS_MOBILE_DEVICE ? 2 : 4;
-          const worker = async () => {
-            while (nextIdx < ranges.length) {
-              if (signal.aborted || myDocGen !== docGen) throw new DOMException("Aborted", "AbortError");
-              const [start, end] = ranges[nextIdx++];
-              const r = await fetch(spec.url, { headers: { Range: `bytes=${start}-${end}` }, signal });
-              if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status} on Range ${start}-${end}`);
-              const part = new Uint8Array(await r.arrayBuffer());
-              if (r.status === 200) {
-                out.set(part.subarray(0, totalBytes), 0);
-                received = totalBytes;
-                nextIdx = ranges.length;
-                return;
-              }
-              out.set(part.subarray(0, Math.min(part.byteLength, totalBytes - start)), start);
-              received += part.byteLength;
-              const pct = Math.min(99, Math.round((received / totalBytes) * 100));
-              const recvMb = Math.round(received / 1048576);
-              const mbps = (received / 1048576 / Math.max(0.2, (performance.now() - tStart) / 1000)).toFixed(1);
-              updateBgStreamPill(`Stream ${pct}% · ${recvMb}/${totalMb} MB · ${mbps} MB/s`, true);
-            }
-          };
-
-          await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, worker));
-          if (myDocGen !== docGen || signal.aborted) return;
-          activeBgStreamAbort = null;
-          updateBgStreamPill("Upgrading 350 DPI…", true);
-          await hotSwapStreamedPdfToWasm(out.buffer, myDocGen, spec, key);
-        } catch (err) {
-          if (myDocGen !== docGen) return;
-          activeBgStreamAbort = null;
-          updateBgStreamPill("", false);
-          if (err?.name !== "AbortError") {
-            pushLog("STREAM", `background stream stopped: ${err?.message || err}`);
-          }
+      cancelStreamPageFetches();
+      const tx = beginButtonTransfer(originEl, `Thumbs 0%`);
+      try {
+        const mResp = await fetch(spec.streamManifestUrl, { signal: tx.controller.signal });
+        if (!mResp.ok) {
+          tx.finish();
+          return false;
         }
-      })();
-      return true;
+        const meta = await mResp.json();
+        if (!meta || !meta.thumbsUrl || !Array.isArray(meta.thumbs) || meta.thumbs.length === 0) {
+          tx.finish();
+          return false;
+        }
+
+        // 1) Prioritize & WAIT for the 2.94 MiB `/Thumb` pack FIRST so the Grid opens 100% painted!
+        const thumbTotalMb = (meta.thumbsTotalBytes / 1048576).toFixed(1);
+        showCinemaLoading(
+          `${spec.label.toUpperCase()} · THUMBS 0 / ${thumbTotalMb} MB`,
+          `Thumbs 0%`,
+          originEl,
+          () => tx.controller.abort(),
+        );
+        const t0 = performance.now();
+        const tResp = await fetch(meta.thumbsUrl, { signal: tx.controller.signal });
+        if (!tResp.ok) throw new Error(`HTTP ${tResp.status} loading thumbs`);
+        const tTotal = Number(tResp.headers.get("content-length") || meta.thumbsTotalBytes || 0);
+        let thumbBytes;
+        if (tResp.body && tTotal > 0) {
+          const reader = tResp.body.getReader();
+          const chunks = [];
+          let got = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            got += value.byteLength;
+            const pct = Math.min(99, Math.round((got / tTotal) * 100));
+            const gotMb = (got / 1048576).toFixed(1);
+            tx.update(`Thumbs ${pct}%`);
+            showCinemaLoading(`${spec.label.toUpperCase()} · THUMBS ${gotMb} / ${thumbTotalMb} MB · ${pct}%`, `Thumbs ${pct}%`);
+          }
+          thumbBytes = new Uint8Array(got);
+          let off = 0;
+          for (const c of chunks) {
+            thumbBytes.set(c, off);
+            off += c.byteLength;
+          }
+        } else {
+          thumbBytes = new Uint8Array(await tResp.arrayBuffer());
+        }
+
+        showCinemaLoading(`DECODING ${meta.pageCount} THUMBNAILS…`, `Decoding…`);
+        const decodedThumbs = await Promise.all(
+          meta.thumbs.map(async ([off, len], idx) => {
+            try {
+              const jpeg = thumbBytes.subarray(off, off + len);
+              const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
+              return { idx, bitmap };
+            } catch {
+              return null;
+            }
+          }),
+        );
+        if (tx.controller.signal.aborted) {
+          for (const item of decodedThumbs) item?.bitmap?.close();
+          tx.finish();
+          hideLoadingWheel();
+          return true;
+        }
+        tx.finish();
+
+        // 2) Populate ALL 68 thumbnails into `overviewCache` BEFORE entering the Grid -> ZERO white pages!
+        docGen += 1;
+        const myDocGen = docGen;
+        laneQueues[0].length = 0;
+        laneQueues[1].length = 0;
+        laneQueues[2].length = 0;
+        lruClear();
+        for (const leaf of stripLeaves.values()) {
+          leaf.canvas.width = 0;
+          leaf.canvas.height = 0;
+        }
+        stripLeaves.clear();
+        visibleStripPages.clear();
+        stripTrack.innerHTML = "";
+        textCache.clear();
+        pageEdgeColors.clear();
+        inFlightBucket.clear();
+        failedRenderBucket.clear();
+        pageTextLayer.innerHTML = "";
+        pageTextLayerRight.innerHTML = "";
+        delete pageTextLayer.dataset.populatedFor;
+        delete pageTextLayerRight.dataset.populatedFor;
+        pagePaintState.page = -1;
+        pagePaintState.drawnEdge = 0;
+        pagePaintState.paintedEntry = null;
+        pagePaintStateRight.page = -1;
+        pagePaintStateRight.drawnEdge = 0;
+        pagePaintStateRight.paintedEntry = null;
+
+        docName = spec.label;
+        pageCount = meta.pageCount;
+        pageSizes = meta.sizes;
+        docHasEmbeddedThumbs = true;
+        docStreamingPending = true;
+        docStreamManifest = meta;
+        docFingerprint = `${docName}:${meta.pdfSize}`;
+        docOverviewEdge = 512;
+        vaultCoverCapturedForDoc = -1;
+
+        for (const item of decodedThumbs) {
+          if (!item?.bitmap) continue;
+          overviewCache.set(item.idx, { edge: Math.max(item.bitmap.width, item.bitmap.height), bitmap: item.bitmap });
+        }
+        const thumbMs = Math.round(performance.now() - t0);
+        pushLog("STREAM", `all ${overviewCache.size}/${pageCount} 512px thumbnails ready in ${thumbMs} ms — entering Grid`);
+
+        currentPage = 0;
+        stripZoom = 1.0;
+        gridZoom = 0.58;
+        pageZoom = 1.0;
+        panX = 0;
+        panY = 0;
+        targetScrollLeft = 0;
+        stripStage.scrollLeft = 0;
+        stripStage.scrollTop = 0;
+        stopDitherCover();
+        coverStage.classList.add("hidden");
+        document.body.classList.remove("on-cover");
+        playPageRiffleSound();
+        setMode("grid");
+        hideLoadingWheel();
+        controlsToast.showOnce?.();
+
+        // Hydrate OCR text lines immediately (~350 KB gzipped) so text selection works while streaming!
+        if (meta.ocrUrl) {
+          void fetch(meta.ocrUrl)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((ocrPages) => {
+              if (myDocGen !== docGen || !Array.isArray(ocrPages)) return;
+              for (let i = 0; i < ocrPages.length; i += 1) {
+                if (!textCache.has(i)) textCache.set(i, ocrPages[i]);
+              }
+              pushLog("OCR", `streamed ${ocrPages.length} pages of selectable OCR text`);
+              if (textSelectMode) hydrateVisibleTextLayers();
+            })
+            .catch(() => {});
+        }
+
+        // 3) Background stream of the full 431 MB PDF with visual progress bar in topbar
+        //    (Smart 206 vs 200 handling: never wastes extra Range requests if CDN sends 200 OK!)
+        const bgController = new AbortController();
+        activeBgStreamAbort = bgController;
+        const signal = bgController.signal;
+        const totalBytes = meta.pdfSize;
+        const totalMb = Math.max(1, Math.round(totalBytes / 1048576));
+        updateBgStreamPill(`Stream 0% · 0/${totalMb} MB`, true, 0);
+
+        void (async () => {
+          try {
+            const tStart = performance.now();
+            const probe = await fetch(spec.url, { headers: { Range: "bytes=0-65535" }, signal });
+            if (myDocGen !== docGen || signal.aborted) return;
+
+            let fullBuf;
+            if (probe.status === 206) {
+              const firstPart = new Uint8Array(await probe.arrayBuffer());
+              const out = new Uint8Array(totalBytes);
+              out.set(firstPart, 0);
+              let received = firstPart.byteLength;
+              const CHUNK = 4 * 1024 * 1024;
+              const ranges = [];
+              for (let pos = firstPart.byteLength; pos < totalBytes; pos += CHUNK) {
+                ranges.push([pos, Math.min(totalBytes - 1, pos + CHUNK - 1)]);
+              }
+              let nextIdx = 0;
+              const CONCURRENCY = IS_MOBILE_DEVICE ? 2 : 4;
+              const worker = async () => {
+                while (nextIdx < ranges.length) {
+                  if (signal.aborted || myDocGen !== docGen) throw new DOMException("Aborted", "AbortError");
+                  const [start, end] = ranges[nextIdx++];
+                  const r = await fetch(spec.url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+                  if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
+                  const part = new Uint8Array(await r.arrayBuffer());
+                  out.set(part.subarray(0, Math.min(part.byteLength, totalBytes - start)), start);
+                  received += part.byteLength;
+                  const pct = Math.min(99, Math.round((received / totalBytes) * 100));
+                  const recvMb = Math.round(received / 1048576);
+                  const mbps = (received / 1048576 / Math.max(0.2, (performance.now() - tStart) / 1000)).toFixed(1);
+                  updateBgStreamPill(`Stream ${pct}% · ${recvMb}/${totalMb} MB · ${mbps} MB/s`, true, pct);
+                }
+              };
+              await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, worker));
+              fullBuf = out.buffer;
+            } else if (probe.ok && probe.body) {
+              const len = Number(probe.headers.get("content-length") || totalBytes);
+              const lenMb = Math.max(1, Math.round(len / 1048576));
+              const reader = probe.body.getReader();
+              const chunks = [];
+              let received = 0;
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (signal.aborted || myDocGen !== docGen) {
+                  try { await reader.cancel(); } catch {}
+                  throw new DOMException("Aborted", "AbortError");
+                }
+                chunks.push(value);
+                received += value.byteLength;
+                const pct = Math.min(99, Math.round((received / Math.max(1, len)) * 100));
+                const recvMb = Math.round(received / 1048576);
+                const mbps = (received / 1048576 / Math.max(0.2, (performance.now() - tStart) / 1000)).toFixed(1);
+                updateBgStreamPill(`Stream ${pct}% · ${recvMb}/${lenMb} MB · ${mbps} MB/s`, true, pct);
+              }
+              const merged = new Uint8Array(received);
+              let off = 0;
+              for (const c of chunks) {
+                merged.set(c, off);
+                off += c.byteLength;
+              }
+              chunks.length = 0;
+              fullBuf = merged.buffer;
+            } else {
+              throw new Error(`HTTP ${probe.status}`);
+            }
+
+            if (myDocGen !== docGen || signal.aborted) return;
+            activeBgStreamAbort = null;
+            updateBgStreamPill("WASM Ready…", true, 100);
+            await hotSwapStreamedPdfToWasm(fullBuf, myDocGen, spec, key);
+          } catch (err) {
+            if (myDocGen !== docGen) return;
+            activeBgStreamAbort = null;
+            updateBgStreamPill("", false, 0);
+            if (err?.name !== "AbortError") {
+              pushLog("STREAM", `background full-PDF stream stopped (${err?.message || err}); on-demand viewport streaming remains active`);
+            }
+          }
+        })();
+
+        return true;
+      } catch (err) {
+        tx.finish();
+        hideLoadingWheel();
+        if (err?.name === "AbortError") {
+          docWhisper.textContent = "";
+          pushLog("ABORT", "thumbnail stream canceled by user");
+          return true;
+        }
+        throw err;
+      }
     }
 
     async function loadSample(key, originEl = null) {
       const spec = SAMPLES[key];
       if (!spec) return;
-      // Clicking the active stream button again cancels immediately!
       if (originEl && activeTransfers.has(originEl)) {
         activeTransfers.get(originEl).controller.abort();
         return;
       }
       primePageRiffleSound();
-      if (spec.rangesUrl) {
+      if (spec.streamManifestUrl) {
         try {
           const started = await streamSampleLive(key, spec, originEl);
           if (started) return;
@@ -6790,6 +7010,41 @@
     });
     document.querySelectorAll("[data-download-sample]").forEach((el) => {
       el.addEventListener("click", () => void downloadSampleFile(el.dataset.downloadSample, el));
+    });
+
+    // `+` Cover Dropdown Menu: Load Local PDF or Paste PDF URL to Stream
+    const btnCoverAdd = document.getElementById("btn-cover-add");
+    const coverAddMenu = document.getElementById("cover-add-menu");
+    const coverUrlForm = document.getElementById("cover-url-form");
+    const coverUrlInput = document.getElementById("cover-url-input");
+    const closeCoverAddMenu = () => {
+      coverAddMenu?.classList.remove("open");
+      btnCoverAdd?.setAttribute("aria-expanded", "false");
+    };
+    btnCoverAdd?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = !coverAddMenu.classList.contains("open");
+      coverAddMenu.classList.toggle("open", willOpen);
+      btnCoverAdd.setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) setTimeout(() => coverUrlInput?.focus(), 20);
+    });
+    document.getElementById("btn-cover-open-local")?.addEventListener("click", closeCoverAddMenu);
+    coverUrlForm?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const raw = (coverUrlInput?.value || "").trim();
+      if (!raw) return;
+      closeCoverAddMenu();
+      void loadRemotePdfUrl(raw);
+    });
+    document.addEventListener("click", (e) => {
+      if (coverAddMenu?.classList.contains("open") && !e.target.closest?.(".cover-add-wrap")) {
+        closeCoverAddMenu();
+      }
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && coverAddMenu?.classList.contains("open")) {
+        closeCoverAddMenu();
+      }
     });
 
     // -----------------------------------------------------------------------
@@ -7998,8 +8253,10 @@
         activeBgStreamAbort.abort();
         activeBgStreamAbort = null;
       }
+      cancelStreamPageFetches();
       docStreamingPending = false;
-      updateBgStreamPill("", false);
+      docStreamManifest = null;
+      updateBgStreamPill("", false, 0);
       if (tiltModeEnabled) {
         void togglePhoneTiltMode(false);
         controlsToast.syncTiltIndicators(false);

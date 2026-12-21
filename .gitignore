@@ -5,5 +5,7 @@
 !docs/*.png
 !demo/og-image.png
 *.pdf
+/demo/samples/wec68-stream/
+/demo/samples/*.bin
 .DS_Store
 Thumbs.db
