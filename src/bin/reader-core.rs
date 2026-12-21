@@ -102,6 +102,7 @@ fn main() {
     ));
 
     let mut errors = 0usize;
+    let mut session = doc.session();
     for arg in &args[4..] {
         let n: usize = arg.parse().unwrap_or(0);
         if n < 1 || n > pages {
@@ -110,7 +111,7 @@ fn main() {
             continue;
         }
         let t_page = Instant::now();
-        let (wpt, hpt) = match doc.page_size(n - 1) {
+        let (wpt, hpt) = match session.page_size(n - 1) {
             Ok(s) => s,
             Err(e) => {
                 emit_error("pagina", n, &e.to_string());
@@ -118,7 +119,7 @@ fn main() {
                 continue;
             }
         };
-        let raster = match doc.render_fit(n - 1, side) {
+        let raster = match session.render_fit(n - 1, side) {
             Ok(r) => r,
             Err(e) => {
                 emit_error("pagina", n, &e.to_string());

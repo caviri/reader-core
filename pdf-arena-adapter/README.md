@@ -20,7 +20,7 @@ dir_reader = os.path.join(LECT, 'reader-core')
 trabajos.append(('reader-core', ['sh', '-c', ' '.join(shlex.quote(x) for x in [
     'env', f'CARGO_HOME={os.path.join(LECT, "rust", "cargo")}',
     f'RUSTC={os.path.join(os.path.dirname(cargo), "rustc")}', cargo, 'install',
-    '--git', 'https://github.com/caviri/reader-core.git', '--tag', 'v0.1.0',
+    '--git', 'https://github.com/caviri/reader-core.git', '--tag', 'v0.1.1',
     '--locked', '--force', '--root', dir_reader, '--bin', 'reader-core',
     'reader-core']) + ' && ' + ' '.join(
     shlex.quote(x) for x in ['cp', os.path.join(dir_reader, 'bin', 'reader-core'),

@@ -18,6 +18,9 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
+use hayro::hayro_syntax::content::ops::TypedInstruction;
+use hayro::hayro_syntax::content::TypedIter;
+use hayro::vello_cpu::kurbo::Affine;
 
 use crate::error::{ReaderError, Result};
 use crate::pdf_fast::FastPdf;
@@ -26,6 +29,17 @@ use crate::raster::Raster;
 /// Threshold (uncompressed image bytes) above which an `/Image` XObject is
 /// decoded via disk-streaming scanline box-filtering instead of full RAM load.
 const HUGE_IMAGE_RAW_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Decoded metadata for a huge `/Subtype /Image` XObject eligible for
+/// disk-streaming scanline box-filter downscaling.
+#[derive(Clone, Copy, Debug)]
+struct HugeFlateImageSpec {
+    img_w: u32,
+    img_h: u32,
+    comps: usize,
+    stream_offset: u64,
+    stream_len: u64,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum XRefSlot {
@@ -140,16 +154,21 @@ impl StreamingPdf {
         let out_w = ((wpt * side as f64 / longest).round() as u32).max(1);
         let out_h = ((hpt * side as f64 / longest).round() as u32).max(1);
 
-        // Fast path: gigapixel streaming `/Subtype /Image` XObject straight off disk.
-        if let Some(raster) =
-            self.try_render_huge_image_page(&page_obj, &inherited, out_w, out_h)?
-        {
-            return Ok(raster);
-        }
-
         // General path: materialise this single page + its transitive resources
-        // into a compact standalone 1-page PDF and render via `FastPdf`.
-        let standalone_bytes = self.materialize_single_page_pdf(page_id, &page_obj, &inherited)?;
+        // into a compact standalone 1-page PDF — reading `/Contents` to compute
+        // exact CTM target pixel sizes for any referenced huge Flate `/Image`
+        // XObjects so they stream off disk in <24 MB RAM while preserving 100%
+        // of `/Contents`, transforms, clips, and every other page element!
+        let standalone_bytes = self.materialize_single_page_pdf_with_threshold(
+            page_id,
+            &page_obj,
+            &inherited,
+            out_w,
+            out_h,
+            wpt,
+            hpt,
+            HUGE_IMAGE_RAW_BYTES,
+        )?;
         let fast = FastPdf::open(standalone_bytes)?;
         fast.render_fit(0, side)
     }
@@ -228,105 +247,233 @@ impl StreamingPdf {
         }
     }
 
-    fn try_render_huge_image_page(
-        &mut self,
-        page_obj: &RawObj,
-        inherited: &InheritedProps,
-        out_w: u32,
-        out_h: u32,
-    ) -> Result<Option<Raster>> {
-        // Resolve /Resources dictionary.
-        let res_bytes = match extract_dict_value_bytes(&page_obj.body, b"Resources")
-            .or_else(|| inherited.resources.clone())
-        {
-            Some(b) => b,
-            None => return Ok(None),
+    /// Check whether a raw PDF object is a huge 8-bpc `/Subtype /Image`
+    /// `/Filter /FlateDecode` stream eligible for disk-streaming downscaling.
+    fn inspect_huge_flate_image(obj: &RawObj, threshold_bytes: u64) -> Option<HugeFlateImageSpec> {
+        if extract_dict_name(&obj.body, b"Subtype").as_deref() != Some(b"Image") {
+            return None;
+        }
+        // Bail to full decoder if `/DecodeParms` specifies a PNG/TIFF predictor.
+        if extract_dict_value_bytes(&obj.body, b"DecodeParms").is_some() {
+            return None;
+        }
+        let img_w = extract_dict_int(&obj.body, b"Width").and_then(|v| u32::try_from(v).ok())?;
+        let img_h = extract_dict_int(&obj.body, b"Height").and_then(|v| u32::try_from(v).ok())?;
+        let bpc = extract_dict_int(&obj.body, b"BitsPerComponent").unwrap_or(8);
+        if bpc != 8 {
+            return None;
+        }
+        let cs = extract_dict_name(&obj.body, b"ColorSpace");
+        let comps = match cs.as_deref() {
+            Some(b"DeviceRGB") => 3usize,
+            Some(b"DeviceGray") => 1usize,
+            Some(b"DeviceCMYK") => 4usize,
+            _ => return None,
         };
-        let res_dict = if let Some(ref_id) = parse_single_ref(&res_bytes) {
-            self.read_object(ref_id)?.body
+        let raw_bytes = (img_w as u64)
+            .checked_mul(img_h as u64)?
+            .checked_mul(comps as u64)?;
+        if raw_bytes < threshold_bytes {
+            return None;
+        }
+        let filter_ok = extract_dict_name(&obj.body, b"Filter").as_deref()
+            == Some(b"FlateDecode")
+            || extract_dict_first_name_in_array(&obj.body, b"Filter").as_deref()
+                == Some(b"FlateDecode");
+        if !filter_ok {
+            return None;
+        }
+        let (stream_offset, stream_len) = (obj.stream_offset?, obj.stream_len?);
+        Some(HugeFlateImageSpec {
+            img_w,
+            img_h,
+            comps,
+            stream_offset,
+            stream_len,
+        })
+    }
+
+    /// Resolve a `/Resources` dictionary bytes slice (dereferencing indirect refs)
+    /// and return its `/XObject` name -> `obj_id` map.
+    fn resolve_xobject_map(&mut self, res_bytes: &[u8]) -> HashMap<Vec<u8>, u32> {
+        let res_dict = if let Some(ref_id) = parse_single_ref(res_bytes) {
+            match self.read_object(ref_id) {
+                Ok(o) => o.body,
+                Err(_) => return HashMap::new(),
+            }
         } else {
-            res_bytes
+            res_bytes.to_vec()
         };
-        let xobj_bytes = match extract_dict_value_bytes(&res_dict, b"XObject") {
-            Some(b) => b,
-            None => return Ok(None),
+        let Some(xobj_bytes) = extract_dict_value_bytes(&res_dict, b"XObject") else {
+            return HashMap::new();
         };
         let xobj_dict = if let Some(ref_id) = parse_single_ref(&xobj_bytes) {
-            self.read_object(ref_id)?.body
+            match self.read_object(ref_id) {
+                Ok(o) => o.body,
+                Err(_) => return HashMap::new(),
+            }
         } else {
             xobj_bytes
         };
+        parse_dict_ref_entries(&xobj_dict).into_iter().collect()
+    }
 
-        // Find any huge `/Subtype /Image` XObject with `/Filter /FlateDecode`.
-        let entries = parse_dict_ref_entries(&xobj_dict);
-        let mut huge_img: Option<(u32, u32, usize, u64, u64)> = None;
-        for (_name, obj_id) in entries {
-            let Ok(obj) = self.read_object(obj_id) else {
-                continue;
-            };
-            if extract_dict_name(&obj.body, b"Subtype").as_deref() != Some(b"Image") {
-                continue;
+    /// Decode a content or Form stream into memory (bounded to 64 MiB so
+    /// malicious streams never OOM).
+    fn read_decoded_stream_bounded(&mut self, obj: &RawObj, limit: usize) -> Option<Vec<u8>> {
+        let (off, len) = (obj.stream_offset?, obj.stream_len?);
+        if len > limit as u64 {
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(off)).ok()?;
+        let mut raw = vec![0u8; len as usize];
+        self.file.read_exact(&mut raw).ok()?;
+        let is_flate = extract_dict_name(&obj.body, b"Filter").as_deref() == Some(b"FlateDecode")
+            || extract_dict_first_name_in_array(&obj.body, b"Filter").as_deref()
+                == Some(b"FlateDecode");
+        if is_flate {
+            let mut dec = ZlibDecoder::new(&raw[..]);
+            let mut out = Vec::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match dec.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out.len() + n > limit {
+                            return None;
+                        }
+                        out.extend_from_slice(&buf[..n]);
+                    }
+                    Err(_) => break,
+                }
             }
-            let Some(img_w) =
-                extract_dict_int(&obj.body, b"Width").and_then(|v| u32::try_from(v).ok())
-            else {
-                continue;
-            };
-            let Some(img_h) =
-                extract_dict_int(&obj.body, b"Height").and_then(|v| u32::try_from(v).ok())
-            else {
-                continue;
-            };
-            let bpc = extract_dict_int(&obj.body, b"BitsPerComponent").unwrap_or(8);
-            if bpc != 8 {
-                continue;
-            }
-            let cs = extract_dict_name(&obj.body, b"ColorSpace");
-            let comps = match cs.as_deref() {
-                Some(b"DeviceRGB") => 3usize,
-                Some(b"DeviceGray") => 1usize,
-                Some(b"DeviceCMYK") => 4usize,
-                _ => continue,
-            };
-            let raw_bytes = (img_w as u64) * (img_h as u64) * (comps as u64);
-            if raw_bytes < HUGE_IMAGE_RAW_BYTES {
-                continue;
-            }
-            let filter_ok = extract_dict_name(&obj.body, b"Filter").as_deref()
-                == Some(b"FlateDecode")
-                || extract_dict_first_name_in_array(&obj.body, b"Filter").as_deref()
-                    == Some(b"FlateDecode");
-            if !filter_ok {
-                continue;
-            }
-            if let (Some(off), Some(len)) = (obj.stream_offset, obj.stream_len) {
-                huge_img = Some((img_w, img_h, comps, off, len));
-                break;
+            Some(out)
+        } else {
+            Some(raw)
+        }
+    }
+
+    /// Parse a page's actual `/Contents` stream(s) (and any Form XObjects they
+    /// invoke via `Do`) tracking the live `q`/`Q`/`cm` CTM stack to compute the
+    /// exact rendered device-space pixel size `(dst_w, dst_h)` of every `/Image`
+    /// XObject actually drawn on the page.
+    fn scan_stream_for_image_targets(
+        &mut self,
+        stream_bytes: &[u8],
+        xobj_map: &HashMap<Vec<u8>, u32>,
+        initial_ctm: Affine,
+        sx: f64,
+        sy: f64,
+        out_w: u32,
+        out_h: u32,
+        depth: usize,
+        targets: &mut HashMap<u32, (u32, u32)>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        let mut ctm = initial_ctm;
+        let mut stack: Vec<Affine> = Vec::with_capacity(16);
+        let mut iter = TypedIter::new(stream_bytes);
+        while let Some(op) = iter.next() {
+            match op {
+                TypedInstruction::SaveState(_) => stack.push(ctm),
+                TypedInstruction::RestoreState(_) => {
+                    if let Some(prev) = stack.pop() {
+                        ctm = prev;
+                    }
+                }
+                TypedInstruction::Transform(t) => {
+                    ctm *= Affine::new([
+                        t.0.as_f64(),
+                        t.1.as_f64(),
+                        t.2.as_f64(),
+                        t.3.as_f64(),
+                        t.4.as_f64(),
+                        t.5.as_f64(),
+                    ]);
+                }
+                TypedInstruction::XObject(name) => {
+                    let Some(&obj_id) = xobj_map.get(name.0.as_ref()) else {
+                        continue;
+                    };
+                    let Ok(obj) = self.read_object(obj_id) else {
+                        continue;
+                    };
+                    match extract_dict_name(&obj.body, b"Subtype").as_deref() {
+                        Some(b"Image") => {
+                            let c = ctm.as_coeffs();
+                            // Unit square [0..1]x[0..1] in image space mapped
+                            // into device pixels via `ctm` + page scale `(sx, sy)`.
+                            let dw = (c[0] * sx).hypot(c[1] * sy).ceil().max(1.0) as u32;
+                            let dh = (c[2] * sx).hypot(c[3] * sy).ceil().max(1.0) as u32;
+                            let max_side = out_w.max(out_h).saturating_mul(2).max(1);
+                            let dw = dw.min(max_side);
+                            let dh = dh.min(max_side);
+                            targets
+                                .entry(obj_id)
+                                .and_modify(|e| {
+                                    e.0 = e.0.max(dw);
+                                    e.1 = e.1.max(dh);
+                                })
+                                .or_insert((dw, dh));
+                        }
+                        Some(b"Form") => {
+                            let form_mat = extract_dict_value_bytes(&obj.body, b"Matrix")
+                                .and_then(|b| extract_dict_f64_array(&b))
+                                .filter(|v| v.len() == 6)
+                                .map(|v| Affine::new([v[0], v[1], v[2], v[3], v[4], v[5]]))
+                                .unwrap_or(Affine::IDENTITY);
+                            let child_map = extract_dict_value_bytes(&obj.body, b"Resources")
+                                .map(|rb| self.resolve_xobject_map(&rb))
+                                .unwrap_or_else(|| xobj_map.clone());
+                            if let Some(child_stream) =
+                                self.read_decoded_stream_bounded(&obj, 16 * 1024 * 1024)
+                            {
+                                self.scan_stream_for_image_targets(
+                                    &child_stream,
+                                    &child_map,
+                                    ctm * form_mat,
+                                    sx,
+                                    sy,
+                                    out_w,
+                                    out_h,
+                                    depth + 1,
+                                    targets,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         }
+    }
 
-        let Some((img_w, img_h, comps, stream_offset, stream_len)) = huge_img else {
-            return Ok(None);
-        };
-
-        // Stream-decompress one scanline at a time directly off disk and
-        // accumulate exact box-filter area averages into `out_w × out_h`.
+    /// Stream-decompress a huge `/Filter /FlateDecode` image straight off disk
+    /// and box-filter downscale into native `comps` channels (`dst_w × dst_h`)
+    /// using < 24 MB peak RAM.
+    fn stream_downscale_flate_image(
+        &self,
+        spec: HugeFlateImageSpec,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Vec<u8>> {
         let mut f = File::open(&self.path)
             .map_err(|e| ReaderError::Pdf(format!("reopen for image stream failed: {e}")))?;
-        f.seek(SeekFrom::Start(stream_offset))
+        f.seek(SeekFrom::Start(spec.stream_offset))
             .map_err(|e| ReaderError::Pdf(format!("seek image stream failed: {e}")))?;
-        let limited = f.take(stream_len);
+        let limited = f.take(spec.stream_len);
         let reader = BufReader::with_capacity(1 << 20, limited);
         let decoder = ZlibDecoder::new(reader);
 
-        let ow = out_w as usize;
-        let oh = out_h as usize;
-        let iw = img_w as usize;
-        let ih = img_h as usize;
+        let ow = dst_w as usize;
+        let oh = dst_h as usize;
+        let iw = spec.img_w as usize;
+        let ih = spec.img_h as usize;
+        let comps = spec.comps;
 
-        // Precompute contiguous source column ranges `[x0, x1)` per destination
-        // pixel `dx` so the inner accumulation loop is branch-free and
-        // SIMD-vectorizable with zero indirect `col_to_dx` lookups.
         let mut col_ranges: Vec<(usize, usize)> = Vec::with_capacity(ow);
         for dx in 0..ow {
             let x0 = (dx * iw + ow - 1) / ow;
@@ -334,19 +481,23 @@ impl StreamingPdf {
             col_ranges.push((x0, x1));
         }
 
-        // Accumulate RGB sums + counts for the current destination row band
-        // (and flush as soon as `dy` advances — peak RAM < 24 MB!).
-        // Pipeline `ZlibDecoder` on a dedicated producer thread reading 16-row
-        // chunks so 100% of pixel accumulation overlaps with decompression.
         const CHUNK_ROWS: usize = 16;
         let row_bytes = iw * comps;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        let chunk_cap = CHUNK_ROWS * row_bytes;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        for _ in 0..4 {
+            let _ = free_tx.send(vec![0u8; chunk_cap]);
+        }
         let producer = std::thread::spawn(move || {
             let mut decoder = decoder;
             let mut remaining = ih;
             while remaining > 0 {
                 let n_rows = remaining.min(CHUNK_ROWS);
-                let mut buf = vec![0u8; n_rows * row_bytes];
+                let mut buf = free_rx
+                    .recv()
+                    .unwrap_or_else(|_| vec![0u8; n_rows * row_bytes]);
+                buf.resize(n_rows * row_bytes, 0);
                 let mut filled = 0usize;
                 while filled < buf.len() {
                     match decoder.read(&mut buf[filled..]) {
@@ -367,32 +518,23 @@ impl StreamingPdf {
             }
         });
 
-        let mut rgba = vec![255u8; ow * oh * 4];
-        let mut band_r = vec![0u64; ow];
-        let mut band_g = vec![0u64; ow];
-        let mut band_b = vec![0u64; ow];
+        let mut out = vec![0u8; ow * oh * comps];
+        let mut band = vec![[0u64; 4]; ow];
         let mut band_n = vec![0u64; ow];
         let mut cur_dy = 0usize;
 
-        let flush_band = |dy: usize,
-                          r: &mut [u64],
-                          g: &mut [u64],
-                          b: &mut [u64],
-                          n: &mut [u64],
-                          out: &mut [u8]| {
-            let row_off = dy * ow * 4;
+        let flush_band = |dy: usize, band: &mut [[u64; 4]], n: &mut [u64], dst: &mut [u8]| {
+            let row_off = dy * ow * comps;
             for x in 0..ow {
                 let cnt = n[x];
                 if cnt > 0 {
                     let half = cnt / 2;
-                    out[row_off + x * 4] = ((r[x] + half) / cnt).min(255) as u8;
-                    out[row_off + x * 4 + 1] = ((g[x] + half) / cnt).min(255) as u8;
-                    out[row_off + x * 4 + 2] = ((b[x] + half) / cnt).min(255) as u8;
-                    out[row_off + x * 4 + 3] = 255;
+                    for c in 0..comps {
+                        dst[row_off + x * comps + c] =
+                            ((band[x][c] + half) / cnt).min(255) as u8;
+                    }
                 }
-                r[x] = 0;
-                g[x] = 0;
-                b[x] = 0;
+                band[x] = [0; 4];
                 n[x] = 0;
             }
         };
@@ -402,62 +544,55 @@ impl StreamingPdf {
             for row_buf in chunk.chunks_exact(row_bytes) {
                 let dy = (sy * oh) / ih;
                 if dy != cur_dy {
-                    flush_band(
-                        cur_dy,
-                        &mut band_r,
-                        &mut band_g,
-                        &mut band_b,
-                        &mut band_n,
-                        &mut rgba,
-                    );
+                    flush_band(cur_dy, &mut band, &mut band_n, &mut out);
                     cur_dy = dy;
                 }
                 match comps {
                     3 => {
                         for dx in 0..ow {
                             let (x0, x1) = col_ranges[dx];
-                            let mut sr = 0u32;
-                            let mut sg = 0u32;
-                            let mut sb = 0u32;
+                            let mut s0 = 0u32;
+                            let mut s1 = 0u32;
+                            let mut s2 = 0u32;
                             for px in row_buf[x0 * 3..x1 * 3].chunks_exact(3) {
-                                sr += u32::from(px[0]);
-                                sg += u32::from(px[1]);
-                                sb += u32::from(px[2]);
+                                s0 += u32::from(px[0]);
+                                s1 += u32::from(px[1]);
+                                s2 += u32::from(px[2]);
                             }
-                            band_r[dx] += u64::from(sr);
-                            band_g[dx] += u64::from(sg);
-                            band_b[dx] += u64::from(sb);
+                            band[dx][0] += u64::from(s0);
+                            band[dx][1] += u64::from(s1);
+                            band[dx][2] += u64::from(s2);
                             band_n[dx] += (x1 - x0) as u64;
                         }
                     }
                     1 => {
                         for dx in 0..ow {
                             let (x0, x1) = col_ranges[dx];
-                            let mut sg = 0u32;
+                            let mut s0 = 0u32;
                             for &v in &row_buf[x0..x1] {
-                                sg += u32::from(v);
+                                s0 += u32::from(v);
                             }
-                            band_r[dx] += u64::from(sg);
-                            band_g[dx] += u64::from(sg);
-                            band_b[dx] += u64::from(sg);
+                            band[dx][0] += u64::from(s0);
                             band_n[dx] += (x1 - x0) as u64;
                         }
                     }
                     4 => {
                         for dx in 0..ow {
                             let (x0, x1) = col_ranges[dx];
-                            let mut sr = 0u32;
-                            let mut sg = 0u32;
-                            let mut sb = 0u32;
+                            let mut s0 = 0u32;
+                            let mut s1 = 0u32;
+                            let mut s2 = 0u32;
+                            let mut s3 = 0u32;
                             for px in row_buf[x0 * 4..x1 * 4].chunks_exact(4) {
-                                let k = 255u32 - u32::from(px[3]);
-                                sr += ((255u32 - u32::from(px[0])) * k) / 255;
-                                sg += ((255u32 - u32::from(px[1])) * k) / 255;
-                                sb += ((255u32 - u32::from(px[2])) * k) / 255;
+                                s0 += u32::from(px[0]);
+                                s1 += u32::from(px[1]);
+                                s2 += u32::from(px[2]);
+                                s3 += u32::from(px[3]);
                             }
-                            band_r[dx] += u64::from(sr);
-                            band_g[dx] += u64::from(sg);
-                            band_b[dx] += u64::from(sb);
+                            band[dx][0] += u64::from(s0);
+                            band[dx][1] += u64::from(s1);
+                            band[dx][2] += u64::from(s2);
+                            band[dx][3] += u64::from(s3);
                             band_n[dx] += (x1 - x0) as u64;
                         }
                     }
@@ -465,27 +600,31 @@ impl StreamingPdf {
                 }
                 sy += 1;
             }
+            let _ = free_tx.send(chunk);
         }
+        drop(free_tx);
         let _ = producer.join();
-        flush_band(
-            cur_dy,
-            &mut band_r,
-            &mut band_g,
-            &mut band_b,
-            &mut band_n,
-            &mut rgba,
-        );
+        flush_band(cur_dy, &mut band, &mut band_n, &mut out);
 
-        Ok(Some(Raster::from_rgba(out_w, out_h, rgba)))
+        Ok(out)
     }
 
     /// Extract the target page + its transitive indirect dependencies into a
-    /// compact standalone 1-page PDF buffer (typically 10–100 KB).
-    fn materialize_single_page_pdf(
+    /// compact standalone 1-page PDF buffer (typically 10–100 KB), streaming
+    /// any huge `/Image` XObjects actually referenced by `/Contents` down to
+    /// their exact CTM device-pixel dimensions while keeping `/Contents` and
+    /// all other page objects 100% untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_single_page_pdf_with_threshold(
         &mut self,
         page_id: u32,
         page_obj: &RawObj,
         inherited: &InheritedProps,
+        out_w: u32,
+        out_h: u32,
+        wpt: f64,
+        hpt: f64,
+        huge_image_threshold: u64,
     ) -> Result<Vec<u8>> {
         // Build the leaf page dict with inherited properties inlined and
         // `/Parent` stripped (will be set to `2 0 R`).
@@ -525,11 +664,19 @@ impl StreamingPdf {
         inject_before_dict_end(&mut page_dict, &extra);
 
         // Collect all transitively referenced indirect objects starting from `page_dict`.
+        enum StreamData {
+            None,
+            FromDisk(u64, u64),
+            Inline(Vec<u8>),
+        }
+
         let mut remap: HashMap<u32, u32> = HashMap::new();
         remap.insert(page_id, 3);
         let mut next_id = 4u32;
         let mut queue: VecDeque<u32> = VecDeque::new();
-        let mut collected: Vec<(u32, Vec<u8>, Option<(u64, u64)>)> = Vec::new();
+        let mut collected: Vec<(u32, u32, Vec<u8>, StreamData, Option<HugeFlateImageSpec>)> =
+            Vec::new();
+        let mut has_huge_image = false;
 
         for orig_ref in find_all_refs(&page_dict) {
             if orig_ref == 2 || orig_ref == page_id {
@@ -550,6 +697,10 @@ impl StreamingPdf {
             let obj = self.read_object(orig_id)?;
             let new_id = remap[&orig_id];
             let clean_body = strip_dict_key(&obj.body, b"Parent");
+            let huge_spec = Self::inspect_huge_flate_image(&obj, huge_image_threshold);
+            if huge_spec.is_some() {
+                has_huge_image = true;
+            }
             for child_ref in find_all_refs(&clean_body) {
                 if !remap.contains_key(&child_ref) {
                     remap.insert(child_ref, next_id);
@@ -558,10 +709,87 @@ impl StreamingPdf {
                 }
             }
             let stream_loc = match (obj.stream_offset, obj.stream_len) {
-                (Some(off), Some(len)) => Some((off, len)),
-                _ => None,
+                (Some(off), Some(len)) => StreamData::FromDisk(off, len),
+                _ => StreamData::None,
             };
-            collected.push((new_id, clean_body, stream_loc));
+            collected.push((orig_id, new_id, clean_body, stream_loc, huge_spec));
+        }
+
+        // If any huge Flate `/Image` XObject exists in the page's dependencies,
+        // parse the ACTUAL `/Contents` stream(s) to compute exact CTM-scaled
+        // target dimensions for every image actually painted by `Do`!
+        if has_huge_image {
+            let xobj_map = extract_dict_value_bytes(&page_dict, b"Resources")
+                .map(|rb| self.resolve_xobject_map(&rb))
+                .unwrap_or_default();
+            let mut content_ids: Vec<u32> = Vec::new();
+            if let Some(contents_val) = extract_dict_value_bytes(&page_dict, b"Contents") {
+                if let Some(single) = parse_single_ref(&contents_val) {
+                    content_ids.push(single);
+                } else {
+                    content_ids.extend(find_all_refs(&contents_val));
+                }
+            }
+            let mut combined_contents: Vec<u8> = Vec::new();
+            for cid in content_ids {
+                if let Ok(cobj) = self.read_object(cid) {
+                    if let Some(bytes) = self.read_decoded_stream_bounded(&cobj, 64 * 1024 * 1024) {
+                        if !combined_contents.is_empty() {
+                            combined_contents.push(b'\n');
+                        }
+                        combined_contents.extend_from_slice(&bytes);
+                    }
+                }
+            }
+            let sx = out_w as f64 / wpt.max(f64::MIN_POSITIVE);
+            let sy = out_h as f64 / hpt.max(f64::MIN_POSITIVE);
+            let mut used_targets: HashMap<u32, (u32, u32)> = HashMap::new();
+            if !combined_contents.is_empty() {
+                self.scan_stream_for_image_targets(
+                    &combined_contents,
+                    &xobj_map,
+                    Affine::IDENTITY,
+                    sx,
+                    sy,
+                    out_w,
+                    out_h,
+                    0,
+                    &mut used_targets,
+                );
+            }
+
+            // Replace ONLY huge Flate images with their exact CTM-downscaled
+            // native-channel buffers (or a harmless 1×1 stub if unreferenced in
+            // `/Contents`), preserving `/Contents` and all other page elements!
+            for (orig_id, _new_id, body, stream_data, huge_spec) in &mut collected {
+                let Some(spec) = *huge_spec else {
+                    continue;
+                };
+                let (dst_w, dst_h, raw_pixels) = if let Some(&(tw, th)) = used_targets.get(orig_id)
+                {
+                    let dw = tw.clamp(1, spec.img_w);
+                    let dh = th.clamp(1, spec.img_h);
+                    let pix = self.stream_downscale_flate_image(spec, dw, dh)?;
+                    (dw, dh, pix)
+                } else {
+                    // Never invoked by `/Contents`: keep `/Resources` valid with
+                    // a 1×1 placeholder without loading gigabytes into RAM.
+                    (1u32, 1u32, vec![0u8; spec.comps])
+                };
+
+                let mut new_dict = strip_dict_key(body, b"Width");
+                new_dict = strip_dict_key(&new_dict, b"Height");
+                new_dict = strip_dict_key(&new_dict, b"Length");
+                new_dict = strip_dict_key(&new_dict, b"Filter");
+                new_dict = strip_dict_key(&new_dict, b"DecodeParms");
+                let patch = format!(
+                    " /Width {dst_w} /Height {dst_h} /Length {}",
+                    raw_pixels.len()
+                );
+                inject_before_dict_end(&mut new_dict, patch.as_bytes());
+                *body = new_dict;
+                *stream_data = StreamData::Inline(raw_pixels);
+            }
         }
 
         // Remap references in `page_dict` (preserving `/Parent 2 0 R`!).
@@ -588,23 +816,31 @@ impl StreamingPdf {
         out.extend_from_slice(b"\nendobj\n");
 
         // 4..next_id: collected dependencies
-        collected.sort_by_key(|(id, _, _)| *id);
-        for (new_id, body, stream_loc) in collected {
+        collected.sort_by_key(|(_, id, _, _, _)| *id);
+        for (_orig_id, new_id, body, stream_data, _) in collected {
             let remapped_body = remap_refs(&body, &remap);
             offsets[new_id as usize] = out.len() as u64;
             out.extend_from_slice(format!("{new_id} 0 obj\n").as_bytes());
             out.extend_from_slice(&remapped_body);
-            if let Some((off, len)) = stream_loc {
-                out.extend_from_slice(b"\nstream\n");
-                self.file
-                    .seek(SeekFrom::Start(off))
-                    .map_err(|e| ReaderError::Pdf(format!("seek dep stream: {e}")))?;
-                let start_len = out.len();
-                out.resize(start_len + len as usize, 0);
-                self.file
-                    .read_exact(&mut out[start_len..])
-                    .map_err(|e| ReaderError::Pdf(format!("read dep stream: {e}")))?;
-                out.extend_from_slice(b"\nendstream");
+            match stream_data {
+                StreamData::None => {}
+                StreamData::FromDisk(off, len) => {
+                    out.extend_from_slice(b"\nstream\n");
+                    self.file
+                        .seek(SeekFrom::Start(off))
+                        .map_err(|e| ReaderError::Pdf(format!("seek dep stream: {e}")))?;
+                    let start_len = out.len();
+                    out.resize(start_len + len as usize, 0);
+                    self.file
+                        .read_exact(&mut out[start_len..])
+                        .map_err(|e| ReaderError::Pdf(format!("read dep stream: {e}")))?;
+                    out.extend_from_slice(b"\nendstream");
+                }
+                StreamData::Inline(bytes) => {
+                    out.extend_from_slice(b"\nstream\n");
+                    out.extend_from_slice(&bytes);
+                    out.extend_from_slice(b"\nendstream");
+                }
             }
             out.extend_from_slice(b"\nendobj\n");
         }
@@ -1659,6 +1895,136 @@ fn remap_refs(buf: &[u8], remap: &HashMap<u32, u32>) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    /// Build a minimal valid PDF with:
+    /// - `/ImUsed`: Flate-compressed solid-blue (0, 80, 220) 64×64 RGB image
+    ///   drawn strictly inside `[40..200] × [40..160]` via `cm /ImUsed Do`
+    /// - `/ImUnused`: Flate-compressed solid-green (0, 255, 0) 64×64 RGB image
+    ///   present in `/Resources /XObject` but NEVER referenced in `/Contents`
+    /// - A solid black 100×100 square at `[240..340] × [40..140]`
+    /// - A solid red 120×20 bar at `[60..180] × [90..110]` painted OVER `/ImUsed`
+    fn build_content_aware_streaming_pdf() -> Vec<u8> {
+        let mut blue_raw = Vec::with_capacity(64 * 64 * 3);
+        for _ in 0..(64 * 64) {
+            blue_raw.extend_from_slice(&[0u8, 80, 220]);
+        }
+        let mut enc_blue = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc_blue.write_all(&blue_raw).unwrap();
+        let blue_z = enc_blue.finish().unwrap();
+
+        let mut green_raw = Vec::with_capacity(64 * 64 * 3);
+        for _ in 0..(64 * 64) {
+            green_raw.extend_from_slice(&[0u8, 255, 0]);
+        }
+        let mut enc_green = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc_green.write_all(&green_raw).unwrap();
+        let green_z = enc_green.finish().unwrap();
+
+        // Page 400×200 pt (origin bottom-left):
+        // 1. Draw /ImUsed into [40..200] x [40..160] (160x120)
+        // 2. Draw solid black rect at [240..340] x [40..140]
+        // 3. Draw solid red bar OVER /ImUsed at [60..180] x [90..110]
+        let contents = b"q 160 0 0 120 40 40 cm /ImUsed Do Q\n0 0 0 rg 240 40 100 100 re f\n1 0 0 rg 60 90 120 20 re f\n";
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut offsets = vec![0usize; 7];
+
+        offsets[1] = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets[2] = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+        offsets[3] = out.len();
+        out.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Resources << /XObject << /ImUnused 5 0 R /ImUsed 4 0 R >> >> /Contents 6 0 R >>\nendobj\n",
+        );
+
+        offsets[4] = out.len();
+        out.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                blue_z.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&blue_z);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        offsets[5] = out.len();
+        out.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                green_z.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&green_z);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        offsets[6] = out.len();
+        out.extend_from_slice(
+            format!("6 0 obj\n<< /Length {} >>\nstream\n", contents.len()).as_bytes(),
+        );
+        out.extend_from_slice(contents);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn streaming_huge_image_respects_contents_ctm_and_other_elements() {
+        let pdf_bytes = build_content_aware_streaming_pdf();
+        let tmp = std::env::temp_dir().join(format!(
+            "reader_core_stream_ctm_test_{}.pdf",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &pdf_bytes).unwrap();
+
+        let mut spdf = StreamingPdf::open(&tmp).unwrap();
+        let (page_id, page_obj, inherited) = spdf.locate_page(0).unwrap();
+        // Trigger streaming downscale on our 64×64×3 = 12,288 B images via threshold 4096.
+        let standalone = spdf
+            .materialize_single_page_pdf_with_threshold(
+                page_id, &page_obj, &inherited, 400, 200, 400.0, 200.0, 4096,
+            )
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let fast = FastPdf::open(standalone).unwrap();
+        let raster = fast.render_fit(0, 400).unwrap();
+        assert_eq!((raster.width, raster.height), (400, 200));
+
+        let px = |x: u32, y_top: u32| -> [u8; 3] {
+            let off = ((y_top * raster.width + x) * 4) as usize;
+            [raster.rgba[off], raster.rgba[off + 1], raster.rgba[off + 2]]
+        };
+
+        // Outside all shapes (top-left margin): pure white, NOT green /ImUnused or stretched /ImUsed!
+        assert_eq!(px(10, 10), [255, 255, 255]);
+        // Inside /ImUsed [40..200] x [40..160] (PDF y=140 => top-down y=60): blue (0, 80, 220)
+        assert_eq!(px(100, 60), [0, 80, 220]);
+        // Red bar painted OVER /ImUsed (PDF y=100 => top-down y=100): red (255, 0, 0)
+        assert_eq!(px(120, 100), [255, 0, 0]);
+        // Black square [240..340] x [40..140] (PDF y=90 => top-down y=110): black (0, 0, 0)
+        assert_eq!(px(290, 110), [0, 0, 0]);
+    }
 }
 
 fn remap_refs_preserving_parent(buf: &[u8], remap: &HashMap<u32, u32>) -> Vec<u8> {

@@ -67,7 +67,7 @@ fn main() {
     emit(format!("{{\"paso\":\"motor\",\"nombre\":\"reader-core\",\"version\":{}}}", json_str(version)));
 
     let t = Instant::now();
-    let mut doc = match EngineDoc::open(Path::new(path)) {
+    let doc = match EngineDoc::open(Path::new(path)) {
         Ok(d) => d,
         Err(e) => {
             error("abrir", 0, &e.to_string());
@@ -77,6 +77,7 @@ fn main() {
     let pages = doc.page_count();
     emit(format!("{{\"paso\":\"abrir\",\"s\":{:.6},\"paginas\":{pages}}}", t.elapsed().as_secs_f64()));
 
+    let mut session = doc.session();
     let mut errors = 0usize;
     for a in &args[4..] {
         let n: usize = a.parse().unwrap_or(0);
@@ -94,7 +95,7 @@ fn main() {
                 continue;
             }
         };
-        let bm = match doc.render_fit(n - 1, side) {
+        let bm = match session.render_fit(n - 1, side) {
             Ok(b) => b,
             Err(e) => {
                 error("pagina", n, &e.to_string());
