@@ -1,34 +1,19 @@
-//! Minimal PDF opening & zero-copy pixel conversion helpers for `pdf_fast`.
+//! Minimal PDF opening & safe pixel extraction helpers for `pdf_fast`.
 
 use std::sync::Arc;
 
 use hayro::hayro_syntax::Pdf;
-use hayro::vello_cpu::color::Rgba8;
+use hayro::vello_cpu::Pixmap;
 
 use crate::error::{ReaderError, Result};
 
-/// Zero-copy reinterpret of a `Vec<Rgba8>` into a `Vec<u8>`.
+/// Extract straight RGBA bytes from a `vello_cpu::Pixmap` rendered onto an
+/// opaque background (where every pixel has `a == 255`, so premultiplied
+/// `PremulRgba8` is bit-identical to unpremultiplied RGBA8 — zero `unsafe` and
+/// zero per-pixel alpha division).
 #[inline]
-pub(crate) fn rgba8_vec_to_bytes(pixels: Vec<Rgba8>) -> Vec<u8> {
-    const {
-        assert!(core::mem::size_of::<Rgba8>() == 4);
-        assert!(core::mem::align_of::<Rgba8>() == 1);
-    }
-    let mut pixels = core::mem::ManuallyDrop::new(pixels);
-    let ptr = pixels.as_mut_ptr().cast::<u8>();
-    let len = pixels
-        .len()
-        .checked_mul(4)
-        .expect("rgba8 byte length overflow");
-    let cap = pixels
-        .capacity()
-        .checked_mul(4)
-        .expect("rgba8 byte capacity overflow");
-    // SAFETY: `Rgba8` is `#[repr(C)]` with 4 `u8` fields (size 4, align 1 ==
-    // align_of::<u8>()), so the allocation layout `(cap * 4, 1)` matches
-    // `Vec<u8>`'s allocator layout identically, all `len * 4` bytes are
-    // initialized, and `ManuallyDrop` prevents double-free.
-    unsafe { Vec::from_raw_parts(ptr, len, cap) }
+pub(crate) fn opaque_pixmap_to_rgba(pixmap: &Pixmap) -> Vec<u8> {
+    pixmap.data_as_u8_slice().to_vec()
 }
 
 /// Open a `Pdf` with automatic comment sanitization for small/medium files

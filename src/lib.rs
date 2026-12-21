@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `reader-core` — Standalone high-performance pure-Rust PDF rendering engine.
 //!
 //! Combines:
@@ -87,6 +89,46 @@ impl EngineDoc {
     pub fn render_fit(&mut self, index: usize, max_side_px: u32) -> Result<Raster> {
         match self {
             Self::InMemory(d) => d.render_fit(index, max_side_px),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(d) => d.render_fit(index, max_side_px),
+        }
+    }
+
+    /// Create a reusable rendering session that persists parsed fonts, glyph
+    /// outlines, XObject caches, and rasteriser buffers across multiple pages.
+    pub fn session(&mut self) -> EngineSession<'_> {
+        match self {
+            Self::InMemory(d) => EngineSession::InMemory(d, pdf_fast::FastSessionCache::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(d) => EngineSession::Streaming(d),
+        }
+    }
+}
+
+/// Reusable multi-page rendering session holding persistent `hayro::RenderCache`
+/// and `vello_cpu` buffers across pages (eliminates redundant font/outline/XObject
+/// reparsing and buffer reallocations when scrolling through a document).
+pub enum EngineSession<'a> {
+    InMemory(&'a FastPdf, pdf_fast::FastSessionCache<'a>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Streaming(&'a mut StreamingPdf),
+}
+
+impl<'a> EngineSession<'a> {
+    /// Page size `(width_pt, height_pt)` in PDF points (0-based `index`).
+    pub fn page_size(&mut self, index: usize) -> Result<(f32, f32)> {
+        match self {
+            Self::InMemory(d, _) => d.page_size(index),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(d) => d.page_size(index),
+        }
+    }
+
+    /// Render 0-based page `index` fitted so its longest edge equals `max_side_px`,
+    /// reusing cached document resources across calls.
+    pub fn render_fit(&mut self, index: usize, max_side_px: u32) -> Result<Raster> {
+        match self {
+            Self::InMemory(d, cache) => d.render_fit_with_session(index, max_side_px, cache),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streaming(d) => d.render_fit(index, max_side_px),
         }

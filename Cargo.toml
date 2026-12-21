@@ -2,7 +2,7 @@
 
 [package]
 name = "reader-core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
@@ -37,6 +37,7 @@ wasm-bindgen = { version = "0.2.127", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 rayon = "1.12"
+vello_cpu = { version = "0.0.8", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
 
 [package.metadata.wasm-pack.profile.release]
 # Avoid older Binaryen wasm-opt (e.g. v108) corrupting multi-table externref exports;
