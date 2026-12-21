@@ -2208,7 +2208,8 @@
             <button id="btn-sfx" class="ink-btn active" title="Toggle 35mm slide projector click">SFX: ON</button>
             <button id="btn-logs" class="ink-btn" title="Toggle live loading & cache logs">Logs</button>
             <button id="btn-controls" class="ink-btn">? Controls</button>
-            <button id="btn-sample-wec" class="ink-btn" role="menuitem" data-sample="whole-earth">Open Whole Earth 1968</button>
+            <button id="btn-sample-wec" class="ink-btn" role="menuitem" data-sample="whole-earth-hires">Open Whole Earth 1968 &middot; 287 MB</button>
+            <button id="btn-sample-wec-stream" class="ink-btn" role="menuitem" data-sample="whole-earth">Stream Whole Earth &middot; 431 MB</button>
           </div>
         </div>
       </div>
@@ -2235,7 +2236,7 @@
                     fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round" />
             </svg>
             <div class="cover-actions">
-              <button id="btn-sample-wec-cover" class="ink-btn" data-sample="whole-earth" title="Open Whole Earth Catalog 1968 inside reader-core">Open Whole Earth 1968</button>
+              <button id="btn-sample-wec-cover" class="ink-btn" data-sample="whole-earth-hires" title="Open Whole Earth Catalog 1968 · HiRes OCR (287 MB) inside reader-core">Open Whole Earth 1968 &middot; 287 MB</button>
               <div class="cover-add-wrap">
                 <button id="btn-cover-add" class="ink-btn accent-btn cover-add-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Open local PDF or paste URL to stream">+</button>
                 <div id="cover-add-menu" class="cover-add-menu" role="menu">
@@ -2370,6 +2371,16 @@
     } from "./session-recorder.js";
 
     const SAMPLES = {
+      "whole-earth-hires": {
+        url: "https://katospiegel.s3.hf.co/reader-library/samples/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf?AWSAccessKeyId=HFAKFyiDancQxdVHpeVh0AOQ7kWpT8K&Signature=17sWzdL9ohuhi72PYKOJWSl3%2FgE%3D&Expires=1800473910",
+        releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
+        downloadName: "Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
+        downloadMb: 287,
+        label: "Whole Earth 1968",
+        approxMb: 287,
+        fileSize: 300573867,
+        stream: false,
+      },
       "whole-earth": {
         url: "https://katospiegel.s3.hf.co/reader-library/samples/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=HFAKFyiDancQxdVHpeVh0AOQ7kWpT8K%2F20261221%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261221T163253Z&X-Amz-Expires=2592000&X-Amz-SignedHeaders=host&X-Amz-Signature=ab6637257d4ca61b161fb78ca7f65e69079c2f196e6088f66fa8a5301a0a499d",
         releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
@@ -2378,6 +2389,7 @@
         label: "Whole Earth 1968",
         approxMb: 431,
         fileSize: 452279188,
+        stream: true,
       },
     };
     const APP_VERSION = "v0.1.1";
@@ -7260,18 +7272,21 @@
         return;
       }
       primePageRiffleSound();
-      try {
-        const started = await streamRemotePdfViaRange(spec.url, spec.label, {
-          originEl,
-          sampleKey: key,
-          knownFileSize: spec.fileSize || 0,
-        });
-        if (started) return;
-      } catch (err) {
-        if (err?.name === "AbortError") return;
-        pushLog("STREAM", `Range stream fallback (${err?.message || err})`);
+      if (spec.stream !== false) {
+        try {
+          const started = await streamRemotePdfViaRange(spec.url, spec.label, {
+            originEl,
+            sampleKey: key,
+            knownFileSize: spec.fileSize || 0,
+          });
+          if (started) return;
+        } catch (err) {
+          if (err?.name === "AbortError") return;
+          pushLog("STREAM", `Range stream fallback (${err?.message || err})`);
+        }
       }
-      const tx = beginButtonTransfer(originEl, `Streaming 0%`);
+      const verb = spec.stream === false ? "Loading" : "Streaming";
+      const tx = beginButtonTransfer(originEl, `${verb} 0%`);
       try {
         const buf = await fetchPdfWithProgress(spec.url, spec.label, spec.approxMb || 0, originEl, {
           signal: tx.controller.signal,
@@ -7280,7 +7295,7 @@
           onCancel: () => tx.abortNow(),
           onProgress: (compact) => {
             const m = compact.match(/(\d+)%/);
-            tx.update(m ? `Streaming ${m[1]}%` : `Streaming…`, m ? Number(m[1]) : null);
+            tx.update(m ? `${verb} ${m[1]}%` : `${verb}…`, m ? Number(m[1]) : null);
           },
         });
         tx.finish();
