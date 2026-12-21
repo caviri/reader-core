@@ -30,6 +30,17 @@ use crate::raster::Raster;
 /// decoded via disk-streaming scanline box-filtering instead of full RAM load.
 const HUGE_IMAGE_RAW_BYTES: u64 = 256 * 1024 * 1024;
 
+/// First read of an object's header and dictionary, and how far that read
+/// may grow for an object that does not end inside it.
+const OBJECT_WINDOW_BYTES: u64 = 64 * 1024;
+const MAX_OBJECT_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How many indirect `/Length` objects may be followed in a row.
+const MAX_LENGTH_INDIRECTION: u32 = 4;
+
+/// Ceiling on a decoded cross-reference stream, whatever the file claims.
+const MAX_XREF_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Decoded metadata for a huge `/Subtype /Image` XObject eligible for
 /// disk-streaming scanline box-filter downscaling.
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +104,7 @@ pub struct StreamingPdf {
     objstm_cache: HashMap<u32, DecodedObjStm>,
     objstm_lru: VecDeque<u32>,
     last_located: Option<(usize, u32, RawObj, InheritedProps)>,
+    length_depth: u32,
 }
 
 impl StreamingPdf {
@@ -117,6 +129,7 @@ impl StreamingPdf {
             objstm_cache: HashMap::new(),
             objstm_lru: VecDeque::new(),
             last_located: None,
+            length_depth: 0,
         };
 
         let catalog = pdf.read_object(root_id)?;
@@ -978,20 +991,33 @@ impl StreamingPdf {
 
         // Read enough bytes to cover the object header + dictionary (streams are
         // NOT read into memory here; we only record their file offset & length).
-        let to_read = (self.file_len - offset).min(65536) as usize;
-        let mut buf = vec![0u8; to_read];
-        self.file
-            .read_exact(&mut buf)
-            .map_err(|e| ReaderError::Pdf(format!("read obj @{offset}: {e}")))?;
+        // Most objects end within the first window; a `/Kids` array of a few
+        // thousand pages or a long `/W` array does not, so the window grows
+        // until the object ends, the file ends, or it is plainly not an object.
+        let available = self.file_len.saturating_sub(offset);
+        let mut window = available.min(OBJECT_WINDOW_BYTES) as usize;
+        let mut buf: Vec<u8> = Vec::new();
+        let (body_start, body_end, stream_rel) = loop {
+            let old = buf.len();
+            buf.resize(window, 0);
+            self.file
+                .read_exact(&mut buf[old..])
+                .map_err(|e| ReaderError::Pdf(format!("read obj @{offset}: {e}")))?;
 
-        // Skip `<id> <gen> obj`.
-        let obj_kw = find_keyword(&buf, b"obj")
-            .ok_or_else(|| ReaderError::Pdf(format!("missing `obj` keyword @{offset}")))?;
-        let body_start = skip_ws(&buf, obj_kw + 3);
+            // Skip `<id> <gen> obj`.
+            let obj_kw = find_keyword(&buf, b"obj")
+                .ok_or_else(|| ReaderError::Pdf(format!("missing `obj` keyword @{offset}")))?;
+            let body_start = skip_ws(&buf, obj_kw + 3);
 
-        // Find end of object body: either `stream` (after a dict `>>`) or `endobj`.
-        let (body_end, stream_rel) = find_body_end(&buf, body_start)
-            .ok_or_else(|| ReaderError::Pdf(format!("unterminated object @{offset}")))?;
+            // Find end of object body: either `stream` (after a dict `>>`) or `endobj`.
+            if let Some((body_end, stream_rel)) = find_body_end(&buf, body_start) {
+                break (body_start, body_end, stream_rel);
+            }
+            if window as u64 >= available.min(MAX_OBJECT_WINDOW_BYTES) {
+                return Err(ReaderError::Pdf(format!("unterminated object @{offset}")));
+            }
+            window = (window as u64 * 4).min(available).min(MAX_OBJECT_WINDOW_BYTES) as usize;
+        };
 
         let mut body = buf[body_start..body_end].to_vec();
         blank_pdf_comments_in_slice(&mut body);
@@ -1001,8 +1027,15 @@ impl StreamingPdf {
             let stream_len = if let Some(direct_len) = extract_dict_int(&body, b"Length") {
                 Some(direct_len.max(0) as u64)
             } else if let Some(len_ref) = extract_dict_ref(&body, b"Length") {
-                let len_obj = self.read_object(len_ref)?;
-                parse_plain_int(&len_obj.body).map(|v| v.max(0) as u64)
+                // An indirect `/Length` is a plain integer object. One that is
+                // itself a stream with an indirect `/Length` is a loop.
+                if self.length_depth >= MAX_LENGTH_INDIRECTION {
+                    return Err(ReaderError::Pdf("indirect /Length refers to itself".into()));
+                }
+                self.length_depth += 1;
+                let len_obj = self.read_object(len_ref);
+                self.length_depth -= 1;
+                parse_plain_int(&len_obj?.body).map(|v| v.max(0) as u64)
             } else {
                 None
             };
@@ -1069,9 +1102,17 @@ fn load_xref_chain(
             .map_err(|e| ReaderError::Pdf(format!("probe xref: {e}")))?;
         let trimmed = skip_ws(&probe[..n], 0);
         if probe[trimmed..n].starts_with(b"xref") {
-            let (r, prev) = parse_classic_xref(file, file_len, off, xref)?;
+            let (r, prev, xref_stm) = parse_classic_xref(file, file_len, off, xref)?;
             if root_id.is_none() {
                 root_id = r;
+            }
+            // Hybrid-reference file (ISO 32000-1 §7.5.8.4): the objects the
+            // classic table lists as free live in the stream `/XRefStm` names,
+            // and are looked up after this section and before `/Prev`.
+            if let Some(stm_off) = xref_stm {
+                if stm_off < file_len && seen.insert(stm_off) {
+                    parse_xref_stream(file, file_len, stm_off, xref)?;
+                }
             }
             cur_offset = prev;
         } else {
@@ -1086,58 +1127,122 @@ fn load_xref_chain(
     root_id.ok_or_else(|| ReaderError::Pdf("trailer missing /Root".into()))
 }
 
+/// The streaming reader copies stream bytes as they are on disk, so it cannot
+/// serve a document whose streams are encrypted. Saying so at open lets the
+/// caller hand the file to a reader that can decrypt it.
+fn reject_encrypted(trailer_dict: &[u8]) -> Result<()> {
+    if find_top_level_dict_entry(trailer_dict, b"Encrypt").is_some() {
+        return Err(ReaderError::Pdf(
+            "encrypted document: not supported by the streaming reader".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Grow `xref` to hold `start + count` slots, refusing counts no file of this
+/// size could contain (every object costs at least one byte).
+fn reserve_xref_slots(
+    xref: &mut Vec<XRefSlot>,
+    start: usize,
+    count: usize,
+    file_len: u64,
+) -> Result<()> {
+    let end = start
+        .checked_add(count)
+        .filter(|&end| end as u64 <= file_len)
+        .ok_or_else(|| ReaderError::Pdf("xref section larger than the file".into()))?;
+    if xref.len() < end {
+        xref.resize(end, XRefSlot::Free);
+    }
+    Ok(())
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Returns `(root, prev, xref_stm)` from a classic `xref ... trailer << >>`
+/// section. The section is read as bytes: whatever follows the trailer is
+/// usually binary (the next revision's objects, or a linearised file's first
+/// page), so nothing here may assume the read window is text.
 fn parse_classic_xref(
     file: &mut File,
     file_len: u64,
     off: u64,
     xref: &mut Vec<XRefSlot>,
-) -> Result<(Option<u32>, Option<u64>)> {
+) -> Result<(Option<u32>, Option<u64>, Option<u64>)> {
+    const STEP: usize = 1024 * 1024;
+    const MAX_SECTION: usize = 64 * 1024 * 1024;
+
     file.seek(SeekFrom::Start(off))
         .map_err(|e| ReaderError::Pdf(format!("seek classic xref: {e}")))?;
-    let to_read = (file_len - off).min(64 * 1024 * 1024) as usize;
-    let mut buf = vec![0u8; to_read];
-    file.read_exact(&mut buf)
-        .map_err(|e| ReaderError::Pdf(format!("read classic xref: {e}")))?;
+    let available = (file_len - off).min(MAX_SECTION as u64) as usize;
 
-    let text = std::str::from_utf8(&buf)
-        .unwrap_or_else(|_| std::str::from_utf8(&buf[..buf.len().min(65536)]).unwrap_or(""));
-    let trailer_pos = text
-        .find("trailer")
-        .ok_or_else(|| ReaderError::Pdf("classic xref missing trailer".into()))?;
-    let table_str = &text[..trailer_pos];
-    let mut lines = table_str.lines();
-    // Skip `xref` line.
-    while let Some(l) = lines.next() {
-        if l.trim() == "xref" {
+    // Read forward until the `trailer` keyword and the whole of its
+    // dictionary are in the window. The table itself holds only digits,
+    // `n`, `f` and white space, so the first `trailer` is the real one.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut trailer_pos: Option<usize> = None;
+    let mut dict_span: Option<(usize, usize)> = None;
+    while buf.len() < available {
+        let old = buf.len();
+        let want = (available - old).min(STEP);
+        buf.resize(old + want, 0);
+        file.read_exact(&mut buf[old..])
+            .map_err(|e| ReaderError::Pdf(format!("read classic xref: {e}")))?;
+        if trailer_pos.is_none() {
+            let from = old.saturating_sub(b"trailer".len());
+            trailer_pos = find_bytes(&buf[from..], b"trailer").map(|p| p + from);
+        }
+        if let Some(tp) = trailer_pos {
+            if let Some(rel) = find_bytes(&buf[tp..], b"<<") {
+                let start = tp + rel;
+                let end = skip_pdf_value(&buf, start);
+                if end < buf.len() || buf.len() == available {
+                    dict_span = Some((start, end));
+                    break;
+                }
+            }
+        }
+    }
+    let trailer_pos =
+        trailer_pos.ok_or_else(|| ReaderError::Pdf("classic xref missing trailer".into()))?;
+
+    let mut lines = buf[..trailer_pos]
+        .split(|&b| b == b'\n' || b == b'\r')
+        .map(|l| l.trim_ascii())
+        .filter(|l| !l.is_empty());
+    let parse_num = |tok: &[u8]| -> Option<u64> { std::str::from_utf8(tok).ok()?.parse().ok() };
+
+    // Skip the `xref` line.
+    for l in lines.by_ref() {
+        if l == b"xref" {
             break;
         }
     }
 
     while let Some(line) = lines.next() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let mut parts = t.split_whitespace();
-        let (Some(s_str), Some(c_str)) = (parts.next(), parts.next()) else {
+        let mut parts = line.split(|b| b.is_ascii_whitespace()).filter(|t| !t.is_empty());
+        let (Some(start), Some(count)) = (
+            parts.next().and_then(parse_num),
+            parts.next().and_then(parse_num),
+        ) else {
             break;
         };
-        let (Ok(start), Ok(count)) = (s_str.parse::<usize>(), c_str.parse::<usize>()) else {
-            break;
-        };
-        if xref.len() < start + count {
-            xref.resize(start + count, XRefSlot::Free);
-        }
+        let (start, count) = (start as usize, count as usize);
+        reserve_xref_slots(xref, start, count, file_len)?;
         for i in 0..count {
             let Some(entry_line) = lines.next() else {
                 break;
             };
-            let mut ep = entry_line.split_whitespace();
-            let (Some(o_str), Some(_g_str), Some(flag)) = (ep.next(), ep.next(), ep.next()) else {
+            let mut ep = entry_line
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|t| !t.is_empty());
+            let (Some(o_tok), Some(_gen), Some(flag)) = (ep.next(), ep.next(), ep.next()) else {
                 continue;
             };
-            if flag == "n" {
-                if let Ok(entry_off) = o_str.parse::<u64>() {
+            if flag == b"n" {
+                if let Some(entry_off) = parse_num(o_tok) {
                     if matches!(xref[start + i], XRefSlot::Free) {
                         xref[start + i] = XRefSlot::Raw { offset: entry_off };
                     }
@@ -1146,16 +1251,19 @@ fn parse_classic_xref(
         }
     }
 
-    let mut trailer_bytes = buf[trailer_pos..].to_vec();
-    blank_pdf_comments_in_slice(&mut trailer_bytes);
-    let dict_off = trailer_bytes
-        .windows(2)
-        .position(|w| w == b"<<")
-        .unwrap_or(0);
-    let trailer_dict = &trailer_bytes[dict_off..];
-    let root = extract_dict_ref(trailer_dict, b"Root");
-    let prev = extract_dict_int(trailer_dict, b"Prev").map(|v| v as u64);
-    Ok((root, prev))
+    let Some((dict_start, dict_end)) = dict_span else {
+        return Ok((None, None, None));
+    };
+    let mut trailer_dict = buf[dict_start..dict_end].to_vec();
+    blank_pdf_comments_in_slice(&mut trailer_dict);
+    reject_encrypted(&trailer_dict)?;
+    let root = extract_dict_ref(&trailer_dict, b"Root");
+    let non_negative = |key: &[u8]| {
+        extract_dict_int(&trailer_dict, key)
+            .filter(|&v| v >= 0)
+            .map(|v| v as u64)
+    };
+    Ok((root, non_negative(b"Prev"), non_negative(b"XRefStm")))
 }
 
 fn parse_xref_stream(
@@ -1181,14 +1289,23 @@ fn parse_xref_stream(
     let mut dict = head[body_start..body_end].to_vec();
     blank_pdf_comments_in_slice(&mut dict);
 
+    reject_encrypted(&dict)?;
     let size = extract_dict_int(&dict, b"Size").unwrap_or(0).max(0) as usize;
+    let stream_off = off + stream_rel as u64;
     let length = extract_dict_int(&dict, b"Length")
-        .ok_or_else(|| ReaderError::Pdf("xref stream missing /Length".into()))?
-        as usize;
+        .ok_or_else(|| ReaderError::Pdf("xref stream missing /Length".into()))?;
+    // Everything below is sized by numbers the file states about itself.
+    if length < 0 || length as u64 > file_len.saturating_sub(stream_off) {
+        return Err(ReaderError::Pdf("xref stream /Length runs past the file".into()));
+    }
+    let length = length as usize;
     let w = extract_dict_int_array(&dict, b"W")
         .ok_or_else(|| ReaderError::Pdf("xref stream missing /W".into()))?;
     if w.len() != 3 {
         return Err(ReaderError::Pdf("xref /W must have 3 entries".into()));
+    }
+    if w.iter().any(|&n| !(0..=8).contains(&n)) {
+        return Err(ReaderError::Pdf("xref /W field width out of range".into()));
     }
     let (w0, w1, w2) = (w[0] as usize, w[1] as usize, w[2] as usize);
     let stride = w0 + w1 + w2;
@@ -1200,7 +1317,6 @@ fn parse_xref_stream(
     let root = extract_dict_ref(&dict, b"Root");
     let prev = extract_dict_int(&dict, b"Prev").map(|v| v as u64);
 
-    let stream_off = off + stream_rel as u64;
     file.seek(SeekFrom::Start(stream_off))
         .map_err(|e| ReaderError::Pdf(format!("seek xref stream body: {e}")))?;
     let mut compressed = vec![0u8; length];
@@ -1210,10 +1326,16 @@ fn parse_xref_stream(
     let mut raw = if extract_dict_name(&dict, b"Filter").as_deref() == Some(b"FlateDecode")
         || extract_dict_first_name_in_array(&dict, b"Filter").as_deref() == Some(b"FlateDecode")
     {
-        let mut z = ZlibDecoder::new(&compressed[..]);
-        let mut buf = Vec::with_capacity(size * stride);
+        // An entry is at most 24 bytes and there cannot be more entries than
+        // bytes in the file, so anything longer is not a table.
+        let limit = file_len.saturating_mul(24).min(MAX_XREF_STREAM_BYTES);
+        let mut z = ZlibDecoder::new(&compressed[..]).take(limit + 1);
+        let mut buf = Vec::new();
         z.read_to_end(&mut buf)
             .map_err(|e| ReaderError::Pdf(format!("inflate xref stream: {e}")))?;
+        if buf.len() as u64 > limit {
+            return Err(ReaderError::Pdf("xref stream inflates past any plausible table".into()));
+        }
         buf
     } else {
         compressed
@@ -1223,14 +1345,15 @@ fn parse_xref_stream(
     if let Some(dp) = extract_dict_value_bytes(&dict, b"DecodeParms") {
         let predictor = extract_dict_int(&dp, b"Predictor").unwrap_or(1);
         if predictor >= 10 {
-            let cols = extract_dict_int(&dp, b"Columns").unwrap_or(stride as i64) as usize;
-            raw = undo_png_predictor(&raw, cols)?;
+            let cols = extract_dict_int(&dp, b"Columns").unwrap_or(stride as i64);
+            if cols <= 0 || cols as u64 > file_len {
+                return Err(ReaderError::Pdf("xref stream /Columns out of range".into()));
+            }
+            raw = undo_png_predictor(&raw, cols as usize)?;
         }
     }
 
-    if xref.len() < size {
-        xref.resize(size, XRefSlot::Free);
-    }
+    reserve_xref_slots(xref, 0, size, file_len)?;
 
     let read_be = |slice: &[u8]| -> u64 {
         let mut v = 0u64;
@@ -1244,9 +1367,7 @@ fn parse_xref_stream(
     for pair in index.chunks_exact(2) {
         let start = pair[0].max(0) as usize;
         let count = pair[1].max(0) as usize;
-        if xref.len() < start + count {
-            xref.resize(start + count, XRefSlot::Free);
-        }
+        reserve_xref_slots(xref, start, count, file_len)?;
         for i in 0..count {
             if pos + stride > raw.len() {
                 break;
@@ -1480,7 +1601,8 @@ fn find_top_level_dict_entry(dict: &[u8], key: &[u8]) -> Option<(usize, usize, u
 
     while i < dict.len() {
         i = skip_ws(dict, i);
-        if dict[i..].starts_with(b">>") {
+        // A dictionary cut off before its `>>` ends here, not one byte later.
+        if i >= dict.len() || dict[i..].starts_with(b">>") {
             break;
         }
         if dict[i] != b'/' {
@@ -1720,7 +1842,8 @@ fn parse_dict_ref_entries(dict: &[u8]) -> Vec<(Vec<u8>, u32)> {
     i += 2;
     while i < dict.len() {
         i = skip_ws(dict, i);
-        if dict[i..].starts_with(b">>") {
+        // A dictionary cut off before its `>>` ends here, not one byte later.
+        if i >= dict.len() || dict[i..].starts_with(b">>") {
             break;
         }
         if dict[i] != b'/' {
@@ -1986,6 +2109,79 @@ mod tests {
                 .as_bytes(),
         );
         out
+    }
+
+    /// A one-page document whose cross-reference section is a classic table
+    /// of `entries` slots, followed by whatever `after_eof` holds.
+    fn classic_pdf(entries: usize, trailer_extra: &str, after_eof: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for body in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        ] {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", offsets.len()).as_bytes());
+        }
+        let xref_off = out.len();
+        out.extend_from_slice(format!("xref\n0 {entries}\n0000000000 65535 f \n").as_bytes());
+        for i in 1..entries {
+            match offsets.get(i - 1) {
+                Some(off) => out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes()),
+                None => out.extend_from_slice(b"0000000000 65535 f \n"),
+            }
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {entries} /Root 1 0 R {trailer_extra}>>\n").as_bytes(),
+        );
+        out.extend_from_slice(after_eof);
+        out.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    fn open_bytes(name: &str, bytes: &[u8]) -> Result<StreamingPdf> {
+        let tmp = std::env::temp_dir().join(format!(
+            "reader_core_stream_{name}_{}.pdf",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, bytes).unwrap();
+        let opened = StreamingPdf::open(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        opened
+    }
+
+    /// What follows a classic table is the next revision's objects, or a
+    /// linearised file's first page: binary, and no part of the table.
+    #[test]
+    fn a_long_classic_table_followed_by_binary_data_opens() {
+        // 5,000 slots is a 100 KiB table: past any fixed first window.
+        let binary: Vec<u8> = (0..4096u32).map(|i| (i * 197 + 131) as u8).collect();
+        let pdf = classic_pdf(5_000, "", &binary);
+        let doc = open_bytes("binary_tail", &pdf).expect("the table is read as bytes");
+        assert_eq!(doc.page_count(), 1);
+    }
+
+    #[test]
+    fn an_encrypted_document_is_refused_at_open() {
+        let pdf = classic_pdf(4, "/Encrypt 9 0 R ", b"");
+        assert!(open_bytes("encrypted", &pdf).is_err());
+    }
+
+    #[test]
+    fn a_trailer_cut_off_before_its_end_is_an_error_and_not_a_panic() {
+        let mut pdf = classic_pdf(4, "", b"");
+        let cut = pdf.windows(2).rposition(|w| w == b">>").unwrap();
+        pdf.drain(cut..cut + 2);
+        let _ = open_bytes("cut_trailer", &pdf);
+    }
+
+    #[test]
+    fn a_table_claiming_more_objects_than_the_file_has_bytes_is_refused() {
+        let pdf = classic_pdf(4, "", b"");
+        let text = String::from_utf8(pdf).unwrap();
+        let huge = text.replacen("xref\n0 4\n", "xref\n0 99999999999\n", 1);
+        assert!(open_bytes("huge_count", huge.as_bytes()).is_err());
     }
 
     #[test]
