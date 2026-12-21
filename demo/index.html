@@ -521,11 +521,7 @@
         transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
         opacity 320ms ease;
       overflow: hidden;
-      padding:
-        max(16px, env(safe-area-inset-top))
-        max(18px, env(safe-area-inset-right))
-        max(16px, env(safe-area-inset-bottom))
-        max(18px, env(safe-area-inset-left));
+      padding: 0;
     }
     .secret-vault.is-open {
       transform: translate3d(0, 0, 0);
@@ -533,24 +529,51 @@
       pointer-events: auto;
     }
     .vault-head {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 6;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-      padding: 10px 14px 12px;
-      background: color-mix(in srgb, var(--bg) 78%, transparent);
-      border-bottom: 1.5px dashed color-mix(in srgb, var(--ink) 28%, transparent);
-      clip-path: polygon(
-        0.5% 4%, 28% 0%, 62% 3%, 99.4% 0.5%,
-        99.7% 95%, 71% 100%, 34% 96%, 0.4% 99%
-      );
+      gap: 10px 12px;
+      flex-wrap: nowrap;
+      padding:
+        max(14px, env(safe-area-inset-top, 0px))
+        max(20px, env(safe-area-inset-right, 0px))
+        26px
+        max(20px, env(safe-area-inset-left, 0px));
+      background: transparent;
+      pointer-events: none;
     }
     .vault-head-left {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       min-width: 0;
+      pointer-events: auto;
+    }
+    .vault-head-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 11px;
+      background: rgba(13, 13, 12, 0.84);
+      border-radius: 220px 18px 210px 16px / 18px 210px 16px 220px;
+      min-width: 0;
+    }
+    body.paper-mode .vault-head-badge {
+      background: rgba(242, 239, 233, 0.88);
+    }
+    .vault-head .ink-btn::before {
+      background: rgba(13, 13, 12, 0.84);
+    }
+    body.paper-mode .vault-head .ink-btn::before {
+      background: rgba(242, 239, 233, 0.88);
+    }
+    .vault-head .ink-btn:hover:not(:disabled)::before {
+      background: var(--ink);
     }
     .vault-title {
       font-size: 12px;
@@ -558,25 +581,35 @@
       letter-spacing: 0.16em;
       text-transform: uppercase;
       color: var(--accent);
+      white-space: nowrap;
     }
     .vault-meta {
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
       letter-spacing: 0.08em;
       text-transform: uppercase;
       color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .vault-head-actions {
       display: flex;
       align-items: center;
       gap: 10px;
+      pointer-events: auto;
+      flex: 0 0 auto;
     }
     .vault-scroll {
       flex: 1 1 auto;
       overflow-y: auto;
       overflow-x: hidden;
       -webkit-overflow-scrolling: touch;
-      padding: 42px 14px 64px;
+      padding:
+        calc(78px + env(safe-area-inset-top, 0px))
+        max(18px, env(safe-area-inset-right, 0px))
+        calc(64px + env(safe-area-inset-bottom, 0px))
+        max(18px, env(safe-area-inset-left, 0px));
       scrollbar-width: thin;
       scrollbar-color: var(--muted) transparent;
     }
@@ -1918,10 +1951,13 @@
       <!-- Secret Underground Local Cache Library (unannounced) -->
       <section id="secret-vault" class="secret-vault" aria-label="Local cached sheets" aria-hidden="true">
         <div class="vault-head">
+          <div id="vault-head-dither" class="ink-bar-dither" aria-hidden="true"></div>
           <div class="vault-head-left">
             <button id="btn-vault-close" class="ink-btn compact" type="button">&uarr; Surface</button>
-            <span class="vault-title">Local Vault</span>
-            <span id="vault-meta" class="vault-meta"></span>
+            <div class="vault-head-badge">
+              <span class="vault-title">Local Vault</span>
+              <span id="vault-meta" class="vault-meta"></span>
+            </div>
           </div>
           <div class="vault-head-actions">
             <button id="btn-vault-purge" class="ink-btn compact" type="button">Purge Cache</button>
@@ -1993,6 +2029,7 @@
 
     const fileInput = document.getElementById("file-input");
     const inkBarDither = document.getElementById("ink-bar-dither");
+    const vaultHeadDither = document.getElementById("vault-head-dither");
     const coverStage = document.getElementById("cover-stage");
     const secretVault = document.getElementById("secret-vault");
     const vaultScroll = document.getElementById("vault-scroll");
@@ -2514,7 +2551,9 @@
         }
       }
       ctx.putImageData(img, 0, 0);
-      inkBarDither.style.backgroundImage = `url(${c.toDataURL("image/png")})`;
+      const url = `url(${c.toDataURL("image/png")})`;
+      inkBarDither.style.backgroundImage = url;
+      if (vaultHeadDither) vaultHeadDither.style.backgroundImage = url;
     }
 
     function paintDitherNow() {
