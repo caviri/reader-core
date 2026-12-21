@@ -2251,6 +2251,7 @@
 
   <script type="module">
     import { mountControlsTutorialToast } from "./controls-toast.js";
+    import { RemoteRangePdf } from "./range-pdf.js";
     import {
       DemoSessionRecorder,
       compressTraceGzip,
@@ -2260,8 +2261,7 @@
 
     const SAMPLES = {
       "whole-earth": {
-        url: "./samples/whole-earth-1968-ultimate.pdf",
-        streamManifestUrl: "./samples/wec68-stream/manifest.json",
+        url: "https://katospiegel.s3.hf.co/reader-library/samples/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=HFAKFyiDancQxdVHpeVh0AOQ7kWpT8K%2F20261221%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261221T163253Z&X-Amz-Expires=2592000&X-Amz-SignedHeaders=host&X-Amz-Signature=ab6637257d4ca61b161fb78ca7f65e69079c2f196e6088f66fa8a5301a0a499d",
         releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
         downloadName: "Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
         label: "Whole Earth 1968",
@@ -3592,7 +3592,7 @@
     let docOverviewEdge = 160;
     let docHasEmbeddedThumbs = false;
     let docStreamingPending = false;
-    let docStreamManifest = null;
+    let activeRangePdf = null;
     const streamPageInFlight = new Map(); // pageIdx -> { edge, controller }
     let activeBgStreamAbort = null;
     let embedThumbHydrating = false;
@@ -5465,8 +5465,8 @@
         }
       }
 
-      if (docStreamingPending && docStreamManifest) {
-        streamViewportPageTier(pageIdx, desiredPx, myDoc);
+      if (docStreamingPending && activeRangePdf) {
+        streamViewportPageViaRange(pageIdx, desiredPx, myDoc);
         return;
       }
 
@@ -5517,6 +5517,7 @@
       const cached = textCache.get(pageIdx);
       if (Array.isArray(cached)) return cached;
       if (cached) return cached;
+      if (docStreamingPending) return [];
       const myDoc = docGen;
       const job = callAnyWorker({ op: "pageText", page: pageIdx })
         .then((res) => {
@@ -6145,44 +6146,40 @@
     }
 
     /**
-     * Viewport-first, zoom-adaptive on-demand page streaming:
-     * Fetches ONLY the exact page(s) currently visible in the viewport at the exact tier needed:
-     *   - <= 512 px   : already painted from `thumbs.bin` (0 ms!)
-     *   - 513..1440px : streams `med/pNN.jpg` (~327 KB, ~80 ms!)
-     *   - > 1440 px   : streams `hi/pNN.jpg` (~3.4 MB, full 350 DPI, ~250 ms!)
+     * Universal Pure-PDF Viewport-First, Zoom-Adaptive HTTP Range Streaming (ZERO sidecars!):
+     * Streams ONLY the exact page(s) currently visible in the viewport directly from the remote PDF:
+     *   - <= 512 px   : already painted from PDF `/Thumb` (0 ms!)
+     *   - 513..1650px : streams PDF `/Alternates` 1/3-scale proxies via HTTP 206 Range!
+     *   - > 1650 px   : streams full-res 1024x1024 tiles or full JPEG XObject via HTTP 206 Range!
      */
-    function streamViewportPageTier(pageIdx, desiredEdge, myDoc) {
-      const m = docStreamManifest;
-      if (!m || myDoc !== docGen) return;
-      if (desiredEdge <= 512) return;
-      const wantHi = desiredEdge > (m.medMaxEdge || 1440) * 1.05;
-      const targetEdge = wantHi ? (m.hiMaxEdge || 4863) : (m.medMaxEdge || 1440);
+    function streamViewportPageViaRange(pageIdx, desiredEdge, myDoc) {
+      const rpdf = activeRangePdf;
+      if (!rpdf || myDoc !== docGen) return;
+      if (desiredEdge <= 512 && overviewCache.has(pageIdx)) return;
+      const wantHi = desiredEdge > 1650;
+      const targetEdge = wantHi ? 4800 : Math.min(1650, Math.max(800, Math.round(desiredEdge)));
       const cached = lruGet(pageIdx);
-      if (cached && cached.edge >= targetEdge * 0.92) return;
+      if (cached && cached.edge >= targetEdge * 0.88) return;
       const active = streamPageInFlight.get(pageIdx);
       if (active && active.edge >= targetEdge) return;
       if (active) {
         try { active.controller.abort(); } catch {}
         streamPageInFlight.delete(pageIdx);
       }
-      const tpl = wantHi ? m.hiUrlTemplate : m.medUrlTemplate;
-      if (!tpl) return;
-      const url = tpl.replace("{page2}", String(pageIdx).padStart(2, "0"));
       const controller = new AbortController();
       streamPageInFlight.set(pageIdx, { edge: targetEdge, controller });
-      const tierTag = wantHi ? "350 DPI" : "1440px";
-      pushLog("VIEW", `streaming p${pageIdx + 1} (${tierTag}) on-demand for viewport`);
-      fetch(url, { signal: controller.signal })
-        .then(async (resp) => {
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const blob = await resp.blob();
-          const bitmap = await createImageBitmap(blob);
+      const tierTag = wantHi ? "Full-Res" : "Alternates";
+      pushLog("VIEW", `Range-streaming p${pageIdx + 1} (${tierTag}) for viewport`);
+      rpdf
+        .renderPageViaRange(pageIdx, targetEdge, controller.signal)
+        .then((res) => {
+          if (!res || !res.bitmap) return;
           if (myDoc !== docGen || controller.signal.aborted) {
-            bitmap.close();
+            res.bitmap.close();
             return;
           }
-          const edge = Math.max(bitmap.width, bitmap.height);
-          const stored = lruSet(pageIdx, { edge, bitmap }, docFingerprint, myDoc);
+          const edge = Math.max(res.bitmap.width, res.bitmap.height);
+          const stored = lruSet(pageIdx, { edge, bitmap: res.bitmap }, docFingerprint, myDoc);
           const leaf = stripLeaves.get(pageIdx);
           if (leaf && (mode === "strip" || mode === "grid")) {
             paintEntryAtomically(leaf.canvas, stored, leaf);
@@ -6197,7 +6194,10 @@
               paintEntryAtomically(pageCanvasRight, stored, pagePaintStateRight);
             }
           }
-          pushLog("VIEW", `p${pageIdx + 1} sharpened to ${bitmap.width}×${bitmap.height} (${(blob.size / 1024).toFixed(0)} KB)`);
+          pushLog(
+            "VIEW",
+            `p${pageIdx + 1} sharpened to ${res.bitmap.width}×${res.bitmap.height} (${res.tier}, ${(res.bytes / 1024).toFixed(0)} KB via Range)`,
+          );
         })
         .catch(() => {})
         .finally(() => {
@@ -6214,7 +6214,7 @@
       }
       cancelStreamPageFetches();
       docStreamingPending = false;
-      docStreamManifest = null;
+      activeRangePdf = null;
       updateBgStreamPill("", false, 0);
       wasmHint.classList.remove("visible");
       docWhisper.textContent = "— OPENING...";
@@ -6566,6 +6566,7 @@
       }
       docHasEmbeddedThumbs = Boolean(res.hasEmbeddedThumbs);
       docStreamingPending = false;
+      activeRangePdf = null;
       cancelStreamPageFetches();
       updateBgStreamPill("", false, 100);
       void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultCopy, sampleKey);
@@ -6579,82 +6580,64 @@
     }
 
     /**
-     * TRUE Viewport-First, Zero-Blank-Pages Streaming:
-     *   1) Download tiny `thumbs.bin` (2.94 MiB) FIRST with live cover progress & cancelable Stop,
-     *      decode ALL 68 crisp 512px thumbnails BEFORE entering the Grid -> ZERO white pages!
-     *   2) Immediately stream viewport-visible pages on-demand at 1440px (`med/`) or 350 DPI (`hi/`)
-     *      as you zoom/browse, plus `ocr.json` so text selection works right away!
-     *   3) Stream full 431 MB PDF in the background (single clean stream on 200 OK, or 4-way parallel
-     *      Range on 206!) with a live filled progress bar in the topbar (`Stop` on hover) and hot-swap WASM!
+     * UNIVERSAL Pure-PDF HTTP Range (206 Partial Content) Streaming — ZERO sidecars!
+     * Works on ANY PDF hosted on S3 / HF S3 / Cloudflare R2 / GCS / any Range+CORS server:
+     *   1) Parse PDF XRef + /Pages tree via HTTP Range (~1 MB) & stream ALL embedded `/Thumb`
+     *      streams FIRST before entering Grid -> ZERO white pages!
+     *   2) Immediately stream viewport-visible pages on-demand at `/Alternates` (medium zoom)
+     *      or full `1024×1024` tiles / full JPEG (deep zoom) via HTTP 206 Range!
+     *   3) Stream the full PDF in parallel 4 MiB Range chunks in the background with a live
+     *      red progress bar in the topbar (`Stop` on hover) and hot-swap WASM when done!
      */
-    async function streamSampleLive(key, spec, originEl = null) {
+    async function streamRemotePdfViaRange(url, label, { originEl = null, sampleKey = null } = {}) {
       if (activeBgStreamAbort) {
         activeBgStreamAbort.abort();
         activeBgStreamAbort = null;
       }
       cancelStreamPageFetches();
-      const tx = beginButtonTransfer(originEl, `Thumbs 0%`);
+      const tx = beginButtonTransfer(originEl, `Opening…`);
       try {
-        const mResp = await fetch(spec.streamManifestUrl, { signal: tx.controller.signal });
-        if (!mResp.ok) {
-          tx.finish();
-          return false;
-        }
-        const meta = await mResp.json();
-        if (!meta || !meta.thumbsUrl || !Array.isArray(meta.thumbs) || meta.thumbs.length === 0) {
-          tx.finish();
-          return false;
-        }
-
-        // 1) Prioritize & WAIT for the 2.94 MiB `/Thumb` pack FIRST so the Grid opens 100% painted!
-        const thumbTotalMb = (meta.thumbsTotalBytes / 1048576).toFixed(1);
         showCinemaLoading(
-          `${spec.label.toUpperCase()} · THUMBS 0 / ${thumbTotalMb} MB`,
-          `Thumbs 0%`,
+          `${label.toUpperCase()} · READING PDF INDEX VIA RANGE…`,
+          `Indexing…`,
           originEl,
           () => tx.controller.abort(),
         );
         const t0 = performance.now();
-        const tResp = await fetch(meta.thumbsUrl, { signal: tx.controller.signal });
-        if (!tResp.ok) throw new Error(`HTTP ${tResp.status} loading thumbs`);
-        const tTotal = Number(tResp.headers.get("content-length") || meta.thumbsTotalBytes || 0);
-        let thumbBytes;
-        if (tResp.body && tTotal > 0) {
-          const reader = tResp.body.getReader();
-          const chunks = [];
-          let got = 0;
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            chunks.push(value);
-            got += value.byteLength;
-            const pct = Math.min(99, Math.round((got / tTotal) * 100));
-            const gotMb = (got / 1048576).toFixed(1);
-            tx.update(`Thumbs ${pct}%`);
-            showCinemaLoading(`${spec.label.toUpperCase()} · THUMBS ${gotMb} / ${thumbTotalMb} MB · ${pct}%`, `Thumbs ${pct}%`);
-          }
-          thumbBytes = new Uint8Array(got);
-          let off = 0;
-          for (const c of chunks) {
-            thumbBytes.set(c, off);
-            off += c.byteLength;
-          }
-        } else {
-          thumbBytes = new Uint8Array(await tResp.arrayBuffer());
+        const rpdf = new RemoteRangePdf(url, {
+          onLog: (tag, msg) => pushLog(tag, msg),
+        });
+        const info = await rpdf.open(tx.controller.signal);
+        if (!info || info.pageCount <= 0) {
+          tx.finish();
+          hideLoadingWheel();
+          return false;
         }
 
-        showCinemaLoading(`DECODING ${meta.pageCount} THUMBNAILS…`, `Decoding…`);
-        const decodedThumbs = await Promise.all(
-          meta.thumbs.map(async ([off, len], idx) => {
-            try {
-              const jpeg = thumbBytes.subarray(off, off + len);
-              const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
-              return { idx, bitmap };
-            } catch {
-              return null;
-            }
-          }),
-        );
+        // 1) Prioritize & WAIT for all embedded `/Thumb` images BEFORE entering Grid -> ZERO white pages!
+        let decodedThumbs = [];
+        if (info.hasThumbs) {
+          tx.update(`Thumbs 0%`);
+          showCinemaLoading(
+            `${label.toUpperCase()} · STREAMING ${info.pageCount} THUMBS…`,
+            `Thumbs 0%`,
+            originEl,
+            () => tx.controller.abort(),
+          );
+          decodedThumbs = await rpdf.streamAllThumbnails({
+            signal: tx.controller.signal,
+            onProgress: (gotBytes, totalBytes, doneCount, totalCount) => {
+              const pct = Math.min(99, Math.round((doneCount / Math.max(1, totalCount)) * 100));
+              const gotMb = (gotBytes / 1048576).toFixed(1);
+              const totMb = (totalBytes / 1048576).toFixed(1);
+              tx.update(`Thumbs ${pct}%`);
+              showCinemaLoading(
+                `${label.toUpperCase()} · THUMBS ${doneCount}/${totalCount} (${gotMb}/${totMb} MB · ${pct}%)`,
+                `Thumbs ${pct}%`,
+              );
+            },
+          });
+        }
         if (tx.controller.signal.aborted) {
           for (const item of decodedThumbs) item?.bitmap?.close();
           tx.finish();
@@ -6663,7 +6646,7 @@
         }
         tx.finish();
 
-        // 2) Populate ALL 68 thumbnails into `overviewCache` BEFORE entering the Grid -> ZERO white pages!
+        // 2) Populate ALL thumbnails into `overviewCache` BEFORE entering the Grid!
         docGen += 1;
         const myDocGen = docGen;
         laneQueues[0].length = 0;
@@ -6692,22 +6675,25 @@
         pagePaintStateRight.drawnEdge = 0;
         pagePaintStateRight.paintedEntry = null;
 
-        docName = spec.label;
-        pageCount = meta.pageCount;
-        pageSizes = meta.sizes;
-        docHasEmbeddedThumbs = true;
+        docName = label;
+        pageCount = info.pageCount;
+        pageSizes = info.sizes;
+        docHasEmbeddedThumbs = decodedThumbs.length > 0;
         docStreamingPending = true;
-        docStreamManifest = meta;
-        docFingerprint = `${docName}:${meta.pdfSize}`;
+        activeRangePdf = rpdf;
+        docFingerprint = `${docName}:${info.fileSize}`;
         docOverviewEdge = 512;
         vaultCoverCapturedForDoc = -1;
 
         for (const item of decodedThumbs) {
           if (!item?.bitmap) continue;
-          overviewCache.set(item.idx, { edge: Math.max(item.bitmap.width, item.bitmap.height), bitmap: item.bitmap });
+          overviewCache.set(item.page, { edge: Math.max(item.bitmap.width, item.bitmap.height), bitmap: item.bitmap });
         }
-        const thumbMs = Math.round(performance.now() - t0);
-        pushLog("STREAM", `all ${overviewCache.size}/${pageCount} 512px thumbnails ready in ${thumbMs} ms — entering Grid`);
+        const bootMs = Math.round(performance.now() - t0);
+        pushLog(
+          "STREAM",
+          `${overviewCache.size}/${pageCount} /Thumb ready in ${bootMs} ms via pure HTTP Range (${(rpdf.bytesFetched / 1048576).toFixed(2)} MB read of ${(info.fileSize / 1048576).toFixed(1)} MB)`,
+        );
 
         currentPage = 0;
         stripZoom = 1.0;
@@ -6726,108 +6712,54 @@
         hideLoadingWheel();
         controlsToast.showOnce?.();
 
-        // Hydrate OCR text lines immediately (~350 KB gzipped) so text selection works while streaming!
-        if (meta.ocrUrl) {
-          void fetch(meta.ocrUrl)
-            .then((r) => (r.ok ? r.json() : null))
-            .then((ocrPages) => {
-              if (myDocGen !== docGen || !Array.isArray(ocrPages)) return;
-              for (let i = 0; i < ocrPages.length; i += 1) {
-                if (!textCache.has(i)) textCache.set(i, ocrPages[i]);
-              }
-              pushLog("OCR", `streamed ${ocrPages.length} pages of selectable OCR text`);
-              if (textSelectMode) hydrateVisibleTextLayers();
-            })
-            .catch(() => {});
-        }
-
-        // 3) Background stream of the full 431 MB PDF with visual progress bar in topbar
-        //    (Smart 206 vs 200 handling: never wastes extra Range requests if CDN sends 200 OK!)
+        // 3) Background stream of the full PDF in 4-way parallel 4 MiB HTTP Range chunks
+        //    with live topbar progress (`Stop` on hover; stopping keeps viewport Range streaming alive!)
         const bgController = new AbortController();
         activeBgStreamAbort = bgController;
         const signal = bgController.signal;
-        const totalBytes = meta.pdfSize;
+        const totalBytes = info.fileSize;
         const totalMb = Math.max(1, Math.round(totalBytes / 1048576));
         updateBgStreamPill(`Stream 0% · 0/${totalMb} MB`, true, 0);
 
         void (async () => {
           try {
             const tStart = performance.now();
-            const probe = await fetch(spec.url, { headers: { Range: "bytes=0-65535" }, signal });
-            if (myDocGen !== docGen || signal.aborted) return;
-
-            let fullBuf;
-            if (probe.status === 206) {
-              const firstPart = new Uint8Array(await probe.arrayBuffer());
-              const out = new Uint8Array(totalBytes);
-              out.set(firstPart, 0);
-              let received = firstPart.byteLength;
-              const CHUNK = 4 * 1024 * 1024;
-              const ranges = [];
-              for (let pos = firstPart.byteLength; pos < totalBytes; pos += CHUNK) {
-                ranges.push([pos, Math.min(totalBytes - 1, pos + CHUNK - 1)]);
-              }
-              let nextIdx = 0;
-              const CONCURRENCY = IS_MOBILE_DEVICE ? 2 : 4;
-              const worker = async () => {
-                while (nextIdx < ranges.length) {
-                  if (signal.aborted || myDocGen !== docGen) throw new DOMException("Aborted", "AbortError");
-                  const [start, end] = ranges[nextIdx++];
-                  const r = await fetch(spec.url, { headers: { Range: `bytes=${start}-${end}` }, signal });
-                  if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
-                  const part = new Uint8Array(await r.arrayBuffer());
-                  out.set(part.subarray(0, Math.min(part.byteLength, totalBytes - start)), start);
-                  received += part.byteLength;
-                  const pct = Math.min(99, Math.round((received / totalBytes) * 100));
-                  const recvMb = Math.round(received / 1048576);
-                  const mbps = (received / 1048576 / Math.max(0.2, (performance.now() - tStart) / 1000)).toFixed(1);
-                  updateBgStreamPill(`Stream ${pct}% · ${recvMb}/${totalMb} MB · ${mbps} MB/s`, true, pct);
-                }
-              };
-              await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, worker));
-              fullBuf = out.buffer;
-            } else if (probe.ok && probe.body) {
-              const len = Number(probe.headers.get("content-length") || totalBytes);
-              const lenMb = Math.max(1, Math.round(len / 1048576));
-              const reader = probe.body.getReader();
-              const chunks = [];
-              let received = 0;
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (signal.aborted || myDocGen !== docGen) {
-                  try { await reader.cancel(); } catch {}
-                  throw new DOMException("Aborted", "AbortError");
-                }
-                chunks.push(value);
-                received += value.byteLength;
-                const pct = Math.min(99, Math.round((received / Math.max(1, len)) * 100));
+            const out = new Uint8Array(totalBytes);
+            let received = 0;
+            const CHUNK = 4 * 1024 * 1024;
+            const ranges = [];
+            for (let pos = 0; pos < totalBytes; pos += CHUNK) {
+              ranges.push([pos, Math.min(totalBytes - 1, pos + CHUNK - 1)]);
+            }
+            let nextIdx = 0;
+            const CONCURRENCY = IS_MOBILE_DEVICE ? 2 : 4;
+            const worker = async () => {
+              while (nextIdx < ranges.length) {
+                if (signal.aborted || myDocGen !== docGen) throw new DOMException("Aborted", "AbortError");
+                const [start, end] = ranges[nextIdx++];
+                const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+                if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
+                const part = new Uint8Array(await r.arrayBuffer());
+                out.set(part.subarray(0, Math.min(part.byteLength, totalBytes - start)), start);
+                received += part.byteLength;
+                const pct = Math.min(99, Math.round((received / totalBytes) * 100));
                 const recvMb = Math.round(received / 1048576);
                 const mbps = (received / 1048576 / Math.max(0.2, (performance.now() - tStart) / 1000)).toFixed(1);
-                updateBgStreamPill(`Stream ${pct}% · ${recvMb}/${lenMb} MB · ${mbps} MB/s`, true, pct);
+                updateBgStreamPill(`Stream ${pct}% · ${recvMb}/${totalMb} MB · ${mbps} MB/s`, true, pct);
               }
-              const merged = new Uint8Array(received);
-              let off = 0;
-              for (const c of chunks) {
-                merged.set(c, off);
-                off += c.byteLength;
-              }
-              chunks.length = 0;
-              fullBuf = merged.buffer;
-            } else {
-              throw new Error(`HTTP ${probe.status}`);
-            }
+            };
+            await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, worker));
 
             if (myDocGen !== docGen || signal.aborted) return;
             activeBgStreamAbort = null;
             updateBgStreamPill("WASM Ready…", true, 100);
-            await hotSwapStreamedPdfToWasm(fullBuf, myDocGen, spec, key);
+            await hotSwapStreamedPdfToWasm(out.buffer, myDocGen, { label, url }, sampleKey);
           } catch (err) {
             if (myDocGen !== docGen) return;
             activeBgStreamAbort = null;
             updateBgStreamPill("", false, 0);
             if (err?.name !== "AbortError") {
-              pushLog("STREAM", `background full-PDF stream stopped (${err?.message || err}); on-demand viewport streaming remains active`);
+              pushLog("STREAM", `background full-PDF stream stopped (${err?.message || err}); on-demand Range streaming remains active`);
             }
           }
         })();
@@ -6838,7 +6770,7 @@
         hideLoadingWheel();
         if (err?.name === "AbortError") {
           docWhisper.textContent = "";
-          pushLog("ABORT", "thumbnail stream canceled by user");
+          pushLog("ABORT", "Range stream canceled by user");
           return true;
         }
         throw err;
@@ -6853,14 +6785,12 @@
         return;
       }
       primePageRiffleSound();
-      if (spec.streamManifestUrl) {
-        try {
-          const started = await streamSampleLive(key, spec, originEl);
-          if (started) return;
-        } catch (err) {
-          if (err?.name === "AbortError") return;
-          pushLog("STREAM", `live stream fallback (${err?.message || err})`);
-        }
+      try {
+        const started = await streamRemotePdfViaRange(spec.url, spec.label, { originEl, sampleKey: key });
+        if (started) return;
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        pushLog("STREAM", `Range stream fallback (${err?.message || err})`);
       }
       const tx = beginButtonTransfer(originEl, `Streaming 0%`);
       try {
@@ -6987,6 +6917,14 @@
         if (seg) title = decodeURIComponent(seg);
       } catch {
         // fallback title
+      }
+      primePageRiffleSound();
+      try {
+        const started = await streamRemotePdfViaRange(url, title, { originEl: null, sampleKey: null });
+        if (started) return;
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        pushLog("STREAM", `remote Range fallback (${err?.message || err}); downloading full PDF`);
       }
       try {
         const buf = await fetchPdfWithProgress(url, title, 0, null);
@@ -8255,7 +8193,7 @@
       }
       cancelStreamPageFetches();
       docStreamingPending = false;
-      docStreamManifest = null;
+      activeRangePdf = null;
       updateBgStreamPill("", false, 0);
       if (tiltModeEnabled) {
         void togglePhoneTiltMode(false);
