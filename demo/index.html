@@ -1147,19 +1147,25 @@
       max-width: calc(100vw - 24px);
       z-index: 45;
       display: none;
+      flex-wrap: nowrap;
       align-items: center;
       gap: 10px;
       padding: 6px 14px;
       background: color-mix(in srgb, var(--paper) 92%, transparent);
       border-radius: 255px 18px 225px 16px / 17px 220px 15px 250px;
+      white-space: nowrap;
     }
     .page-float-nav.active { display: flex; }
 
     .page-counter {
       font-size: 11px;
       font-weight: 700;
-      letter-spacing: 0.12em;
+      letter-spacing: 0.08em;
       padding: 0 6px;
+      white-space: nowrap;
+      flex: 0 0 auto;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
     }
 
     /* Full-window organic drag veil */
@@ -1697,12 +1703,24 @@
         display: none;
       }
       .page-float-nav {
-        gap: 6px;
-        padding: 5px 10px;
+        gap: 5px;
+        padding: 4px 8px;
+        left: max(12px, env(safe-area-inset-left, 0px));
+        transform: none;
+        max-width: calc(100vw - 74px);
       }
       .page-float-nav .ink-btn {
-        min-height: 40px;
-        padding: 5px 8px;
+        min-height: 38px;
+        min-width: 36px;
+        padding: 4px 8px;
+        flex: 0 0 auto;
+      }
+      .page-counter {
+        font-size: 10.5px;
+        letter-spacing: 0.03em;
+        padding: 0 4px;
+        white-space: nowrap;
+        flex: 0 0 auto;
       }
       .logs-modal {
         bottom: calc(48px + env(safe-area-inset-bottom, 0px));
@@ -4499,6 +4517,8 @@
       const hasDoc = pageCount > 0;
       const modeLabel = mode === "grid" ? "Grid" : mode === "page" ? (paired ? "Spread" : "Page") : "Strip";
       const compactTop = window.innerWidth <= 480;
+      const isNarrowNav = window.innerWidth <= 768;
+      btnBackStrip.textContent = isNarrowNav ? "Grid" : "Broadsheet";
       btnMode.disabled = !hasDoc;
       btnMode.textContent = compactTop ? modeLabel : `Mode: ${modeLabel}`;
       btnMode.classList.toggle("active", hasDoc);
@@ -6145,6 +6165,17 @@
           return;
         }
       }
+      if (d.moved && d.pointerType === "touch" && mode === "strip") {
+        const dx = e.clientX - d.startX;
+        const dy = e.clientY - d.startY;
+        const adx = Math.abs(dx);
+        const ady = Math.abs(dy);
+        const durMs = Math.max(1, heldMs);
+        const avgVy = dy / durMs;
+        if (ady > adx * 1.45 && durMs < 360 && ady >= 56 && Math.abs(avgVy) >= 0.42) {
+          if (stepQuickSwipeZoom(dy < 0 ? 1 : -1, d.startX, d.startY)) return;
+        }
+      }
       if (d.moved && Math.hypot(d.vx, d.vy) > 1.2) {
         flickVx = Math.max(-45, Math.min(45, d.vx));
         flickVy = Math.max(-45, Math.min(45, d.vy));
@@ -6219,7 +6250,43 @@
       return true;
     }
 
-    // Free 2D Drag-to-Pan + Touch Horizontal Swipe Page-Turn + 2-Finger Pinch-to-Zoom + Tap Return + Long-Hold Hint in PAGE/SPREAD mode!
+    /**
+     * Smooth stepped zoom for fast mobile vertical swipes (UP = zoom IN, DOWN = zoom OUT).
+     */
+    function stepQuickSwipeZoom(dir, clientX, clientY) {
+      if (pageCount === 0) return false;
+      const activeMode = mode;
+      const curZ = zoomGlideState && zoomGlideState.mode === activeMode
+        ? zoomGlideState.endZ
+        : (activeMode === "page" ? pageZoom : activeMode === "grid" ? gridZoom : stripZoom);
+      const minZ = activeMode === "page" ? 0.5 : computeMinZoom();
+      const stops = activeMode === "page"
+        ? [0.55, 1.0, 1.75, 3.0, 5.2, 8.8, MAX_ZOOM_PAGE]
+        : [minZ, 0.45, 0.72, 1.0, 1.65, 2.75, 4.6, MAX_ZOOM_STRIP].filter((v, i, a) => v >= minZ - 0.001 && (i === 0 || v > a[i - 1] * 1.15));
+      let nextZ = curZ;
+      if (dir > 0) {
+        const higher = stops.find((s) => s > curZ * 1.08);
+        nextZ = higher ?? stops[stops.length - 1];
+      } else {
+        let lower = stops[0];
+        for (let i = stops.length - 1; i >= 0; i -= 1) {
+          if (stops[i] < curZ / 1.08) {
+            lower = stops[i];
+            break;
+          }
+        }
+        nextZ = lower;
+      }
+      if (Math.abs(nextZ - curZ) / Math.max(0.001, curZ) < 0.04) return false;
+      if (activeMode === "page" && nextZ <= 1.02) {
+        panX = 0;
+        panY = 0;
+      }
+      try { navigator.vibrate?.(12); } catch {}
+      return startZoomGlideTo(nextZ, clientX, clientY, 260);
+    }
+
+    // Free 2D Drag-to-Pan + Touch Horizontal Swipe Page-Turn + Fast Vertical Swipe Zoom + 2-Finger Pinch!
     pageStage.addEventListener("pointerdown", (e) => {
       if (mode !== "page") return;
       if (e.pointerType === "touch") {
@@ -6258,6 +6325,7 @@
         atRightEdge,
         swipeAxis: 0, // 0 = undecided, 1 = tactile horizontal swipe, -1 = free 2D pan
         instVxPxMs: 0,
+        instVyPxMs: 0,
         hasMoveSample: false,
         clickedOnPage: Boolean(e.target instanceof Element && e.target.closest("#page-holder")),
         moved: false,
@@ -6295,7 +6363,9 @@
       pageDrag.vx = pageDrag.vx * 0.5 + (stepX / dt) * 16 * 0.5;
       pageDrag.vy = pageDrag.vy * 0.5 + (stepY / dt) * 16 * 0.5;
       const sampleVxPxMs = stepX / dt;
+      const sampleVyPxMs = stepY / dt;
       pageDrag.instVxPxMs = pageDrag.hasMoveSample ? pageDrag.instVxPxMs * 0.4 + sampleVxPxMs * 0.6 : sampleVxPxMs;
+      pageDrag.instVyPxMs = pageDrag.hasMoveSample ? pageDrag.instVyPxMs * 0.4 + sampleVyPxMs * 0.6 : sampleVyPxMs;
       pageDrag.hasMoveSample = true;
       pageDrag.lastX = e.clientX;
       pageDrag.lastY = e.clientY;
@@ -6398,7 +6468,11 @@
         const avgVx = dx / durMs;
         const peakVx = Math.sign(d.instVxPxMs) === Math.sign(dx) ? d.instVxPxMs : 0;
         const effVx = Math.abs(peakVx) > Math.abs(avgVx) ? peakVx : avgVx;
+        const avgVy = dy / durMs;
+        const peakVy = Math.sign(d.instVyPxMs) === Math.sign(dy) ? d.instVyPxMs : 0;
+        const effVy = Math.abs(peakVy) > Math.abs(avgVy) ? peakVy : avgVy;
         const horizDominant = adx > ady * 1.35;
+        const vertDominant = ady > adx * 1.45;
         const isLeftSwipe = dx <= -45 || (effVx <= -0.35 && adx >= 24);
         const isRightSwipe = dx >= 45 || (effVx >= 0.35 && adx >= 24);
         if (horizDominant && durMs < 600 && isLeftSwipe && d.atRightEdge) {
@@ -6408,6 +6482,16 @@
         if (horizDominant && durMs < 600 && isRightSwipe && d.atLeftEdge) {
           if (!stepPageSpread(-1, true)) animatePageSwipePan(d.ox, d.oy, 150);
           return;
+        }
+        // Fast vertical swipe UP / DOWN -> smooth Zoom IN / Zoom OUT levels!
+        const fastVertZoom = d.atBaseZoom
+          ? (vertDominant && durMs < 420 && ady >= 46 && Math.abs(effVy) >= 0.36)
+          : (vertDominant && durMs < 240 && ady >= 80 && Math.abs(effVy) >= 0.76);
+        if (fastVertZoom) {
+          panX = d.ox;
+          panY = d.oy;
+          applyPageVisualInstant();
+          if (stepQuickSwipeZoom(dy < 0 ? 1 : -1, d.startX, d.startY)) return;
         }
         if (d.swipeAxis === 1) {
           animatePageSwipePan(d.ox, d.oy, 150);
@@ -6488,6 +6572,12 @@
     btnHome.addEventListener("click", () => {
       closeMoreMenu();
       stopMotion();
+      if (tiltModeEnabled) {
+        void togglePhoneTiltMode(false);
+        controlsToast.syncTiltIndicators(false);
+      }
+      closeSecretVault();
+      ditherTargetCamY = 0;
       stripStage.classList.remove("active");
       pageStage.classList.remove("active");
       inkTrail.classList.remove("active");
@@ -7003,23 +7093,23 @@
 
     function recenterPhoneTilt() {
       if (!tiltModeEnabled) return;
+      // Only recalibrate neutral 0° gyro angle — NEVER jump or recenter the page scroll/pan!
       tiltBaseBeta = tiltLastRawBeta;
       tiltBaseGamma = tiltLastRawGamma;
       tiltCurBeta = 0;
       tiltCurGamma = 0;
       tiltSmoothedX = 0;
       tiltSmoothedY = 0;
+      tiltGammaHistory.length = 0;
       if (mode === "page" && pageCount > 0) {
-        panX = 0;
-        panY = 0;
         applyPageVisualInstant();
       }
-      pushLog("TILT", "recentered gyro neutral angle");
+      pushLog("TILT", "recalibrated gyro 0° neutral angle in place");
       showBayerFloatingHint("tilt", {
         className: "desk-hint",
         position: "top-center",
-        holdMs: 1600,
-        html: `<span>TILT RECENTERED &middot; HOLD TO TURN OFF</span>`,
+        holdMs: 1500,
+        html: `<span>TILT 0&deg; RECALIBRATED &middot; HOLD TO TURN OFF</span>`,
       });
     }
 
