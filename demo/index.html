@@ -18,7 +18,15 @@
   <meta name="twitter:description" content="PDFs should be dead by now. We have computers to make interactive experiences. Fuck PDFs. Buy zines." />
   <meta name="twitter:image" content="https://caviri.github.io/reader-core/og-image.png" />
   <meta name="twitter:image:alt" content="reader-core" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230d0d0c'/%3E%3Cpath d='M7,6 L25,6 L25,26 L7,26 Z' fill='none' stroke='%23eae5d8' stroke-width='2.2'/%3E%3Cpath d='M16,6 L16,26' stroke='%23d63b2f' stroke-width='2'/%3E%3C/svg%3E" />
+  <meta name="theme-color" content="#0d0d0c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="reader-core" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon-180.png" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <style>
     /* Darkroom / Carbon Toner DEFAULT */
     :root {
@@ -5574,8 +5582,8 @@
       arrowTargetTop = null;
     }
 
-    /** Smoothly glide the 2D scroll camera to `(destLeft, destTop)` (used by row-end ☞ arrows). */
-    function smoothGlideTo(destLeft, destTop, durationMs = 420) {
+    /** Smoothly glide the 2D scroll camera to `(destLeft, destTop)` (used by row-end ☞ arrows & tilt turns). */
+    function smoothGlideTo(destLeft, destTop, durationMs = 420, onDone = null) {
       stopMotion();
       const maxL = Math.max(0, stripStage.scrollWidth - stripStage.clientWidth);
       const maxT = Math.max(0, stripStage.scrollHeight - stripStage.clientHeight);
@@ -5597,6 +5605,7 @@
         } else {
           cameraGlideRaf = 0;
           upgradeVisibleStripPages();
+          if (typeof onDone === "function") onDone();
         }
       };
       cameraGlideRaf = requestAnimationFrame(step);
@@ -8547,20 +8556,32 @@
       swipeSettleRaf = requestAnimationFrame(step);
     }
 
-    function stepPageSpread(dir, fromSwipe = false) {
+    function stepPageSpread(dir, fromSwipe = false, preserveZoomTopLeft = false) {
       const curSp = getSpreadForPage(currentPage);
       const targetSp = dir > 0 ? getNextSpread(curSp) : getPrevSpread(curSp);
       if (targetSp.length === 0) return false;
       stopMotion();
       currentPage = targetSp[0];
-      // Always re-fit the incoming page/spread cleanly to the screen and center it!
-      pageZoom = 1.0;
-      panX = fromSwipe ? (dir > 0 ? 28 : -28) : 0;
-      panY = 0;
+      let targetPanX = 0;
+      let targetPanY = 0;
+      if (preserveZoomTopLeft) {
+        // Keep current zoom level and place the incoming page's top-left corner at the reading origin!
+        const { cssWL, cssWR, cssH } = applyPageVisualInstant();
+        const stageRect = pageStage.getBoundingClientRect();
+        const safe = getPageSafeArea(stageRect);
+        const holderW = cssWL + cssWR;
+        targetPanX = Math.max(0, Math.round((holderW - safe.availW) * 0.5));
+        targetPanY = Math.max(0, Math.round((cssH - safe.availH) * 0.5));
+      } else {
+        // Default turn: re-fit the incoming page/spread cleanly to the screen and center it!
+        pageZoom = 1.0;
+      }
+      panX = fromSwipe ? targetPanX + (dir > 0 ? 28 : -28) : targetPanX;
+      panY = targetPanY;
       playSlideSound(dir);
       updateUi();
       renderSinglePage(true);
-      if (fromSwipe) animatePageSwipePan(0, 0, 145);
+      if (fromSwipe) animatePageSwipePan(targetPanX, targetPanY, 150);
       return true;
     }
 
@@ -9659,21 +9680,30 @@
       if (pageCount === 0) return;
       try { navigator.vibrate?.(18); } catch {}
       if (mode === "page") {
-        stepPageSpread(dir, true);
+        // Preserve zoom level and land at the top-left reading corner of the incoming page/spread!
+        stepPageSpread(dir, true, true);
         return;
       }
       const curSp = getSpreadForPage(currentPage);
       const targetSp = dir > 0 ? getNextSpread(curSp) : getPrevSpread(curSp);
       if (targetSp.length === 0) return;
-      currentPage = targetSp[0];
+      const targetPage = targetSp[0];
+      currentPage = targetPage;
       playSlideSound(dir);
-      const leaf = stripLeaves.get(currentPage);
+      const leaf = stripLeaves.get(targetPage);
       if (leaf) {
+        // Preserve Grid/Strip zoom and align the incoming page's top-left corner ready to read!
         const sr = stripStage.getBoundingClientRect();
         const lr = leaf.leafEl.getBoundingClientRect();
-        const destL = stripStage.scrollLeft + (lr.left + lr.width * 0.5) - (sr.left + sr.width * 0.5);
-        const destT = stripStage.scrollTop + (lr.top + lr.height * 0.5) - (sr.top + sr.height * 0.5);
-        smoothGlideTo(destL, destT, 320);
+        const hdrEl = document.querySelector("header.ink-bar");
+        const hdrBottom = hdrEl ? Math.max(0, hdrEl.getBoundingClientRect().bottom - sr.top) : 52;
+        const padLeft = IS_MOBILE_DEVICE ? 10 : 20;
+        const padTop = Math.round(hdrBottom + (IS_MOBILE_DEVICE ? 8 : 14));
+        const destL = stripStage.scrollLeft + (lr.left - sr.left) - padLeft;
+        const destT = stripStage.scrollTop + (lr.top - sr.top) - padTop;
+        smoothGlideTo(destL, destT, 300, () => {
+          currentPage = targetPage;
+        });
       }
     }
 
@@ -9960,6 +9990,22 @@
     const initialRemotePdf = extractRemotePdfUrlFromLocation();
     if (initialRemotePdf) {
       void loadRemotePdfUrl(initialRemotePdf);
+    }
+
+    if ("serviceWorker" in navigator && location.protocol !== "file:") {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+      });
+    }
+    if ("launchQueue" in window && typeof window.launchQueue?.setConsumer === "function") {
+      window.launchQueue.setConsumer(async (launchParams) => {
+        const handle = launchParams?.files?.[0];
+        if (!handle || typeof handle.getFile !== "function") return;
+        try {
+          const file = await handle.getFile();
+          if (file) void openFile(file);
+        } catch {}
+      });
     }
   </script>
 </body>

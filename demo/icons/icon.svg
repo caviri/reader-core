@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#0d0d0c"/>
+  <g stroke="#928b7c" stroke-width="4" fill="none">
+    <path d="M56 76V56h20M456 76V56h-20M56 436v20h20M456 436v20h-20"/>
+  </g>
+  <rect x="92" y="108" width="340" height="316" fill="#2c2a25"/>
+  <rect x="78" y="94" width="356" height="316" fill="#eae5d8" stroke="#0d0d0c" stroke-width="4"/>
+  <rect x="102" y="118" width="136" height="122" fill="#0d0d0c"/>
+  <circle cx="170" cy="179" r="34" fill="#eae5d8"/>
+  <g fill="#0d0d0c">
+    <rect x="102" y="258" width="136" height="10"/>
+    <rect x="102" y="280" width="124" height="10"/>
+    <rect x="102" y="302" width="130" height="10"/>
+    <rect x="102" y="324" width="106" height="10"/>
+    <rect x="102" y="346" width="126" height="10"/>
+    <rect x="102" y="368" width="84" height="10"/>
+    <rect x="274" y="118" width="136" height="22"/>
+    <rect x="274" y="150" width="94" height="14"/>
+    <rect x="274" y="184" width="62" height="10"/>
+    <rect x="348" y="184" width="62" height="10"/>
+    <rect x="274" y="206" width="56" height="10"/>
+    <rect x="348" y="206" width="62" height="10"/>
+    <rect x="274" y="228" width="62" height="10"/>
+    <rect x="348" y="228" width="50" height="10"/>
+    <rect x="274" y="250" width="52" height="10"/>
+    <rect x="348" y="250" width="62" height="10"/>
+    <rect x="274" y="272" width="58" height="10"/>
+    <rect x="348" y="272" width="56" height="10"/>
+    <rect x="274" y="294" width="62" height="10"/>
+    <rect x="348" y="294" width="48" height="10"/>
+    <rect x="274" y="316" width="44" height="10"/>
+    <rect x="348" y="316" width="62" height="10"/>
+    <rect x="274" y="338" width="56" height="10"/>
+    <rect x="348" y="338" width="54" height="10"/>
+    <rect x="274" y="360" width="38" height="10"/>
+    <rect x="348" y="360" width="50" height="10"/>
+  </g>
+  <polygon points="246,88 266,88 266,464 256,442 246,464" fill="#d63b2f"/>
+</svg>
