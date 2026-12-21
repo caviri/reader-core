@@ -2229,7 +2229,7 @@
                     fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round" />
             </svg>
             <div class="cover-actions">
-              <button id="btn-download-wec" class="ink-btn" data-download-sample="whole-earth">Download Whole Earth</button>
+              <button id="btn-download-wec" class="ink-btn" data-download-sample="whole-earth" title="Download Whole Earth Catalog 1968 · HiRes OCR (287 MB)">Download Whole Earth &middot; 287 MB</button>
               <div class="cover-add-wrap">
                 <button id="btn-cover-add" class="ink-btn accent-btn cover-add-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Open local PDF or paste URL to stream">+</button>
                 <div id="cover-add-menu" class="cover-add-menu" role="menu">
@@ -2244,10 +2244,10 @@
               </div>
             </div>
             <div class="cover-credit">
-              Specimen: Whole Earth Catalog (Fall 1968, 68p &middot; Linearized + OCG + 1024px Tiled + /Alternates + /Thumb + OCR)
-              &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">Ultimate (431 MB)</a>
+              Specimen: Whole Earth Catalog (Fall 1968, 68p &middot; 350 DPI + OCR + /Thumb)
               &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">HiRes (287 MB)</a>
               &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Vector_Captions.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">Vector (144 MB)</a>
+              &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">Ultimate (431 MB)</a>
             </div>
             <div id="wasm-hint" class="hint-box"></div>
           </div>
@@ -2366,8 +2366,9 @@
     const SAMPLES = {
       "whole-earth": {
         url: "https://katospiegel.s3.hf.co/reader-library/samples/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=HFAKFyiDancQxdVHpeVh0AOQ7kWpT8K%2F20261221%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261221T163253Z&X-Amz-Expires=2592000&X-Amz-SignedHeaders=host&X-Amz-Signature=ab6637257d4ca61b161fb78ca7f65e69079c2f196e6088f66fa8a5301a0a499d",
-        releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
-        downloadName: "Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
+        releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
+        downloadName: "Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
+        downloadMb: 287,
         label: "Whole Earth 1968",
         approxMb: 431,
         fileSize: 452279188,
@@ -3272,9 +3273,6 @@
     const IS_MOBILE_DEVICE =
       /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
       Boolean(window.matchMedia?.("(pointer: coarse)")?.matches && Math.min(window.screen?.width || 999, window.screen?.height || 999) <= 920);
-    const IS_IOS_OR_IPADOS =
-      /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-      (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1);
     const BUCKETS = IS_MOBILE_DEVICE ? [160, 480, 960, 1600, 2400] : [160, 480, 960, 1600, 2400, 3200, 4800, 6400];
     const MAX_ZOOM_GRID = 64.0;
     const MAX_ZOOM_STRIP = 64.0;
@@ -7086,18 +7084,16 @@
     async function downloadSampleFile(key, btnEl = null) {
       const spec = SAMPLES[key];
       if (!spec) return;
-      // On phones & iOS/iPadOS Safari:
-      // 1) Clicking a `blob:` URL with `application/pdf` after an async fetch causes iOS Safari
-      //    to ignore `a.download` and open the PDF inline in the native Safari PDF viewer!
-      // 2) Allocating a 431 MB Uint8Array + Blob in JS RAM risks mobile WebKit Jetsam / Chrome OOM.
-      // Instead, trigger a synchronous same-frame download from the GitHub Release asset URL,
-      // which serves `Content-Disposition: attachment` + `Content-Type: application/octet-stream`
-      // + `X-Content-Type-Options: nosniff`, invoking the OS download manager straight to Files/Downloads
-      // with 0 MB JS RAM and without ever opening Safari's native PDF reader!
-      if ((IS_MOBILE_DEVICE || IS_IOS_OR_IPADOS) && spec.releaseUrl) {
+      // Direct synchronous same-frame download against the GitHub Release asset URL (`releaseUrl`):
+      // - Downloads the 287 MB HiRes OCR edition (NOT the 431 MB tiled streaming edition).
+      // - GitHub Releases serves `Content-Disposition: attachment` + `Content-Type: application/octet-stream`
+      //   + `X-Content-Type-Options: nosniff`, so on iOS/iPadOS Safari, Android Chrome, and desktop browsers
+      //   it invokes the native OS download manager straight to Files/Downloads with 0 MB JS RAM and
+      //   NEVER opens Safari's native inline PDF reader!
+      if (spec.releaseUrl) {
         const dlName = spec.downloadName || `${spec.label}.pdf`;
         triggerDirectAttachmentDownload(spec.releaseUrl, dlName);
-        pushLog("DL", `direct attachment download -> ${dlName}`);
+        pushLog("DL", `downloading ${dlName}${spec.downloadMb ? ` (${spec.downloadMb} MB)` : ""}`);
         if (btnEl) {
           const origText = btnEl.dataset.origLabel || btnEl.textContent;
           btnEl.dataset.origLabel = origText;
