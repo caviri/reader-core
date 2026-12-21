@@ -3299,39 +3299,55 @@
 
     function applyMiddlePeekTransform(peek) {
       const s = peek.curScale;
+      const tx = peek.dragDx || 0;
+      const ty = peek.dragDy || 0;
       if (peek.mode === "grid" || peek.mode === "strip") {
-        stripTrack.style.transform = `scale3d(${s.toFixed(5)}, ${s.toFixed(5)}, 1)`;
+        stripTrack.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale3d(${s.toFixed(5)}, ${s.toFixed(5)}, 1)`;
       } else {
-        const curPanX = peek.dx - (peek.dx - peek.startPanX) * s;
-        const curPanY = peek.dy - (peek.dy - peek.startPanY) * s;
+        const curPanX = (peek.dx - (peek.dx - peek.startPanX) * s) + tx;
+        const curPanY = (peek.dy - (peek.dy - peek.startPanY) * s) + ty;
         pageHolder.style.transform =
           `translate3d(calc(-50% + ${curPanX.toFixed(2)}px), calc(-50% + ${(peek.safeCenterY + curPanY).toFixed(2)}px), 0) scale3d(${s.toFixed(5)}, ${s.toFixed(5)}, 1)`;
       }
     }
 
-    function clearMiddlePeekInstant() {
+    function clearMiddlePeekInstant(commitDocShift = false) {
       if (!middlePeekState) return;
       const peek = middlePeekState;
       if (peek.raf) cancelAnimationFrame(peek.raf);
       middlePeekState = null;
+      const docDx = commitDocShift ? (peek.commitDocDx || 0) : 0;
+      const docDy = commitDocShift ? (peek.commitDocDy || 0) : 0;
       if (peek.mode === "grid" || peek.mode === "strip") {
         stripTrack.style.transform = "";
         stripTrack.style.transformOrigin = "";
         stripTrack.style.willChange = "";
+        if (Math.abs(docDx) > 0.25 || Math.abs(docDy) > 0.25) {
+          const maxL = Math.max(0, stripStage.scrollWidth - stripStage.clientWidth);
+          const maxT = Math.max(0, stripStage.scrollHeight - stripStage.clientHeight);
+          stripStage.scrollLeft = Math.max(0, Math.min(maxL, stripStage.scrollLeft - docDx));
+          stripStage.scrollTop = Math.max(0, Math.min(maxT, stripStage.scrollTop - docDy));
+          targetScrollLeft = stripStage.scrollLeft;
+          syncTrail();
+        }
       } else if (mode === "page" && pageCount > 0) {
+        if (Math.abs(docDx) > 0.25 || Math.abs(docDy) > 0.25) {
+          panX = peek.startPanX + docDx;
+          panY = peek.startPanY + docDy;
+        }
         applyPageVisualInstant();
       }
       isZooming = false;
     }
 
     /**
-     * Pure Optical GPU Loupe for Middle-Mouse Hold Peek (>= 2x stronger: 3.5x!):
-     * Scales the broadsheet/page optically around the exact cursor anchor using pure `scale3d`
-     * with ZERO DOM reflow while held (so gaps & neighboring pages NEVER drift or pull inward!),
-     * upgrades visible pages to hi-res in place once settled, and glides back to the EXACT
-     * same saved anchor on release with 0.0 px drift!
+     * Pure Optical GPU Loupe for Middle-Mouse Hold Peek (3.5x + 1:1 drag-pan while held!):
+     * Scales optically around the exact cursor anchor with ZERO DOM reflow while held,
+     * drags the zoomed view 1:1 in the direction of mouse movement, upgrades visible pages
+     * to hi-res in place, and smoothly unzooms on release while preserving any panned shift
+     * with 0.0 px jump!
      */
-    function animateMiddlePeek(peek, fromScale, toScale, durationMs, onDone = null) {
+    function animateMiddlePeek(peek, fromScale, toScale, durationMs, onDone = null, dragGlide = null) {
       if (peek.raf) cancelAnimationFrame(peek.raf);
       const t0 = performance.now();
       const tick = (now) => {
@@ -3339,12 +3355,20 @@
         const u = Math.min(1, Math.max(0, (now - t0) / Math.max(1, durationMs)));
         const ease = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
         peek.curScale = fromScale * Math.pow(toScale / Math.max(0.0001, fromScale), ease);
+        if (dragGlide) {
+          peek.dragDx = dragGlide.fromX + (dragGlide.toX - dragGlide.fromX) * ease;
+          peek.dragDy = dragGlide.fromY + (dragGlide.toY - dragGlide.fromY) * ease;
+        }
         applyMiddlePeekTransform(peek);
         if (u < 1) {
           peek.raf = requestAnimationFrame(tick);
         } else {
           peek.raf = 0;
           peek.curScale = toScale;
+          if (dragGlide) {
+            peek.dragDx = dragGlide.toX;
+            peek.dragDy = dragGlide.toY;
+          }
           applyMiddlePeekTransform(peek);
           if (typeof onDone === "function") onDone();
         }
@@ -3394,6 +3418,10 @@
         originY: 0,
         dx: 0,
         dy: 0,
+        dragDx: 0,
+        dragDy: 0,
+        commitDocDx: 0,
+        commitDocDy: 0,
         safeCenterY: 0,
         startPanX: panX,
         startPanY: panY,
@@ -3433,15 +3461,44 @@
       const peek = middlePeekState;
       peek.held = false;
       if (peek.mode !== mode || pageCount === 0) {
-        clearMiddlePeekInstant();
+        clearMiddlePeekInstant(false);
         return;
       }
+      // Convert any dragged screen-space offset at release scale into exact document shift (clamped to scroll bounds)
+      const relScale = Math.max(1, peek.curScale || 1);
+      let targetDocDx = (peek.dragDx || 0) / relScale;
+      let targetDocDy = (peek.dragDy || 0) / relScale;
+      if (peek.mode === "grid" || peek.mode === "strip") {
+        const maxL = Math.max(0, stripStage.scrollWidth - stripStage.clientWidth);
+        const maxT = Math.max(0, stripStage.scrollHeight - stripStage.clientHeight);
+        const clampedL = Math.max(0, Math.min(maxL, stripStage.scrollLeft - targetDocDx));
+        const clampedT = Math.max(0, Math.min(maxT, stripStage.scrollTop - targetDocDy));
+        targetDocDx = stripStage.scrollLeft - clampedL;
+        targetDocDy = stripStage.scrollTop - clampedT;
+      }
+      peek.commitDocDx = targetDocDx;
+      peek.commitDocDy = targetDocDy;
+
       isZooming = true;
-      animateMiddlePeek(peek, peek.curScale, 1, 240, () => {
-        if (middlePeekState === peek && !peek.held) {
-          clearMiddlePeekInstant();
-        }
-      });
+      animateMiddlePeek(
+        peek,
+        peek.curScale,
+        1,
+        240,
+        () => {
+          if (middlePeekState === peek && !peek.held) {
+            clearMiddlePeekInstant(true);
+            if (Math.abs(targetDocDx) > 4 || Math.abs(targetDocDy) > 4) {
+              clearTimeout(zoomSettleTimer);
+              zoomSettleTimer = setTimeout(() => {
+                if (mode === "page") renderSinglePage(true);
+                else upgradeVisibleStripPages();
+              }, 80);
+            }
+          }
+        },
+        { fromX: peek.dragDx || 0, fromY: peek.dragDy || 0, toX: targetDocDx, toY: targetDocDy },
+      );
     }
 
     function stopMotion() {
@@ -4573,8 +4630,21 @@
         rmbTapDown.moved = true;
       }
       if (middlePeekState && middlePeekState.held) {
+        const mx = e.clientX - middlePeekState.clientX;
+        const my = e.clientY - middlePeekState.clientY;
         middlePeekState.clientX = e.clientX;
         middlePeekState.clientY = e.clientY;
+        if (mx !== 0 || my !== 0) {
+          middlePeekState.dragDx += mx;
+          middlePeekState.dragDy += my;
+          applyMiddlePeekTransform(middlePeekState);
+          if (middlePeekState.mode === "grid" || middlePeekState.mode === "strip") {
+            clearTimeout(zoomSettleTimer);
+            zoomSettleTimer = setTimeout(() => {
+              if (middlePeekState && middlePeekState.held) upgradeVisibleStripPages();
+            }, 140);
+          }
+        }
       }
     }, { passive: true });
     const clearRightBtn = (e) => {
