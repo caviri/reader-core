@@ -36,6 +36,16 @@ pub use crate::pdf_fast::FastPdf;
 pub use crate::pdf_stream::StreamingPdf;
 pub use crate::raster::Raster;
 
+/// Files larger than this are read from disk a page at a time.
+#[cfg(not(target_arch = "wasm32"))]
+const STREAMING_ABOVE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The largest file read whole into memory after the streaming reader has
+/// refused it. Past this the refusal stands: holding the file would cost more
+/// than the page is worth.
+#[cfg(not(target_arch = "wasm32"))]
+const IN_MEMORY_FALLBACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Unified PDF document handle that automatically chooses between the in-memory
 /// fast path (`FastPdf`) and the low-RAM streaming reader (`StreamingPdf`) on
 /// native targets for oversized files or deep/degenerate `/Pages` trees.
@@ -53,8 +63,20 @@ impl EngineDoc {
         let len = std::fs::metadata(path)
             .map_err(|e| ReaderError::Pdf(e.to_string()))?
             .len();
-        if len > 128 * 1024 * 1024 {
-            return Ok(Self::Streaming(StreamingPdf::open(path)?));
+        if len > STREAMING_ABOVE_BYTES {
+            // The streaming reader has its own, narrower parser. A large file
+            // it cannot read (encrypted, or a cross-reference layout it does
+            // not follow) is still a file the in-memory reader may open, so
+            // its refusal is not the document's.
+            let refused = match StreamingPdf::open(path) {
+                Ok(doc) => return Ok(Self::Streaming(doc)),
+                Err(e) => e,
+            };
+            if len > IN_MEMORY_FALLBACK_BYTES {
+                return Err(refused);
+            }
+            let data = std::fs::read(path).map_err(|e| ReaderError::Pdf(e.to_string()))?;
+            return FastPdf::open(data).map(Self::InMemory).map_err(|_| refused);
         }
         let data = std::fs::read(path).map_err(|e| ReaderError::Pdf(e.to_string()))?;
         if pdf_fast::has_deep_page_tree(&data, 2_000) {
