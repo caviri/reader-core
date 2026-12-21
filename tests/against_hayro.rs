@@ -414,6 +414,62 @@ fn fine_dashes_beside_an_image_keep_the_image() {
     assert_near(drawn.at((40.0, 40.0), SQUARE), RED, "the image");
 }
 
+// Subdividing a segment, retracing an outline and splitting a content stream
+// are useful controls: they exercise different code paths for the same ink.
+#[test]
+fn subdividing_an_edge_preserves_paint_order() {
+    let draw_square = |edge: &str| {
+        let ops = format!(
+            "1 0 0 rg 20 20 m {edge} 180 20 l 180 180 l 20 180 l f
+             0 0 1 rg 50 50 100 100 re f"
+        );
+        draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200)
+    };
+    let short = draw_square("");
+    let long = draw_square(&"100 20 l\n".repeat(40_000));
+    assert_eq!(long.path, Some(RenderPath::FastVector));
+    for image in [short, long] {
+        assert_near(image.at((30., 30.), SQUARE), RED, "first paint");
+        assert_near(image.at((90., 90.), SQUARE), BLUE, "overprint");
+        assert_near(image.at((10., 10.), SQUARE), WHITE, "outside");
+    }
+}
+
+#[test]
+fn winding_is_evaluated_before_averaging_coverage() {
+    // Repeating this contour leaves a quarter of a pixel of ink for nonzero
+    // winding. An even number of copies leaves none for the even-odd rule.
+    let contours = "10 99.125 180 .25 re\n".repeat(40_000);
+    for (op, gray) in [("f", 191), ("f*", 255)] {
+        let content = format!("{contours} {op}");
+        let drawn = draw(&one_page(SQUARE, "<< >>", &content, vec![]), 200);
+        assert_eq!(drawn.path, Some(RenderPath::FastVector));
+        assert_near(drawn.at((80., 99.), SQUARE), [gray; 3], op);
+        assert_near(drawn.at((80., 98.), SQUARE), WHITE, "adjacent row");
+    }
+}
+
+#[test]
+fn dense_and_short_streams_agree_on_strokes_and_graphics_state() {
+    let content = "q 1 0 0 1 20 20 cm 0 0 130 140 re W n
+        0 0 1 RG 12 w [20 20] 5 d 0 40 m 0 40 80 40 v 160 40 160 40 y S
+        [] 0 d 1 J 1 0 0 RG 20 w 50 100 m 50 100 l S
+        2 J 90 100 m 90 100 l S Q 0 .6 0 rg 155 150 30 30 re f";
+    let plain = draw(&one_page(SQUARE, "<< >>", content, vec![]), 200);
+    let padded = format!("{}{content}", "% empty\n".repeat(4 * 1024 * 1024));
+    let dense = draw(&one_page(SQUARE, "<< >>", &padded, vec![]), 200);
+    for image in [&plain, &dense] {
+        assert_near(image.at((27., 60.), SQUARE), BLUE, "dash");
+        assert_near(image.at((45., 60.), SQUARE), WHITE, "gap");
+        assert_near(image.at((151., 60.), SQUARE), WHITE, "clip");
+        assert_near(image.at((170., 165.), SQUARE), GREEN, "restored state");
+    }
+    // The cap rules are independent of the reference rasterizer's handling
+    // of degenerate paths.
+    assert_near(dense.at((70., 120.), SQUARE), RED, "round cap");
+    assert_near(dense.at((110., 120.), SQUARE), WHITE, "square cap");
+}
+
 // ---------------------------------------------------------------------------
 // Graphs of forms
 // ---------------------------------------------------------------------------
