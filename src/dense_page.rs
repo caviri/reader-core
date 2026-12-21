@@ -419,6 +419,11 @@ pub(crate) fn scan_dense_stream(
     let mut text_start: Option<usize> = None;
     let mut text_size = 0.0f64;
     let mut text_matrix_scale = 1.0f64;
+    // A font, and spacing, leading, scaling or rise, outlast the text
+    // object that set them. Each block is handed over alone, so one that
+    // counts on what an earlier one set cannot be handed over at all.
+    let mut text_has_font = false;
+    let mut text_state_lingers = false;
 
     macro_rules! flush_text {
         () => {
@@ -544,7 +549,12 @@ pub(crate) fn scan_dense_stream(
 
         if let Some(from) = text_start {
             match op {
-                b"Tf" => text_size = args.last()?.abs(),
+                b"Tf" => {
+                    text_size = args.last()?.abs();
+                    text_has_font = true;
+                }
+                b"Tj" | b"TJ" | b"'" | b"\"" if !text_has_font => return None,
+                b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Ts" => text_state_lingers = true,
                 b"Tm" if n == 6 => {
                     text_matrix_scale = args[0].hypot(args[1]).max(args[2].hypot(args[3]));
                 }
@@ -781,9 +791,13 @@ pub(crate) fn scan_dense_stream(
             }
 
             (b"BT", 0) => {
+                if text_state_lingers {
+                    return None;
+                }
                 text_start = Some(op_start);
                 text_size = 0.0;
                 text_matrix_scale = 1.0;
+                text_has_font = false;
             }
             (b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" | b"BX" | b"EX", _) => {}
 

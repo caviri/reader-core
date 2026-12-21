@@ -5,6 +5,11 @@
 //! by a single thing the path does not draw — a clip, a triangle, a gap, an
 //! image, a rectangle in the wrong form — and check that the first is taken
 //! and the second is handed back with that thing still in the picture.
+//!
+//! The last group is the pages too large to hand to `hayro` a mark at a
+//! time. Those are painted here either way, so what is checked is that they
+//! are painted as written: in order, with their dashes, curves, caps and
+//! clips, and with overlapping paint counted once.
 
 use std::sync::Arc;
 
@@ -562,4 +567,211 @@ fn a_page_with_a_soft_mask_is_not_started_on_the_device() {
     let drawn = draw(&pdf, 600);
     assert_eq!(drawn.path, Some(RenderPath::Hayro));
     assert!(off_from_hayro(&pdf, &drawn) < 0.5);
+}
+
+// ---------------------------------------------------------------------------
+// Dense pages
+// ---------------------------------------------------------------------------
+
+/// A page is read as a dense one once its content passes thirty-two
+/// megabytes. Here the operators are a handful and the rest is blank lines,
+/// which is a dense page as far as anything deciding how to read it can tell.
+fn dense_page(resources: &str, content: &str) -> Vec<u8> {
+    let mut padded = String::with_capacity(content.len() + DENSE_BYTES + 1);
+    padded.push_str(content);
+    padded.extend(std::iter::repeat_n('\n', DENSE_BYTES + 1));
+    one_page(SQUARE, resources, &padded, Vec::new())
+}
+
+const DENSE_BYTES: usize = 32 * 1024 * 1024;
+const BLACK: [u8; 3] = [0, 0, 0];
+
+/// Red squares six tenths of a point across, one to every point of a
+/// 160-point field: at a pixel to the point, each covers 36 % of its pixel.
+fn field_of_dots() -> String {
+    let mut out = String::from("1 0 0 rg\n");
+    for y in 20..180 {
+        for x in 20..180 {
+            out.push_str(&format!("{x}.2 {y}.2 .6 .6 re f\n"));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_dot_written_before_a_shape_stays_under_it() {
+    let content = format!("{}0 0 1 rg 100 20 80 160 re f\n", field_of_dots());
+    let pdf = dense_page("<< >>", &content);
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(drawn.at((140.5, 100.5), SQUARE), BLUE, "under the square");
+    assert_near(
+        drawn.at((60.5, 100.5), SQUARE),
+        [255, 163, 163],
+        "the dots beside it",
+    );
+    assert!(off_from_hayro(&pdf, &drawn) < 1.0);
+}
+
+#[test]
+fn a_dot_written_after_a_shape_lies_on_it() {
+    let content = format!("0 0 1 rg 100 20 80 160 re f\n{}", field_of_dots());
+    let pdf = dense_page("<< >>", &content);
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(
+        drawn.at((140.5, 100.5), SQUARE),
+        [92, 0, 163],
+        "the dots over the square",
+    );
+    assert!(off_from_hayro(&pdf, &drawn) < 1.0);
+}
+
+#[test]
+fn a_dense_page_keeps_its_dashes() {
+    let pdf = dense_page("<< >>", "10 w [20 20] 0 d 20 100 m 180 100 l S\n");
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(drawn.at((30.0, 100.0), SQUARE), BLACK, "a dash");
+    assert_near(drawn.at((50.0, 100.0), SQUARE), WHITE, "a gap");
+    assert_near(drawn.at((70.0, 100.0), SQUARE), BLACK, "the next dash");
+    assert!(off_from_hayro(&pdf, &drawn) < 1.0);
+}
+
+#[test]
+fn a_dense_page_keeps_curves_written_short() {
+    // A lens: `v` takes its first control point from where the path is, `y`
+    // its second from where the curve ends.
+    let pdf = dense_page("<< >>", "50 100 m 100 200 150 100 v 100 0 50 100 y f\n");
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(drawn.at((100.0, 120.0), SQUARE), BLACK, "inside the lens");
+    assert_near(drawn.at((100.0, 170.0), SQUARE), WHITE, "above the lens");
+    assert!(off_from_hayro(&pdf, &drawn) < 1.0);
+}
+
+#[test]
+fn a_stroke_that_goes_nowhere_is_a_disc_under_round_caps_and_nothing_under_others() {
+    let pdf = dense_page(
+        "<< >>",
+        "20 w 0 J 50 100 m 50 100 l S 1 J 100 100 m 100 100 l S 2 J 150 100 m 150 100 l S\n",
+    );
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(drawn.at((50.0, 100.0), SQUARE), WHITE, "butt caps");
+    assert_near(drawn.at((100.0, 100.0), SQUARE), BLACK, "round caps");
+    assert_near(
+        drawn.at((108.0, 108.0), SQUARE),
+        WHITE,
+        "past the disc, inside its square",
+    );
+    assert_near(drawn.at((150.0, 100.0), SQUARE), WHITE, "square caps");
+}
+
+#[test]
+fn a_line_a_tenth_of_a_pixel_wide_is_a_tenth_as_dark() {
+    let pdf = dense_page("<< >>", "0.1 w 20 100.5 m 180 100.5 l S\n");
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(
+        drawn.at((100.0, 100.5), SQUARE),
+        [229, 229, 229],
+        "on the line",
+    );
+    assert_near(drawn.at((100.0, 103.5), SQUARE), WHITE, "beside the line");
+}
+
+#[test]
+fn a_clip_on_a_dense_page_ends_with_the_state_that_set_it() {
+    let pdf = dense_page(
+        "<< >>",
+        "q 50 50 100 100 re W n 1 0 0 rg 0 0 200 200 re f Q 0 0 1 rg 10 10 20 20 re f\n",
+    );
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(drawn.at((100.0, 100.0), SQUARE), RED, "inside the clip");
+    assert_near(drawn.at((170.0, 170.0), SQUARE), WHITE, "outside the clip");
+    assert_near(drawn.at((20.0, 20.0), SQUARE), BLUE, "after the clip");
+    assert!(off_from_hayro(&pdf, &drawn) < 1.0);
+}
+
+#[test]
+fn what_the_scanner_does_not_read_the_interpreter_draws() {
+    // An extended graphics state is not on the scanner's list.
+    let pdf = dense_page(
+        "<< /ExtGState << /Half << /ca 0.5 >> >> >>",
+        "/Half gs 1 0 0 rg 50 50 100 100 re f\n",
+    );
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(
+        drawn.at((100.0, 100.0), SQUARE),
+        [255, 128, 128],
+        "red at half strength",
+    );
+    assert!(off_from_hayro(&pdf, &drawn) < 1.0);
+}
+
+#[test]
+fn a_dense_page_with_an_image_is_handed_back_with_the_image() {
+    let pdf = dense_page(
+        "<< >>",
+        "1 0 0 rg 20 20 60 60 re f q 50 0 0 50 100 100 cm \
+         BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID 0000FF> EI Q\n",
+    );
+    let drawn = draw(&pdf, 200);
+    assert_ne!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(drawn.at((50.0, 50.0), SQUARE), RED, "the square");
+    assert_near(drawn.at((125.0, 125.0), SQUARE), BLUE, "the image");
+    assert!(off_from_hayro(&pdf, &drawn) < 1.0);
+}
+
+#[test]
+fn slivers_piled_in_one_path_cover_their_union() {
+    // Six hundred slivers a twentieth of a point wide, scattered over a band
+    // twenty points wide: thirty points of sliver. Side by side they would
+    // fill the band; scattered, they leave about a fifth of it bare.
+    let mut content = String::new();
+    let mut seed = 12345u32;
+    for _ in 0..600 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let x = 90.0 + 19.95 * f64::from(seed >> 8) / f64::from(1u32 << 24);
+        content.push_str(&format!("{x:.4} 20 0.05 160 re\n"));
+    }
+    content.push_str("f\n");
+    let pdf = dense_page("<< >>", &content);
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    let mut level = 0u32;
+    for x in 91..109 {
+        level += u32::from(drawn.at((f64::from(x) + 0.5, 100.5), SQUARE)[0]);
+    }
+    let level = level / 18;
+    assert!(
+        (35..=85).contains(&level),
+        "the band is neither bare nor solid: {level}"
+    );
+    assert_near(drawn.at((80.0, 100.0), SQUARE), WHITE, "beside the band");
+}
+
+#[test]
+fn a_fill_of_very_many_edges_keeps_its_place_in_the_page() {
+    // Forty thousand slivers in one path, solid between them, and a square
+    // written after them over the lower half.
+    let mut content = String::new();
+    for i in 0..40_000u32 {
+        let x = 90.0 + 19.99 * f64::from(i) / 40_000.0;
+        content.push_str(&format!("{x:.4} 90 0.004 20 re\n"));
+    }
+    content.push_str("f 1 1 0 rg 60 90 80 10 re f\n");
+    let pdf = one_page(SQUARE, "<< >>", &content, Vec::new());
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::FastVector));
+    assert_near(drawn.at((100.0, 105.0), SQUARE), BLACK, "the slivers");
+    assert_near(
+        drawn.at((100.0, 95.0), SQUARE),
+        YELLOW,
+        "the square over them",
+    );
+    assert!(off_from_hayro(&pdf, &drawn) < 1.0);
 }

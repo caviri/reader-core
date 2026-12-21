@@ -5036,6 +5036,7 @@ fn parse_massive_chunk_parallel(
     let mut in_text = false;
     let mut bt_start = 0usize;
     let mut bt_font_size = 0.0f64;
+    let mut bt_has_font = false;
     let mut bt_tm_scale = 1.0f64;
 
     #[inline(always)]
@@ -5246,7 +5247,13 @@ fn parse_massive_chunk_parallel(
                     if let Some(v) = fast_parse_f64(&chunk[a..b]) {
                         bt_font_size = v.abs();
                     }
+                    bt_has_font = true;
                 }
+                // A block is handed to `hayro` alone, so text that counts on
+                // a font an earlier block chose, or leaves spacing behind
+                // for a later one, is not this reader's.
+                b"Tj" | b"TJ" | b"'" | b"\"" if !bt_has_font => bail!(),
+                b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Ts" => bail!(),
                 b"Tm" if n_nums >= 4 => {
                     let p = |idx: usize| -> f64 {
                         let (a, b) = num_spans[idx];
@@ -5296,6 +5303,7 @@ fn parse_massive_chunk_parallel(
                 bt_start = op_start;
                 bt_font_size = 0.0;
                 bt_tm_scale = 1.0;
+                bt_has_font = false;
             }
             // The split landed inside a text object.
             b"ET" => bail!(),
