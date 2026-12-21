@@ -11,7 +11,7 @@ use hayro::hayro_interpret::{
 use hayro::vello_cpu::kurbo::{Affine, BezPath, Rect};
 use wasm_bindgen::prelude::*;
 
-use crate::pdf_fast::FastPdf;
+use crate::pdf_fast::{FastPdf, FastPersistentState};
 
 const MAX_RENDER_EDGE: u32 = 3600;
 const MAX_RENDER_PIXELS: f64 = 16_000_000.0;
@@ -50,6 +50,7 @@ impl RenderedPage {
 #[wasm_bindgen]
 pub struct WasmDoc {
     inner: FastPdf,
+    persistent: FastPersistentState,
 }
 
 #[wasm_bindgen]
@@ -58,7 +59,10 @@ impl WasmDoc {
     #[wasm_bindgen(constructor)]
     pub fn open(bytes: &[u8]) -> std::result::Result<WasmDoc, JsError> {
         let inner = FastPdf::open(bytes.to_vec()).map_err(|e| JsError::new(&e.to_string()))?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            persistent: FastPersistentState::new(),
+        })
     }
 
     /// Total number of pages in the opened PDF.
@@ -102,7 +106,7 @@ impl WasmDoc {
         }
         let raster = self
             .inner
-            .render_fit(page, clamped)
+            .render_fit_with_persistent(page, clamped, &mut self.persistent)
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(RenderedPage {
             width: raster.width,

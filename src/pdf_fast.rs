@@ -110,17 +110,48 @@ enum FormCacheEntry {
     Uncacheable,
 }
 
+/// `'static` persistent rendering state reusable across independent `render_fit`
+/// calls on the same document (including across WebAssembly JS<->WASM calls
+/// without requiring any `unsafe` self-referential borrows).
+pub struct FastPersistentState {
+    outline_cache: HashMap<u128, Rc<BezPath>>,
+    form_summaries: HashMap<usize, FormSummary>,
+    res_xobj_summaries: HashMap<usize, (u64, bool)>,
+    no_deep_pat_res: HashSet<usize>,
+    form_raster_cache: HashMap<FormCacheKey, FormCacheEntry>,
+    safe_res_ptrs: HashSet<usize>,
+    safe_xobj_ptrs: HashSet<usize>,
+    reusable_ctx: Option<(u16, u16, RenderContext, hayro::vello_cpu::Resources)>,
+}
+
+impl FastPersistentState {
+    pub fn new() -> Self {
+        Self {
+            outline_cache: HashMap::new(),
+            form_summaries: HashMap::new(),
+            res_xobj_summaries: HashMap::new(),
+            no_deep_pat_res: HashSet::new(),
+            form_raster_cache: HashMap::new(),
+            safe_res_ptrs: HashSet::new(),
+            safe_xobj_ptrs: HashSet::new(),
+            reusable_ctx: None,
+        }
+    }
+}
+
+impl Default for FastPersistentState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Reusable multi-page rendering cache holding persistent `hayro::RenderCache`,
 /// `InterpreterCache`, glyph outlines, Form XObject summaries & raster cache,
 /// and reusable `vello_cpu` contexts across pages of the same document.
 pub struct FastSessionCache<'a> {
     hayro_cache: hayro::RenderCache<'a>,
     interp_cache: InterpreterCache<'a>,
-    outline_cache: HashMap<u128, Rc<BezPath>>,
-    form_summaries: HashMap<usize, FormSummary>,
-    form_raster_cache: HashMap<FormCacheKey, FormCacheEntry>,
-    safe_res_ptrs: HashSet<usize>,
-    reusable_ctx: Option<(u16, u16, RenderContext, hayro::vello_cpu::Resources)>,
+    persistent: FastPersistentState,
 }
 
 impl<'a> FastSessionCache<'a> {
@@ -128,11 +159,7 @@ impl<'a> FastSessionCache<'a> {
         Self {
             hayro_cache: hayro::RenderCache::new(),
             interp_cache: InterpreterCache::new(),
-            outline_cache: HashMap::new(),
-            form_summaries: HashMap::new(),
-            form_raster_cache: HashMap::new(),
-            safe_res_ptrs: HashSet::new(),
-            reusable_ctx: None,
+            persistent: FastPersistentState::new(),
         }
     }
 }
@@ -196,6 +223,30 @@ impl FastPdf {
         self.render_exact_with_session(index, scale, w, h, session)
     }
 
+    /// Render a page fitted so its longest side is `side` pixels, reusing `'static`
+    /// persistent caches (`outline_cache`, Form XObject summaries & raster cache,
+    /// safety validation sets, and `vello_cpu` contexts) across calls.
+    pub fn render_fit_with_persistent(
+        &self,
+        index: usize,
+        side: u32,
+        persistent: &mut FastPersistentState,
+    ) -> Result<Raster> {
+        let (wpt, hpt) = self.page_size(index)?;
+        let longest = f64::from(wpt.max(hpt)).max(f64::MIN_POSITIVE);
+        let scale = (side as f64 / longest) as f32;
+        let w = ((f64::from(wpt) * side as f64 / longest).round() as u32).max(1);
+        let h = ((f64::from(hpt) * side as f64 / longest).round() as u32).max(1);
+        let mut session = FastSessionCache {
+            hayro_cache: hayro::RenderCache::new(),
+            interp_cache: InterpreterCache::new(),
+            persistent: std::mem::take(persistent),
+        };
+        let res = self.render_exact_with_session(index, scale, w, h, &mut session);
+        *persistent = session.persistent;
+        res
+    }
+
     /// Render a page fitted so its longest side is `side` pixels, reusing `cache`
     /// across multiple pages of the same document.
     pub fn render_fit_with_cache<'a>(
@@ -244,11 +295,7 @@ impl FastPdf {
         let mut session = FastSessionCache {
             hayro_cache: cache.clone(),
             interp_cache: InterpreterCache::new(),
-            outline_cache: HashMap::new(),
-            form_summaries: HashMap::new(),
-            form_raster_cache: HashMap::new(),
-            safe_res_ptrs: HashSet::new(),
-            reusable_ctx: None,
+            persistent: FastPersistentState::new(),
         };
         self.render_exact_with_session(index, scale, width, height, &mut session)
     }
@@ -291,8 +338,12 @@ impl FastPdf {
             return Ok(raster);
         }
 
-        let predecoded =
-            preflight_page_safety_with_session(page, self.pdf.xref(), Some(&mut session.safe_res_ptrs))?;
+        let predecoded = preflight_page_safety_with_session(
+            page,
+            self.pdf.xref(),
+            Some(&mut session.persistent.safe_res_ptrs),
+            Some(&mut session.persistent.safe_xobj_ptrs),
+        )?;
 
         if let Some(raster) = try_render_page_fast_with_session(
             page,
@@ -301,29 +352,40 @@ impl FastPdf {
             width,
             height,
             predecoded.as_deref(),
-            Some(&mut session.form_summaries),
+            Some(&mut session.persistent.form_summaries),
+            Some(&mut session.persistent.res_xobj_summaries),
+            Some(&mut session.persistent.no_deep_pat_res),
         )? {
             return Ok(raster);
         }
 
-        // Native `vello_cpu` renderer reusing `FastSessionCache`
+        // `vello_cpu` renderer reusing `FastPersistentState`
         // (`InterpreterCache`, glyph outlines, Form XObject raster cache, and
         // `RenderContext`/`Resources` buffers) with zero-copy `render_to_buffer`.
-        // Uses single-threaded dispatch for <1M px pages (avoiding thread-pool
-        // spawn/barrier overhead during rapid scrolling) and multi-threaded
-        // dispatch across CPU cores for high-resolution pages (e.g. 4000 px zoom).
+        // Uses single-threaded dispatch on wasm32 & <1M px native pages (avoiding
+        // thread-pool spawn/barrier overhead during rapid scrolling) and multi-threaded
+        // dispatch across CPU cores for high-resolution native pages (e.g. 4000 px zoom).
+        #[cfg(target_arch = "wasm32")]
+        let min_vello_pixels: u64 = 12_000;
         #[cfg(not(target_arch = "wasm32"))]
-        if (width as u64) * (height as u64) >= 200_000 {
+        let min_vello_pixels: u64 = 200_000;
+        if (width as u64) * (height as u64) >= min_vello_pixels {
             if let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) {
                 let pixels = (width as u64) * (height as u64);
                 let empty_deep = HashMap::new();
-                let (ctx, vello_res) = match session.reusable_ctx.take() {
+                let (ctx, vello_res) = match session.persistent.reusable_ctx.take() {
                     Some((cw, ch, mut c, r)) if cw == w_u16 && ch == h_u16 => {
                         c.reset();
                         (c, r)
                     }
                     _ => {
                         let mut vsettings = VelloSettings::default();
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let _ = pixels;
+                            vsettings.num_threads = 0;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
                         if pixels < 1_000_000 {
                             vsettings.num_threads = 0;
                         } else {
@@ -338,7 +400,7 @@ impl FastPdf {
                         )
                     }
                 };
-                let outlines = std::mem::take(&mut session.outline_cache);
+                let outlines = std::mem::take(&mut session.persistent.outline_cache);
                 let mut device = DeepPatternDevice::from_reusable(
                     ctx,
                     w_u16,
@@ -363,7 +425,7 @@ impl FastPdf {
                     base_transform,
                     width,
                     height,
-                    &mut session.form_raster_cache,
+                    &mut session.persistent.form_raster_cache,
                     &mut ictx,
                     &mut device,
                 );
@@ -373,8 +435,20 @@ impl FastPdf {
                 let ok = !device.hit_unsupported;
                 let (out_ctx, out_outlines, out_res, raster) =
                     device.finish_reusable(vello_res, ok);
-                session.outline_cache = out_outlines;
-                session.reusable_ctx = Some((w_u16, h_u16, out_ctx, out_res));
+                session.persistent.outline_cache = out_outlines;
+                session.persistent.reusable_ctx = Some((w_u16, h_u16, out_ctx, out_res));
+                // Keep persistent caches bounded so long multi-hundred-page mobile/WASM
+                // sessions never accumulate unbounded linear memory.
+                #[cfg(target_arch = "wasm32")]
+                const MAX_FORM_CACHE_ENTRIES: usize = 24;
+                #[cfg(not(target_arch = "wasm32"))]
+                const MAX_FORM_CACHE_ENTRIES: usize = 128;
+                if session.persistent.form_raster_cache.len() > MAX_FORM_CACHE_ENTRIES {
+                    session.persistent.form_raster_cache.clear();
+                }
+                if session.persistent.outline_cache.len() > 4096 {
+                    session.persistent.outline_cache.clear();
+                }
                 if let Some(r) = raster {
                     return Ok(r);
                 }
@@ -462,7 +536,6 @@ fn push_crop_clip_if_needed<'a, D: Device<'a>>(
 ///   cropped to their transformed `/BBox` and composited directly on subsequent
 ///   pages — accelerating multi-page scrolling on any PDF with shared headers,
 ///   footers, borders, watermarks, or letterheads.
-#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 fn interpret_page_with_form_cache<'a, 'c>(
     page: &Page<'a>,
@@ -975,30 +1048,128 @@ pub(crate) fn try_render_page_fast(
     try_render_page_fast_with_stream(page, xref, base_transform, width, height, None)
 }
 
+/// Collect all unescaped PDF `/Name` tokens present in a decoded content stream
+/// in a single O(N) byte scan. Returns `None` if any name contains a `#XX` hex
+/// escape so callers fall back conservatively to full dictionary inspection.
+fn collect_stream_names(stream: &[u8]) -> Option<HashSet<&[u8]>> {
+    let mut names = HashSet::new();
+    let len = stream.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_hex = false;
+    while i < len {
+        let b = stream[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if in_hex {
+            if b == b'>' {
+                in_hex = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' => {
+                paren_depth = 1;
+                i += 1;
+            }
+            b'<' if i + 1 < len && stream[i + 1] != b'<' => {
+                in_hex = true;
+                i += 1;
+            }
+            b'%' => {
+                i += 1;
+                while i < len && stream[i] != b'\n' && stream[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' => {
+                let start = i + 1;
+                i = start;
+                while i < len {
+                    let c = stream[i];
+                    if c == b'#' {
+                        return None;
+                    }
+                    if c <= b' '
+                        || matches!(
+                            c,
+                            b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%'
+                        )
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i > start {
+                    names.insert(&stream[start..i]);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Some(names)
+}
+
 fn inspect_page_xobjects_cached<'a>(
+    page: &Page<'a>,
     res_dict: &Dict<'a>,
     resources: &Resources<'a>,
     cache: &mut HashMap<usize, FormSummary>,
+    res_cache: Option<&mut HashMap<usize, (u64, bool)>>,
 ) -> (u64, bool) {
+    let rptr = res_dict.data().as_ptr() as usize;
+    if let Some(rc) = res_cache.as_deref() {
+        if let Some(&cached_res) = rc.get(&rptr) {
+            return cached_res;
+        }
+    }
     let Some(xobjs) = res_dict.get::<Dict<'a>>(keys::XOBJECT) else {
         return (0, false);
     };
+
+    // For giant shared `/XObject` dictionaries (e.g. a single book-wide `/Resources`
+    // dict containing 500+ XObjects referenced by every page), only resolve & inspect
+    // XObjects whose `/Name` actually appears in this page's content stream!
+    let mut keys_iter = xobjs.keys();
+    let mut first_keys: Vec<Name<'a>> = Vec::with_capacity(25);
+    let mut large_dict = false;
+    for k in keys_iter.by_ref() {
+        if first_keys.len() >= 24 {
+            large_dict = true;
+            break;
+        }
+        first_keys.push(k);
+    }
+
     let mut max_nodes = 0u64;
     let mut any_deep_pat = false;
     let mut memo: HashMap<Vec<u8>, u64> = HashMap::new();
-    for key in xobjs.keys() {
-        let Some(Object::Stream(xstream)) = xobjs.get::<Object<'a>>(key.as_ref()) else {
-            continue;
+
+    let mut inspect_one = |key_bytes: &[u8]| {
+        let Some(Object::Stream(xstream)) = xobjs.get::<Object<'a>>(key_bytes) else {
+            return;
         };
         let dict = xstream.dict();
         if dict.get::<Name<'_>>(keys::SUBTYPE).as_deref() != Some(b"Form") {
-            continue;
+            return;
         }
         let ptr = dict.data().as_ptr() as usize;
         let summary = if let Some(&s) = cache.get(&ptr) {
             s
         } else {
-            let nodes = count_form_nodes(resources, key.as_ref(), 0, &mut memo);
+            let nodes = count_form_nodes(resources, key_bytes, 0, &mut memo);
             let mut has_deep_pattern = false;
             if let Some(child_res_dict) = dict.get::<Dict<'a>>(keys::RESOURCES) {
                 if child_res_dict.get::<Dict<'a>>(keys::PATTERN).is_some()
@@ -1020,6 +1191,26 @@ fn inspect_page_xobjects_cached<'a>(
         };
         max_nodes = max_nodes.max(summary.expanded_nodes);
         any_deep_pat |= summary.has_deep_pattern;
+    };
+
+    if large_dict {
+        if let Some(stream_names) = page.page_stream().and_then(collect_stream_names) {
+            for name in stream_names {
+                inspect_one(name);
+            }
+            return (max_nodes, any_deep_pat);
+        }
+        for key in xobjs.keys() {
+            inspect_one(key.as_ref());
+        }
+    } else {
+        for key in first_keys {
+            inspect_one(key.as_ref());
+        }
+    }
+
+    if let Some(rc) = res_cache {
+        rc.insert(rptr, (max_nodes, any_deep_pat));
     }
     (max_nodes, any_deep_pat)
 }
@@ -1032,9 +1223,20 @@ fn try_render_page_fast_with_stream(
     height: u32,
     predecoded_stream: Option<&[u8]>,
 ) -> Result<Option<Raster>> {
-    try_render_page_fast_with_session(page, xref, base_transform, width, height, predecoded_stream, None)
+    try_render_page_fast_with_session(
+        page,
+        xref,
+        base_transform,
+        width,
+        height,
+        predecoded_stream,
+        None,
+        None,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_render_page_fast_with_session(
     page: &Page<'_>,
     xref: &hayro::hayro_syntax::xref::XRef,
@@ -1043,6 +1245,8 @@ fn try_render_page_fast_with_session(
     height: u32,
     predecoded_stream: Option<&[u8]>,
     mut form_cache: Option<&mut HashMap<usize, FormSummary>>,
+    res_xobj_cache: Option<&mut HashMap<usize, (u64, bool)>>,
+    no_deep_pat_res: Option<&mut HashSet<usize>>,
 ) -> Result<Option<Raster>> {
     // Fast-Path 0: Massive vector/text pages (> 32 MB decoded content stream,
     // e.g. dense CAD/GIS blueprints with millions of sub-pixel strokes & labels).
@@ -1060,29 +1264,28 @@ fn try_render_page_fast_with_session(
     }
 
     // O(1) resource-dictionary gating: avoid scanning content streams with
-    // `TypedIter` for constructs whose resource dictionaries do not exist on
-    // this page!
+    // `TypedIter` for constructs whose resource dictionaries are absent or empty!
     let res_dict = page.raw().get::<Dict<'_>>(keys::RESOURCES);
     let has_shading = res_dict
         .as_ref()
         .and_then(|r| r.get::<Dict<'_>>(keys::SHADING))
-        .is_some();
+        .is_some_and(|d| d.keys().next().is_some());
     let has_pattern = res_dict
         .as_ref()
         .and_then(|r| r.get::<Dict<'_>>(keys::PATTERN))
-        .is_some();
+        .is_some_and(|d| d.keys().next().is_some());
     let has_xobject = res_dict
         .as_ref()
         .and_then(|r| r.get::<Dict<'_>>(keys::XOBJECT))
-        .is_some();
+        .is_some_and(|d| d.keys().next().is_some());
 
     let (max_form_nodes, any_form_deep_pat) = if has_xobject {
         if let Some(rd) = res_dict.as_ref() {
             if let Some(fc) = form_cache.as_deref_mut() {
-                inspect_page_xobjects_cached(rd, page.resources(), fc)
+                inspect_page_xobjects_cached(page, rd, page.resources(), fc, res_xobj_cache)
             } else {
                 let mut tmp = HashMap::new();
-                inspect_page_xobjects_cached(rd, page.resources(), &mut tmp)
+                inspect_page_xobjects_cached(page, rd, page.resources(), &mut tmp, res_xobj_cache)
             }
         } else {
             (0, false)
@@ -1107,9 +1310,14 @@ fn try_render_page_fast_with_session(
 
     if has_pattern || any_form_deep_pat {
         // Fast-Path 2: Recursive Tiling Pattern (`PatternType 1`) f64 LOD DAG.
-        if let Some(raster) =
-            try_render_nested_tiling_pattern(page, xref, base_transform, width, height)?
-        {
+        if let Some(raster) = try_render_nested_tiling_pattern_cached(
+            page,
+            xref,
+            base_transform,
+            width,
+            height,
+            no_deep_pat_res,
+        )? {
             return Ok(Some(raster));
         }
     }
@@ -1309,10 +1517,113 @@ fn check_flate_stream_budget(stream: &Stream<'_>, limit: u64) -> Result<()> {
     }
 }
 
-fn check_xobjects_safety(
-    res_dict: &Dict<'_>,
+fn check_single_xobject_safety(
+    stream: &hayro::hayro_syntax::object::Stream<'_>,
     depth: usize,
     visited: &mut HashSet<usize>,
+    known_safe: Option<&mut HashSet<usize>>,
+) -> Result<()> {
+    let dict = stream.dict();
+    let ptr = dict.data().as_ptr() as usize;
+    if known_safe.as_deref().is_some_and(|s| s.contains(&ptr)) {
+        return Ok(());
+    }
+    if !visited.insert(ptr) {
+        return Ok(());
+    }
+    let subtype = dict.get::<Name<'_>>(keys::SUBTYPE);
+    match subtype.as_ref().map(|n| n.as_ref()) {
+        Some(b"Image") => {
+            let w = dict
+                .get::<i64>(keys::WIDTH)
+                .or_else(|| dict.get::<i64>(keys::W))
+                .unwrap_or(0);
+            let h = dict
+                .get::<i64>(keys::HEIGHT)
+                .or_else(|| dict.get::<i64>(keys::H))
+                .unwrap_or(0);
+            if w <= 0
+                || h <= 0
+                || (w as u64)
+                    .checked_mul(h as u64)
+                    .map_or(true, |px| px > MAX_SAFE_IMAGE_PIXELS)
+            {
+                return Err(ReaderError::Pdf(format!(
+                    "image XObject dimensions ({w}x{h}) exceed safe limit"
+                )));
+            }
+            if let Some(ks) = known_safe {
+                ks.insert(ptr);
+            }
+        }
+        Some(b"Form") => {
+            check_flate_stream_budget(stream, MAX_SAFE_CONTENT_STREAM_BYTES)?;
+            if let Some(child_res) = dict.get::<Dict<'_>>(keys::RESOURCES) {
+                let child_rptr = child_res.data().as_ptr() as usize;
+                // Avoid re-walking a giant shared book-wide `/Resources` dict referenced
+                // back by a Form XObject; if large, filter by names used in this Form's stream.
+                let child_large = child_res
+                    .get::<Dict<'_>>(keys::XOBJECT)
+                    .is_some_and(|xd| xd.keys().nth(24).is_some());
+                if !visited.contains(&child_rptr) {
+                    visited.insert(child_rptr);
+                    if child_large {
+                        let decoded_opt = stream.decoded().ok();
+                        let names_opt = decoded_opt.as_deref().and_then(collect_stream_names);
+                        if let Some(ks) = known_safe {
+                            check_xobjects_safety_filtered(
+                                &child_res,
+                                names_opt.as_ref(),
+                                depth + 1,
+                                visited,
+                                Some(ks),
+                            )?;
+                            ks.insert(ptr);
+                        } else {
+                            check_xobjects_safety_filtered(
+                                &child_res,
+                                names_opt.as_ref(),
+                                depth + 1,
+                                visited,
+                                None,
+                            )?;
+                        }
+                    } else if let Some(ks) = known_safe {
+                        check_xobjects_safety_filtered(
+                            &child_res,
+                            None,
+                            depth + 1,
+                            visited,
+                            Some(ks),
+                        )?;
+                        ks.insert(ptr);
+                    } else {
+                        check_xobjects_safety_filtered(
+                            &child_res,
+                            None,
+                            depth + 1,
+                            visited,
+                            None,
+                        )?;
+                    }
+                } else if let Some(ks) = known_safe {
+                    ks.insert(ptr);
+                }
+            } else if let Some(ks) = known_safe {
+                ks.insert(ptr);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_xobjects_safety_filtered(
+    res_dict: &Dict<'_>,
+    only_names: Option<&HashSet<&[u8]>>,
+    depth: usize,
+    visited: &mut HashSet<usize>,
+    mut known_safe: Option<&mut HashSet<usize>>,
 ) -> Result<()> {
     if depth > 16 {
         return Ok(());
@@ -1320,45 +1631,20 @@ fn check_xobjects_safety(
     let Some(xobjs) = res_dict.get::<Dict<'_>>(keys::XOBJECT) else {
         return Ok(());
     };
+    if let Some(names) = only_names {
+        for &name in names {
+            let Some(Object::Stream(stream)) = xobjs.get::<Object<'_>>(name) else {
+                continue;
+            };
+            check_single_xobject_safety(&stream, depth, visited, known_safe.as_deref_mut())?;
+        }
+        return Ok(());
+    }
     for key in xobjs.keys() {
         let Some(Object::Stream(stream)) = xobjs.get::<Object<'_>>(key.as_ref()) else {
             continue;
         };
-        let dict = stream.dict();
-        let ptr = dict.data().as_ptr() as usize;
-        if !visited.insert(ptr) {
-            continue;
-        }
-        let subtype = dict.get::<Name<'_>>(keys::SUBTYPE);
-        match subtype.as_ref().map(|n| n.as_ref()) {
-            Some(b"Image") => {
-                let w = dict
-                    .get::<i64>(keys::WIDTH)
-                    .or_else(|| dict.get::<i64>(keys::W))
-                    .unwrap_or(0);
-                let h = dict
-                    .get::<i64>(keys::HEIGHT)
-                    .or_else(|| dict.get::<i64>(keys::H))
-                    .unwrap_or(0);
-                if w <= 0
-                    || h <= 0
-                    || (w as u64)
-                        .checked_mul(h as u64)
-                        .map_or(true, |px| px > MAX_SAFE_IMAGE_PIXELS)
-                {
-                    return Err(ReaderError::Pdf(format!(
-                        "image XObject dimensions ({w}x{h}) exceed safe limit"
-                    )));
-                }
-            }
-            Some(b"Form") => {
-                check_flate_stream_budget(&stream, MAX_SAFE_CONTENT_STREAM_BYTES)?;
-                if let Some(child_res) = dict.get::<Dict<'_>>(keys::RESOURCES) {
-                    check_xobjects_safety(&child_res, depth + 1, visited)?;
-                }
-            }
-            _ => {}
-        }
+        check_single_xobject_safety(&stream, depth, visited, known_safe.as_deref_mut())?;
     }
     Ok(())
 }
@@ -1382,13 +1668,14 @@ fn preflight_page_safety_with_cache(
     page: &Page<'_>,
     xref: &hayro::hayro_syntax::xref::XRef,
 ) -> Result<Option<Vec<u8>>> {
-    preflight_page_safety_with_session(page, xref, None)
+    preflight_page_safety_with_session(page, xref, None, None)
 }
 
 fn preflight_page_safety_with_session(
     page: &Page<'_>,
     _xref: &hayro::hayro_syntax::xref::XRef,
     mut safe_res_ptrs: Option<&mut HashSet<usize>>,
+    mut safe_xobj_ptrs: Option<&mut HashSet<usize>>,
 ) -> Result<Option<Vec<u8>>> {
     let mut predecoded: Option<Vec<u8>> = None;
 
@@ -1445,9 +1732,42 @@ fn preflight_page_safety_with_session(
             .is_some_and(|set| set.contains(&rptr));
         if !already_checked {
             let mut visited = HashSet::new();
-            check_xobjects_safety(&res_dict, 0, &mut visited)?;
-            if let Some(set) = safe_res_ptrs.as_deref_mut() {
-                set.insert(rptr);
+            visited.insert(rptr);
+            let large_xobjs = res_dict
+                .get::<Dict<'_>>(keys::XOBJECT)
+                .is_some_and(|xd| xd.keys().nth(24).is_some());
+            if large_xobjs {
+                if let Some(stream_names) = page.page_stream().and_then(collect_stream_names) {
+                    check_xobjects_safety_filtered(
+                        &res_dict,
+                        Some(&stream_names),
+                        0,
+                        &mut visited,
+                        safe_xobj_ptrs.as_deref_mut(),
+                    )?;
+                } else {
+                    check_xobjects_safety_filtered(
+                        &res_dict,
+                        None,
+                        0,
+                        &mut visited,
+                        safe_xobj_ptrs.as_deref_mut(),
+                    )?;
+                    if let Some(set) = safe_res_ptrs.as_deref_mut() {
+                        set.insert(rptr);
+                    }
+                }
+            } else {
+                check_xobjects_safety_filtered(
+                    &res_dict,
+                    None,
+                    0,
+                    &mut visited,
+                    safe_xobj_ptrs.as_deref_mut(),
+                )?;
+                if let Some(set) = safe_res_ptrs.as_deref_mut() {
+                    set.insert(rptr);
+                }
             }
         }
     }
@@ -1977,9 +2297,10 @@ fn affine_has_extreme_coeffs(a: Affine) -> bool {
 /// Recursively collect every deeply nested (`depth >= 3`) rectangular
 /// `PatternType 1` tiling pattern reachable from `res_dict` (including inside
 /// nested Form XObjects), keyed by `hayro_syntax::object::Stream::cache_key()`.
-fn collect_deep_tiling_patterns<'a>(
+fn collect_deep_tiling_patterns_filtered<'a>(
     res_dict: &Dict<'a>,
     resources: &Resources<'a>,
+    only_names: Option<&HashSet<&[u8]>>,
     visited_res: &mut HashSet<usize>,
     out: &mut HashMap<u128, DeepTilingEntry>,
     form_depth: usize,
@@ -1993,13 +2314,13 @@ fn collect_deep_tiling_patterns<'a>(
     }
 
     if let Some(pat_dict) = res_dict.get::<Dict<'a>>(keys::PATTERN) {
-        for key in pat_dict.keys() {
-            let Some(Object::Stream(stream)) = pat_dict.get::<Object<'a>>(key.as_ref()) else {
-                continue;
+        let mut check_pat = |key_bytes: &[u8]| {
+            let Some(Object::Stream(stream)) = pat_dict.get::<Object<'a>>(key_bytes) else {
+                return;
             };
             let ck = stream.cache_key();
             if out.contains_key(&ck) {
-                continue;
+                return;
             }
             let mut nodes = Vec::new();
             let mut cache = HashMap::new();
@@ -2007,7 +2328,7 @@ fn collect_deep_tiling_patterns<'a>(
             if let Some(root_id) = parse_tiling_pattern_dag_dict(
                 Some(&pat_dict),
                 resources,
-                key.as_ref(),
+                key_bytes,
                 0,
                 &mut max_depth,
                 &mut nodes,
@@ -2027,60 +2348,113 @@ fn collect_deep_tiling_patterns<'a>(
                     );
                 }
             }
+        };
+        if let Some(names) = only_names {
+            for &n in names {
+                check_pat(n);
+            }
+        } else {
+            for key in pat_dict.keys() {
+                check_pat(key.as_ref());
+            }
         }
     }
 
     if let Some(xobjs) = res_dict.get::<Dict<'a>>(keys::XOBJECT) {
-        for key in xobjs.keys() {
-            let Some(Object::Stream(xstream)) = xobjs.get::<Object<'a>>(key.as_ref()) else {
-                continue;
+        let mut check_xobj = |key_bytes: &[u8]| {
+            let Some(Object::Stream(xstream)) = xobjs.get::<Object<'a>>(key_bytes) else {
+                return;
             };
             let dict = xstream.dict();
             if dict.get::<Name<'_>>(keys::SUBTYPE).as_deref() != Some(b"Form") {
-                continue;
+                return;
             }
             if let Some(child_res_dict) = dict.get::<Dict<'a>>(keys::RESOURCES) {
+                let child_ptr = child_res_dict.data().as_ptr() as usize;
+                if visited_res.contains(&child_ptr) {
+                    return;
+                }
                 let child_res = Resources::from_parent(child_res_dict.clone(), resources.clone());
-                collect_deep_tiling_patterns(
+                collect_deep_tiling_patterns_filtered(
                     &child_res_dict,
                     &child_res,
+                    None,
                     visited_res,
                     out,
                     form_depth + 1,
                 );
             }
+        };
+        if let Some(names) = only_names {
+            for &n in names {
+                check_xobj(n);
+            }
+        } else {
+            for key in xobjs.keys() {
+                check_xobj(key.as_ref());
+            }
         }
     }
 }
 
-fn try_render_nested_tiling_pattern(
+fn collect_deep_tiling_patterns<'a>(
+    res_dict: &Dict<'a>,
+    resources: &Resources<'a>,
+    visited_res: &mut HashSet<usize>,
+    out: &mut HashMap<u128, DeepTilingEntry>,
+    form_depth: usize,
+) {
+    collect_deep_tiling_patterns_filtered(res_dict, resources, None, visited_res, out, form_depth);
+}
+
+fn try_render_nested_tiling_pattern_cached(
     page: &Page<'_>,
     xref: &hayro::hayro_syntax::xref::XRef,
     base_transform: Affine,
     width: u32,
     height: u32,
+    no_deep_pat_res: Option<&mut HashSet<usize>>,
 ) -> Result<Option<Raster>> {
     // Fast O(1) bailout: if the page's resource dictionary has no `/Pattern`
     // and no `/XObject`, skip immediately with zero stream parsing.
     let Some(res_dict) = page.raw().get::<Dict<'_>>(keys::RESOURCES) else {
         return Ok(None);
     };
-    if res_dict.get::<Dict<'_>>(keys::PATTERN).is_none()
-        && res_dict.get::<Dict<'_>>(keys::XOBJECT).is_none()
-    {
+    let pat_dict = res_dict.get::<Dict<'_>>(keys::PATTERN);
+    let xobj_dict = res_dict.get::<Dict<'_>>(keys::XOBJECT);
+    if pat_dict.is_none() && xobj_dict.is_none() {
         return Ok(None);
     }
 
+    let rptr = res_dict.data().as_ptr() as usize;
+    if no_deep_pat_res.as_deref().is_some_and(|s| s.contains(&rptr)) {
+        return Ok(None);
+    }
+
+    let large_dict = pat_dict.as_ref().is_some_and(|d| d.keys().nth(16).is_some())
+        || xobj_dict.as_ref().is_some_and(|d| d.keys().nth(24).is_some());
+    let stream_names = if large_dict {
+        page.page_stream().and_then(collect_stream_names)
+    } else {
+        None
+    };
+
     let mut deep_patterns: HashMap<u128, DeepTilingEntry> = HashMap::new();
     let mut visited_res = HashSet::new();
-    collect_deep_tiling_patterns(
+    collect_deep_tiling_patterns_filtered(
         &res_dict,
         page.resources(),
+        stream_names.as_ref(),
         &mut visited_res,
         &mut deep_patterns,
         0,
     );
     if deep_patterns.is_empty() {
+        if stream_names.is_none() {
+            if let Some(set) = no_deep_pat_res {
+                set.insert(rptr);
+            }
+        }
         return Ok(None);
     }
 
