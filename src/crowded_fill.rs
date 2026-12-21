@@ -23,12 +23,18 @@
 //! either catch whole or miss whole — is put down as several smaller steps
 //! along its run.
 //!
+//! A stroke much thinner than a pixel is the same problem from the other
+//! side. Widened to a pixel and faded to match, as a stroker would draw it,
+//! a hundred hairlines through one pixel are one pixel's worth of a faint
+//! colour, when the ink they lay is a hundred times one hairline's. Filled
+//! as the slivers they are ([`hairline_edges`]), they are that.
+//!
 //! This costs a sort per band over every edge crossing it, so it is only
 //! worth doing for a path that needs it: see [`crowding`]. The more edges
 //! there are the fewer bands a row is cut into, which is no loss: a pixel
 //! that hundreds of edges cross is sampled hundreds of times by one band.
 
-use hayro::vello_cpu::kurbo::{self, Affine, BezPath, PathEl, Point};
+use hayro::vello_cpu::kurbo::{self, Affine, BezPath, PathEl, Point, Vec2};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
@@ -85,14 +91,23 @@ pub(crate) struct Edge {
     slope: f64,
 }
 
-/// The edges of `path` once `transform` has taken it to device space, with
-/// every subpath closed as a fill closes it. Edges that cannot touch a page
-/// of `width` by `height` are left out.
-pub(crate) fn edges_of(path: &BezPath, transform: Affine, width: u32, height: u32) -> Vec<Edge> {
-    let page_bottom = f64::from(height);
-    let page_right = f64::from(width);
-    let mut edges = Vec::with_capacity(path.elements().len());
-    let mut add = |from: Point, to: Point| {
+/// Edges being gathered for a page; those that cannot touch it are left out.
+struct Gathered {
+    edges: Vec<Edge>,
+    page_right: f64,
+    page_bottom: f64,
+}
+
+impl Gathered {
+    fn new(width: u32, height: u32, capacity: usize) -> Self {
+        Self {
+            edges: Vec::with_capacity(capacity),
+            page_right: f64::from(width),
+            page_bottom: f64::from(height),
+        }
+    }
+
+    fn line(&mut self, from: Point, to: Point) {
         if from.y == to.y || !(from.x.is_finite() && to.x.is_finite()) {
             return;
         }
@@ -102,21 +117,81 @@ pub(crate) fn edges_of(path: &BezPath, transform: Affine, width: u32, height: u3
             (to.y, from.y, -1)
         };
         // Not `bottom <= 0.0`: that lets a NaN through.
-        if !(bottom > 0.0 && top < page_bottom) {
+        if !(bottom > 0.0 && top < self.page_bottom) {
             return;
         }
         // An edge to the right of the page changes nothing on it.
-        if from.x >= page_right && to.x >= page_right {
+        if from.x >= self.page_right && to.x >= self.page_right {
             return;
         }
         let slope = (to.x - from.x) / (to.y - from.y);
-        edges.push(Edge {
+        self.edges.push(Edge {
             top,
             bottom,
             dir,
             at_zero: from.x - from.y * slope,
             slope,
         });
+    }
+}
+
+/// The edges of `path` once `transform` has taken it to device space, with
+/// every subpath closed as a fill closes it. Edges that cannot touch a page
+/// of `width` by `height` are left out.
+pub(crate) fn edges_of(path: &BezPath, transform: Affine, width: u32, height: u32) -> Vec<Edge> {
+    let mut gathered = Gathered::new(width, height, path.elements().len());
+    let mut start = Point::ZERO;
+    let mut at = Point::ZERO;
+    kurbo::flatten(
+        path.elements().iter().map(|el| transform * *el),
+        FLATTEN_PX,
+        |el| match el {
+            PathEl::MoveTo(p) => {
+                gathered.line(at, start);
+                start = p;
+                at = p;
+            }
+            PathEl::LineTo(p) => {
+                gathered.line(at, p);
+                at = p;
+            }
+            PathEl::ClosePath => {
+                gathered.line(at, start);
+                at = start;
+            }
+            PathEl::QuadTo(..) | PathEl::CurveTo(..) => {}
+        },
+    );
+    gathered.line(at, start);
+    gathered.edges
+}
+
+/// The edges of `path` stroked `device_width` pixels wide, for a width much
+/// smaller than a pixel: one sliver along each segment, all wound the same
+/// way so that where two lie over each other they are one.
+///
+/// Caps and joins are left out. Each is about the square of the width in
+/// area, which at a tenth of a pixel is a hundredth of one.
+pub(crate) fn hairline_edges(
+    path: &BezPath,
+    transform: Affine,
+    device_width: f64,
+    width: u32,
+    height: u32,
+) -> Vec<Edge> {
+    let half = device_width * 0.5;
+    let mut gathered = Gathered::new(width, height, path.elements().len() * 4);
+    let mut sliver = |from: Point, to: Point| {
+        let along = to - from;
+        let length = along.hypot();
+        if length.is_nan() || length <= 0.0 {
+            return;
+        }
+        let across = Vec2::new(-along.y, along.x) * (half / length);
+        let corners = [from + across, to + across, to - across, from - across];
+        for i in 0..4 {
+            gathered.line(corners[i], corners[(i + 1) % 4]);
+        }
     };
     let mut start = Point::ZERO;
     let mut at = Point::ZERO;
@@ -125,23 +200,30 @@ pub(crate) fn edges_of(path: &BezPath, transform: Affine, width: u32, height: u3
         FLATTEN_PX,
         |el| match el {
             PathEl::MoveTo(p) => {
-                add(at, start);
                 start = p;
                 at = p;
             }
             PathEl::LineTo(p) => {
-                add(at, p);
+                sliver(at, p);
                 at = p;
             }
             PathEl::ClosePath => {
-                add(at, start);
+                sliver(at, start);
                 at = start;
             }
             PathEl::QuadTo(..) | PathEl::CurveTo(..) => {}
         },
     );
-    add(at, start);
+    gathered.edges
+}
+
+/// How many times the edges cross a pixel row of the page.
+pub(crate) fn rows_crossed(edges: &[Edge], height: u32) -> f64 {
+    let page_bottom = f64::from(height);
     edges
+        .iter()
+        .map(|e| (e.bottom.min(page_bottom) - e.top.max(0.0)).max(0.0))
+        .sum()
 }
 
 /// How many times the edges cross a pixel row of the page, when that is so
@@ -178,7 +260,7 @@ pub(crate) fn crowding(edges: &[Edge], width: u32, height: u32) -> Option<f64> {
 
 /// How much of every pixel the fill covers, row by row from the top:
 /// `width * height` values from 0 to 1. `crossings` is what [`crowding`]
-/// counted.
+/// or [`rows_crossed`] counted.
 pub(crate) fn coverage(
     edges: &[Edge],
     crossings: f64,
@@ -208,8 +290,10 @@ fn coverage_in_bands(
     // Positions along a scanline are kept in whole numbers of
     // `1 / 2^frac` of a pixel, twenty-two bits of them at most.
     let frac = (22 - (32 - width.leading_zeros())).min(12);
+    let filed = Filed::new(edges, height as usize);
     let work = |strip: usize, rows: &mut [f32]| {
-        fill_strip(edges, bands, strip * STRIP_ROWS, rows, w, frac, even_odd);
+        let mine = filed.in_strip(strip).iter().map(|&i| &edges[i as usize]);
+        fill_strip(mine, bands, strip * STRIP_ROWS, rows, w, frac, even_odd);
     };
     #[cfg(not(target_arch = "wasm32"))]
     out.par_chunks_mut(STRIP_ROWS * w)
@@ -220,6 +304,56 @@ fn coverage_in_bands(
         work(strip, rows);
     }
     out
+}
+
+/// Which edges each strip of rows has to look at, so that a strip does not
+/// look at all of them: a page of small shapes has millions of edges, and
+/// each touches a strip or two.
+struct Filed {
+    /// Edge numbers, strip after strip.
+    edges: Vec<u32>,
+    /// Where each strip's begin in `edges`, and where the last one's end.
+    starts: Vec<usize>,
+}
+
+impl Filed {
+    fn new(edges: &[Edge], height: usize) -> Self {
+        let strips = height.div_ceil(STRIP_ROWS).max(1);
+        let rows = STRIP_ROWS as f64;
+        // The strips an edge touches, first and last.
+        let span = |e: &Edge| {
+            let first = ((e.top.max(0.0) / rows) as usize).min(strips - 1);
+            let last = (((e.bottom / rows).ceil() as usize).max(first + 1) - 1).min(strips - 1);
+            (first, last)
+        };
+        let mut starts = vec![0usize; strips + 1];
+        for e in edges {
+            let (first, last) = span(e);
+            for strip in first..=last {
+                starts[strip + 1] += 1;
+            }
+        }
+        for strip in 0..strips {
+            starts[strip + 1] += starts[strip];
+        }
+        let mut next = starts.clone();
+        let mut filed = vec![0u32; starts[strips]];
+        for (i, e) in edges.iter().enumerate() {
+            let (first, last) = span(e);
+            for strip in first..=last {
+                filed[next[strip]] = i as u32;
+                next[strip] += 1;
+            }
+        }
+        Self {
+            edges: filed,
+            starts,
+        }
+    }
+
+    fn in_strip(&self, strip: usize) -> &[u32] {
+        &self.edges[self.starts[strip]..self.starts[strip + 1]]
+    }
 }
 
 /// A step in the winding number: where, in the high twenty-two bits, and by
@@ -239,8 +373,8 @@ struct StripEdge {
     slope: f64,
 }
 
-fn fill_strip(
-    all: &[Edge],
+fn fill_strip<'e>(
+    mine: impl Iterator<Item = &'e Edge>,
     bands: i32,
     first_row: usize,
     out: &mut [f32],
@@ -254,8 +388,7 @@ fn fill_strip(
     let strip_bottom = (first_row + rows) as f64;
     let strip_units = rows as i32 * band_units;
     let to_units = f64::from(band_units);
-    let edges: Vec<StripEdge> = all
-        .iter()
+    let edges: Vec<StripEdge> = mine
         .filter(|e| e.top < strip_bottom && e.bottom > strip_top)
         .filter_map(|e| {
             let top = ((e.top - strip_top) * to_units).round().max(0.0) as i32;
@@ -528,6 +661,77 @@ mod tests {
                 "{bands} bands: {total} against {area}"
             );
         }
+    }
+
+    #[test]
+    fn hairlines_through_one_pixel_lay_the_ink_of_each() {
+        // Ten lines a hundredth of a pixel wide, side by side down one
+        // column of pixels: a tenth of the column, however a stroker would
+        // have widened them.
+        let mut path = BezPath::new();
+        for i in 0..10 {
+            let x = 4.05 + 0.1 * f64::from(i);
+            path.move_to((x, 1.0));
+            path.line_to((x, 7.0));
+        }
+        let edges = hairline_edges(&path, Affine::IDENTITY, 0.01, 8, 8);
+        let cover = coverage(&edges, rows_crossed(&edges, 8), 8, 8, false);
+        for row in 1..7 {
+            let px = cover[row * 8 + 4];
+            assert!((px - 0.1).abs() < 0.01, "row {row}: {px}");
+        }
+        assert_eq!(cover[4], 0.0);
+        assert_eq!(cover[3 * 8 + 3], 0.0);
+    }
+
+    #[test]
+    fn a_hairline_lays_its_length_times_its_width_whichever_way_it_runs() {
+        for (to, length) in [
+            ((14.0, 2.0), 12.0),
+            ((2.0, 14.0), 12.0),
+            ((11.0, 14.0), 15.0),
+        ] {
+            let mut path = BezPath::new();
+            path.move_to((2.0, 2.0));
+            path.line_to(to);
+            let edges = hairline_edges(&path, Affine::IDENTITY, 0.05, 16, 16);
+            let total: f32 = coverage(&edges, rows_crossed(&edges, 16), 16, 16, false)
+                .iter()
+                .sum();
+            let ink = (length * 0.05) as f32;
+            assert!(
+                (total - ink).abs() < 0.05 * ink,
+                "to {to:?}: {total} against {ink}"
+            );
+        }
+    }
+
+    #[test]
+    fn hairlines_drawn_twice_are_drawn_once() {
+        let mut path = BezPath::new();
+        for _ in 0..2 {
+            path.move_to((2.0, 2.5));
+            path.line_to((2.0, 6.5));
+        }
+        path.move_to((2.0, 6.5));
+        path.line_to((2.0, 2.5));
+        let edges = hairline_edges(&path, Affine::IDENTITY, 0.1, 8, 8);
+        let total: f32 = coverage(&edges, rows_crossed(&edges, 8), 8, 8, false)
+            .iter()
+            .sum();
+        assert!((total - 0.4).abs() < 0.01, "{total}");
+    }
+
+    #[test]
+    fn every_strip_is_handed_the_edges_that_touch_it() {
+        // Small shapes on either side of a strip boundary, one across three
+        // strips, and one that ends exactly on a boundary.
+        let mut path = Rect::new(1.0, 1.0, 3.0, 3.0).to_path(0.1);
+        path.extend(Rect::new(4.0, 6.5, 6.0, 9.5).to_path(0.1));
+        path.extend(Rect::new(8.0, 2.0, 9.0, 21.0).to_path(0.1));
+        path.extend(Rect::new(11.0, 12.0, 13.0, 16.0).to_path(0.1));
+        let total: f32 = cover_of(&path, 24, false).iter().sum();
+        assert!((total - (4.0 + 6.0 + 19.0 + 8.0)).abs() < 0.01, "{total}");
     }
 
     #[test]

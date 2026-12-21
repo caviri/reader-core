@@ -44,6 +44,12 @@ const TINY_MARK_PX: f64 = 1.0;
 /// edges crowd the pixels they cross.
 const CROWDED_FILL_ELEMENTS: usize = 1024;
 
+/// A stroke thinner than this on the device, in a path long enough to be
+/// asked whether it is crowded, is filled as slivers instead of being
+/// widened to a pixel. At a quarter of a pixel the caps and joins that
+/// leaves out are each a sixteenth of a pixel at most.
+const HAIRLINE_PX: f64 = 0.25;
+
 /// A stroked path with at least this many elements is looked at a subpath
 /// at a time.
 const SPLIT_STROKE_ELEMENTS: usize = 256;
@@ -291,7 +297,7 @@ impl PageCanvas {
         if path.elements().len() >= CROWDED_FILL_ELEMENTS && self.marks_allowed() {
             let edges = crowded_fill::edges_of(path, transform, self.width, self.height);
             if let Some(crossings) = crowded_fill::crowding(&edges, self.width, self.height) {
-                self.fill_crowded(&edges, crossings, rule, rgba);
+                self.fill_crowded(&edges, crossings, rule, rgba, 1.0);
                 return;
             }
         }
@@ -304,13 +310,15 @@ impl PageCanvas {
         ctx.fill_path(path);
     }
 
-    /// Composite a fill given as its edges, over everything painted so far.
+    /// Composite a fill given as its edges, over everything painted so far,
+    /// at `ink` of its paint's strength.
     fn fill_crowded(
         &mut self,
         edges: &[crowded_fill::Edge],
         crossings: f64,
         rule: VelloFill,
         rgba: [u8; 4],
+        ink: f32,
     ) {
         self.settle();
         if self.mark_clip.is_none() {
@@ -318,7 +326,7 @@ impl PageCanvas {
         }
         let even_odd = matches!(rule, VelloFill::EvenOdd);
         let cover = crowded_fill::coverage(edges, crossings, self.width, self.height, even_odd);
-        let alpha = f32::from(rgba[3]) / 255.0;
+        let alpha = f32::from(rgba[3]) / 255.0 * ink;
         let color = [f32::from(rgba[0]), f32::from(rgba[1]), f32::from(rgba[2])];
         let w = self.width as usize;
         // What a rectangle clip leaves of each pixel is its overlap with it.
@@ -463,6 +471,25 @@ impl PageCanvas {
             ink = spec.duty();
             dashes = &[];
         }
+        // Very many lines much thinner than a pixel are filled as the
+        // slivers they are, so that those sharing a pixel each lay their
+        // ink: see `crowded_fill`.
+        if device_width < HAIRLINE_PX
+            && dashes.is_empty()
+            && path.elements().len() >= CROWDED_FILL_ELEMENTS
+            && self.marks_allowed()
+        {
+            let edges = crowded_fill::hairline_edges(
+                path,
+                transform,
+                device_width,
+                self.width,
+                self.height,
+            );
+            let crossings = crowded_fill::rows_crossed(&edges, self.height);
+            self.fill_crowded(&edges, crossings, VelloFill::NonZero, rgba, ink as f32);
+            return;
+        }
         // A line thinner than a pixel is a pixel wide and that much fainter.
         let mut width = spec.width;
         if device_width < 1.0 {
@@ -532,6 +559,22 @@ impl PageCanvas {
         );
         let box_area = bbox.area();
         let area = area.min(box_area.max(1e-12)) * f64::from(rgba[3]) / 255.0;
+        // Nearly every mark lies inside one pixel, and nearly every page
+        // of them is unclipped.
+        if bbox.x0.floor() == bbox.x1.floor()
+            && bbox.y0.floor() == bbox.y1.floor()
+            && matches!(self.mark_clip, Some(MarkClip::Rect(None)))
+        {
+            let (x, y) = (bbox.x0.floor(), bbox.y0.floor());
+            if x >= 0.0 && y >= 0.0 && x < f64::from(self.width) && y < f64::from(self.height) {
+                let cover = area.min(1.0) as f32;
+                let px = &mut self.page[y as usize * self.width as usize + x as usize];
+                px[0] += (f32::from(rgba[0]) - px[0]) * cover;
+                px[1] += (f32::from(rgba[1]) - px[1]) * cover;
+                px[2] += (f32::from(rgba[2]) - px[2]) * cover;
+            }
+            return;
+        }
         let (w, h) = (i64::from(self.width), i64::from(self.height));
         let x_first = (bbox.x0.floor() as i64).max(0);
         let x_last = (bbox.x1.floor() as i64).min(w - 1);

@@ -682,6 +682,29 @@ fn a_line_a_tenth_of_a_pixel_wide_is_a_tenth_as_dark() {
 }
 
 #[test]
+fn hairlines_crowded_into_a_pixel_each_lay_their_ink() {
+    // Six hundred lines a fiftieth of a pixel wide, ten to the pixel, in one
+    // stroke: a fifth of the band is ink. Widened to a pixel each and faded
+    // to match, they would be one faint line's worth.
+    let mut content = String::from("0.02 w\n");
+    for i in 0..600 {
+        let x = 70.05 + 0.1 * f64::from(i);
+        content.push_str(&format!("{x:.2} 40 m {x:.2} 160 l\n"));
+    }
+    content.push_str("S\n");
+    let pdf = dense_page("<< >>", &content);
+    let drawn = draw(&pdf, 200);
+    assert_eq!(drawn.path, Some(RenderPath::TrueCoverage));
+    assert_near(
+        drawn.at((100.5, 100.5), SQUARE),
+        [204, 204, 204],
+        "in the band",
+    );
+    assert_near(drawn.at((60.5, 100.5), SQUARE), WHITE, "beside the band");
+    assert_near(drawn.at((100.5, 170.5), SQUARE), WHITE, "past its end");
+}
+
+#[test]
 fn a_clip_on_a_dense_page_ends_with_the_state_that_set_it() {
     let pdf = dense_page(
         "<< >>",
