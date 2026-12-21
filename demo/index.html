@@ -3272,6 +3272,9 @@
     const IS_MOBILE_DEVICE =
       /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
       Boolean(window.matchMedia?.("(pointer: coarse)")?.matches && Math.min(window.screen?.width || 999, window.screen?.height || 999) <= 920);
+    const IS_IOS_OR_IPADOS =
+      /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1);
     const BUCKETS = IS_MOBILE_DEVICE ? [160, 480, 960, 1600, 2400] : [160, 480, 960, 1600, 2400, 3200, 4800, 6400];
     const MAX_ZOOM_GRID = 64.0;
     const MAX_ZOOM_STRIP = 64.0;
@@ -7067,9 +7070,47 @@
       }
     }
 
+    function triggerDirectAttachmentDownload(url, filename) {
+      const a = document.createElement("a");
+      a.href = url;
+      if (filename && (url.startsWith("blob:") || url.startsWith("./") || url.startsWith("/"))) {
+        a.download = filename;
+      }
+      a.rel = "noopener";
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
     async function downloadSampleFile(key, btnEl = null) {
       const spec = SAMPLES[key];
       if (!spec) return;
+      // On phones & iOS/iPadOS Safari:
+      // 1) Clicking a `blob:` URL with `application/pdf` after an async fetch causes iOS Safari
+      //    to ignore `a.download` and open the PDF inline in the native Safari PDF viewer!
+      // 2) Allocating a 431 MB Uint8Array + Blob in JS RAM risks mobile WebKit Jetsam / Chrome OOM.
+      // Instead, trigger a synchronous same-frame download from the GitHub Release asset URL,
+      // which serves `Content-Disposition: attachment` + `Content-Type: application/octet-stream`
+      // + `X-Content-Type-Options: nosniff`, invoking the OS download manager straight to Files/Downloads
+      // with 0 MB JS RAM and without ever opening Safari's native PDF reader!
+      if ((IS_MOBILE_DEVICE || IS_IOS_OR_IPADOS) && spec.releaseUrl) {
+        const dlName = spec.downloadName || `${spec.label}.pdf`;
+        triggerDirectAttachmentDownload(spec.releaseUrl, dlName);
+        pushLog("DL", `direct attachment download -> ${dlName}`);
+        if (btnEl) {
+          const origText = btnEl.dataset.origLabel || btnEl.textContent;
+          btnEl.dataset.origLabel = origText;
+          btnEl.textContent = "Starting Download…";
+          clearTimeout(Number(btnEl.dataset.dlPulseTimer || 0));
+          btnEl.dataset.dlPulseTimer = String(
+            setTimeout(() => {
+              if (!activeTransfers.has(btnEl)) btnEl.textContent = origText;
+            }, 2200),
+          );
+        }
+        return;
+      }
       // Clicking the Download button again while active cancels (on mobile: 1st tap shows Stop, 2nd tap cancels!)
       if (btnEl && activeTransfers.has(btnEl)) {
         const rec = activeTransfers.get(btnEl);
@@ -7098,25 +7139,23 @@
           return;
         }
         tx.finish();
-        const blob = new Blob([buf], { type: "application/pdf" });
+        // Use application/octet-stream (not application/pdf) so Safari/WebKit/Firefox always
+        // save the file to disk instead of opening an inline browser PDF viewer.
+        const dlName = spec.downloadName || `${spec.label}.pdf`;
+        const blob = new Blob([buf], { type: "application/octet-stream" });
         const objUrl = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = objUrl;
-        a.download = spec.downloadName || `${spec.label}.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        triggerDirectAttachmentDownload(objUrl, dlName);
         setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
-        pushLog("DL", `saved ${a.download}`);
+        pushLog("DL", `saved ${dlName}`);
       } catch (err) {
         tx.finish();
         if (err?.name === "AbortError" || tx.controller.signal.aborted) {
           pushLog("ABORT", "download canceled by user");
           return;
         }
-        // Fallback to direct GitHub Release asset download if local `./samples/` isn't present
+        // Fallback to direct GitHub Release attachment download (same frame, no _blank tab)
         if (spec.releaseUrl) {
-          window.open(spec.releaseUrl, "_blank", "noopener");
+          triggerDirectAttachmentDownload(spec.releaseUrl, spec.downloadName || `${spec.label}.pdf`);
         }
       }
     }
