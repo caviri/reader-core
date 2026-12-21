@@ -582,6 +582,42 @@ fn mixed_content_streams_carry_operands_paths_and_cancellation() {
 }
 
 #[test]
+fn harmless_state_changes_do_not_erase_tiny_labels() {
+    use std::fmt::Write;
+    let render = |size: &str, scale: &str, gap: &str| {
+        let mut content = format!("BT /Map {size} Tf ET\n");
+        for y in 0..18 {
+            for x in 0..72 {
+                let (u, v) = (60.01 + x as f64 / 18., 60.01 + y as f64 / 18.);
+                writeln!(content, "BT {scale} 0 0 {scale} {u} {v} Tm (M) Tj ET {gap}").unwrap();
+            }
+        }
+        // Cover just the middle of the text run. The next label is clipped
+        // out and must stay invisible when Q restores the outer clip.
+        content.push_str(
+            "1 0 0 rg 61 60 2 1 re f q 1 1 1 1 re W n
+            0 g BT /Map .45 Tf 61 60 Td (M) Tj ET Q",
+        );
+        draw(
+            &one_page(
+                SQUARE,
+                "<< /Font << /Map 5 0 R >> >>",
+                &content,
+                vec![b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()],
+            ),
+            200,
+        )
+    };
+    let baseline = render(".05", "1", "");
+    assert!(baseline.at((60., 60.), SQUARE)[0] < 225);
+    assert_eq!(baseline.at((61., 60.), SQUARE), RED);
+    for gap in ["1 w", "0 g", "q Q", "0 0 m n"] {
+        let other = render("5", ".01", gap);
+        assert!(baseline.raster.rgba == other.raster.rgba, "{gap}");
+    }
+}
+
+#[test]
 fn cached_label_ink_matches_interpreted_text_with_explicit_spacing() {
     use std::fmt::Write;
     let render = |show: &str| {
@@ -686,6 +722,19 @@ fn zero_length_dashes_keep_the_cap_of_the_underlying_stroke() {
     assert_near(drawn.at((31., 30.), SQUARE), WHITE, "gap");
     assert_near(drawn.at((22., 90.), SQUARE), [0; 3], "positive dash");
     assert_near(drawn.at((24., 120.), SQUARE), [0; 3], "round dash");
+}
+
+#[test]
+fn repeated_fractional_coverage_leaves_the_page_opaque() {
+    use std::fmt::Write;
+    let mut ops = String::from("0 .55 .8 RG 5.3 w\n");
+    for i in 0..40 {
+        let (y0, y1) = (40. + 0.117 * i as f64, 110. - 0.02 * i as f64);
+        writeln!(ops, "[.{} .456] 0 d 10 {y0} m 168 {y1} l S", i * 13 + 1).unwrap();
+    }
+    let drawn = draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200);
+    let min_alpha = drawn.raster.rgba.chunks_exact(4).map(|p| p[3]).min();
+    assert_eq!(min_alpha, Some(255));
 }
 
 #[test]

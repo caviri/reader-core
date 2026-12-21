@@ -209,9 +209,6 @@ impl<'p, 'a> Renderer<'p, 'a> {
             if self.in_text || op == b"BT" {
                 self.text_op(op, object, args, &data[start..pos])?;
             } else {
-                if self.canvas.has_type() {
-                    self.canvas.flush_type();
-                }
                 if self.canvas.declined {
                     return None;
                 }

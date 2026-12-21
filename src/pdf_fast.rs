@@ -1535,7 +1535,7 @@ fn try_render_page_fast_with_session(
                 return s.windows(2).any(|op| op == b"Do");
             }
             // A rectangle can describe four edges with as little as ten
-            // bytes. Check short pages for strokes, clips and implicit curves.
+            // bytes. Short pages can still contain tiny strokes or glyphs.
             s.len() >= 2 * GIANT_PATH_SEGMENTS || has_vector_operator(s)
         });
     if maybe_fast_vector {
@@ -1550,13 +1550,15 @@ fn try_render_page_fast_with_session(
 }
 
 /// Filter only. Text and comments can produce false positives. Inspect
-/// paint operators, since even a default pen may be scaled below a pixel.
+/// paint operators and font selection, since the transform may shrink them.
 fn has_vector_operator(s: &[u8]) -> bool {
     s.windows(2).enumerate().any(|(i, pair)| {
-        pair[0] <= b' '
-            && matches!(pair[1], b'S' | b's' | b'B' | b'b' | b'v' | b'W')
-            && s.get(i + 2)
-                .is_none_or(|&b| b <= b' ' || matches!(b, b'*' | b'/' | b'[' | b'(' | b'<' | b'%'))
+        pair == b"Tf"
+            || pair[0] <= b' '
+                && matches!(pair[1], b'S' | b's' | b'B' | b'b' | b'v' | b'W')
+                && s.get(i + 2).is_none_or(|&b| {
+                    b <= b' ' || matches!(b, b'*' | b'/' | b'[' | b'(' | b'<' | b'%')
+                })
     })
 }
 
@@ -2818,7 +2820,11 @@ impl<'d> DeepPatternDevice<'d> {
                 self.height as u16,
                 RenderMode::OptimizeSpeed,
             );
-            Some(Raster::from_rgba(self.width, self.height, rgba))
+            Some(Raster::from_rgba(
+                self.width,
+                self.height,
+                crate::pdf::finish_page(rgba),
+            ))
         } else {
             None
         };
@@ -2836,7 +2842,7 @@ impl<'d> DeepPatternDevice<'d> {
             self.height as u16,
             RenderMode::OptimizeSpeed,
         );
-        Raster::from_rgba(self.width, self.height, rgba)
+        Raster::from_rgba(self.width, self.height, crate::pdf::finish_page(rgba))
     }
 
     /// Rasterise `entry` in exact `f64` 4×4 supersampled LOD ONLY over the
@@ -4020,6 +4026,8 @@ fn try_render_fast_vector(
     let mut ctm = base_transform;
     let mut width_user = 1.;
     let mut dash_period = 0.;
+    let mut font_size = 0.;
+    let mut text_matrix = Affine::IDENTITY;
     let mut stack = Vec::new();
     let mut form_names: Vec<Vec<u8>> = Vec::new();
 
@@ -4037,10 +4045,10 @@ fn try_render_fast_vector(
                 pending_clip = true;
                 has_unsupported = true;
             }
-            TypedInstruction::SaveState(_) => stack.push((ctm, width_user, dash_period)),
+            TypedInstruction::SaveState(_) => stack.push((ctm, width_user, dash_period, font_size)),
             TypedInstruction::RestoreState(_) => {
                 if let Some(prev) = stack.pop() {
-                    (ctm, width_user, dash_period) = prev;
+                    (ctm, width_user, dash_period, font_size) = prev;
                 }
             }
             TypedInstruction::Transform(t) => {
@@ -4094,12 +4102,27 @@ fn try_render_fast_vector(
             TypedInstruction::XObject(x) => {
                 form_names.push(x.0.as_ref().to_vec());
             }
+            TypedInstruction::BeginText(_) => text_matrix = Affine::IDENTITY,
+            TypedInstruction::TextFont(f) => font_size = f.1.as_f64().abs(),
+            TypedInstruction::SetTextMatrix(t) => {
+                text_matrix = Affine::new([
+                    t.0.as_f64(),
+                    t.1.as_f64(),
+                    t.2.as_f64(),
+                    t.3.as_f64(),
+                    0.,
+                    0.,
+                ]);
+            }
             TypedInstruction::ShowText(_)
             | TypedInstruction::ShowTexts(_)
             | TypedInstruction::NextLineAndShowText(_)
-            | TypedInstruction::ShowTextWithParameters(_)
-            | TypedInstruction::Shading(_)
-            | TypedInstruction::InlineImage(_) => {
+            | TypedInstruction::ShowTextWithParameters(_) => {
+                needs_geometry |=
+                    font_size > 0. && font_size * max_scale_factor(ctm * text_matrix) <= 0.5;
+                has_unsupported = true;
+            }
+            TypedInstruction::Shading(_) | TypedInstruction::InlineImage(_) => {
                 has_unsupported = true;
             }
             _ => {}

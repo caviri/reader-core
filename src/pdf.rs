@@ -7,13 +7,24 @@ use hayro::vello_cpu::Pixmap;
 
 use crate::error::{ReaderError, Result};
 
-/// Extract straight RGBA bytes from a `vello_cpu::Pixmap` rendered onto an
-/// opaque background (where every pixel has `a == 255`, so premultiplied
-/// `PremulRgba8` is bit-identical to unpremultiplied RGBA8 — zero `unsafe` and
-/// zero per-pixel alpha division).
-#[inline]
+/// Convert a page rendered on white to straight RGBA. Each compositing
+/// step in an 8-bit pipeline can lose a fraction of an alpha unit, even
+/// with opaque paper behind the marks. Composite any residual transparency
+/// over that same white. Intermediate masks and textures retain their alpha.
+pub(crate) fn finish_page(mut rgba: Vec<u8>) -> Vec<u8> {
+    for pixel in rgba.chunks_exact_mut(4) {
+        if pixel[3] != 255 {
+            let white = 255 - pixel[3];
+            for channel in pixel {
+                *channel = channel.saturating_add(white);
+            }
+        }
+    }
+    rgba
+}
+
 pub(crate) fn opaque_pixmap_to_rgba(pixmap: &Pixmap) -> Vec<u8> {
-    pixmap.data_as_u8_slice().to_vec()
+    finish_page(pixmap.data_as_u8_slice().to_vec())
 }
 
 /// Open a `Pdf`, with comments inside dictionaries and arrays blanked first
@@ -36,4 +47,13 @@ pub(crate) fn open_pdf(mut data: Vec<u8>) -> Result<Arc<Pdf>> {
     Pdf::new(Arc::new(data))
         .map(Arc::new)
         .map_err(|e| ReaderError::Pdf(format!("{e:?}")))
+}
+
+#[test]
+fn finish_page_composites_premultiplied_channels_over_paper() {
+    let bytes = vec![12, 34, 55, 255, 0, 42, 128, 128, 0, 0, 0, 0];
+    assert_eq!(
+        finish_page(bytes),
+        [12, 34, 55, 255, 127, 169, 255, 255, 255, 255, 255, 255]
+    );
 }

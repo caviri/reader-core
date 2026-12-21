@@ -183,12 +183,14 @@ impl Canvas {
     }
 
     pub(super) fn clip(&mut self, path: BezPath, rule: Fill) {
+        self.flush_type();
         self.flush_marks();
         self.clips.push((path, rule));
     }
 
     pub(super) fn restore_clips(&mut self, depth: usize) {
         if self.clips.len() > depth {
+            self.flush_type();
             self.flush_marks();
             self.settle_covers();
             self.rewind(depth);
@@ -270,6 +272,7 @@ impl Canvas {
     }
 
     pub(super) fn fill(&mut self, path: &Path, state: &GState, even_odd: bool) {
+        self.flush_type();
         self.flush_marks();
         if self.applied + self.covers.len() + 1 == self.clips.len()
             && state.fill_alpha == 1.
@@ -304,6 +307,7 @@ impl Canvas {
     }
 
     pub(super) fn stroke_path(&mut self, path: &Path, state: &GState) {
+        self.flush_type();
         self.apply_clips();
         if let Some(path) = path.small() {
             self.stroke(path, state);
@@ -450,11 +454,10 @@ impl Canvas {
         }
     }
 
-    pub(super) fn has_type(&self) -> bool {
-        !self.small_type.is_empty()
-    }
-
-    pub(super) fn flush_type(&mut self) {
+    // Keep the fractional coverage until another paint, a new text colour
+    // or a change in clipping. Rounding a mask at each state instruction
+    // can discard every glyph in a dense but legible patch of text.
+    fn flush_type(&mut self) {
         if self.small_type.is_empty() {
             return;
         }
