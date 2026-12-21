@@ -47,7 +47,7 @@ use hayro::vello_cpu::peniko::{
     Fill as VelloFill, ImageQuality, ImageSampler, Mix as PenikoMix,
 };
 use hayro::vello_cpu::{
-    Image as VelloImage, ImageSource, PaintType, Pixmap, RenderContext,
+    Image as VelloImage, ImageSource, PaintType, Pixmap, RenderContext, RenderMode,
     RenderSettings as VelloSettings,
 };
 use hayro::RenderSettings;
@@ -91,16 +91,36 @@ struct FormSummary {
     has_deep_pattern: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FormCacheKey {
+    dict_ptr: usize,
+    xform_bits: [u64; 6],
+    bx0: u32,
+    by0: u32,
+    bw: u32,
+    bh: u32,
+    fill_rgb: [u8; 4],
+    stroke_rgb: [u8; 4],
+    lw_bits: u64,
+}
+
+enum FormCacheEntry {
+    SeenOnce,
+    Cached(Arc<Pixmap>),
+    Uncacheable,
+}
+
 /// Reusable multi-page rendering cache holding persistent `hayro::RenderCache`,
-/// `InterpreterCache`, glyph outlines, Form XObject summaries, and reusable
-/// `vello_cpu` buffers across pages of the same document.
+/// `InterpreterCache`, glyph outlines, Form XObject summaries & raster cache,
+/// and reusable `vello_cpu` contexts across pages of the same document.
 pub struct FastSessionCache<'a> {
     hayro_cache: hayro::RenderCache<'a>,
     interp_cache: InterpreterCache<'a>,
     outline_cache: HashMap<u128, Rc<BezPath>>,
     form_summaries: HashMap<usize, FormSummary>,
+    form_raster_cache: HashMap<FormCacheKey, FormCacheEntry>,
     safe_res_ptrs: HashSet<usize>,
-    reusable_ctx: Option<(u16, u16, RenderContext, Pixmap, hayro::vello_cpu::Resources)>,
+    reusable_ctx: Option<(u16, u16, RenderContext, hayro::vello_cpu::Resources)>,
 }
 
 impl<'a> FastSessionCache<'a> {
@@ -110,6 +130,7 @@ impl<'a> FastSessionCache<'a> {
             interp_cache: InterpreterCache::new(),
             outline_cache: HashMap::new(),
             form_summaries: HashMap::new(),
+            form_raster_cache: HashMap::new(),
             safe_res_ptrs: HashSet::new(),
             reusable_ctx: None,
         }
@@ -225,6 +246,7 @@ impl FastPdf {
             interp_cache: InterpreterCache::new(),
             outline_cache: HashMap::new(),
             form_summaries: HashMap::new(),
+            form_raster_cache: HashMap::new(),
             safe_res_ptrs: HashSet::new(),
             reusable_ctx: None,
         };
@@ -284,27 +306,37 @@ impl FastPdf {
             return Ok(raster);
         }
 
-        // Native multi-threaded `vello_cpu` renderer reusing `FastSessionCache`
-        // (`InterpreterCache`, glyph outlines, and `RenderContext`/`Pixmap` buffers).
-        // `hayro::render` hardcodes `num_threads: 0`, so running our full
-        // `DeepPatternDevice` with `VelloSettings::default()` accelerates BOTH
-        // consecutive page scrolling and high-resolution (e.g. 4000 px) zoom
-        // across all CPU cores, falling back transparently to `hayro::render`
-        // if any Shading, SoftMask, or complex image alpha mask is encountered.
+        // Native `vello_cpu` renderer reusing `FastSessionCache`
+        // (`InterpreterCache`, glyph outlines, Form XObject raster cache, and
+        // `RenderContext`/`Resources` buffers) with zero-copy `render_to_buffer`.
+        // Uses single-threaded dispatch for <1M px pages (avoiding thread-pool
+        // spawn/barrier overhead during rapid scrolling) and multi-threaded
+        // dispatch across CPU cores for high-resolution pages (e.g. 4000 px zoom).
         #[cfg(not(target_arch = "wasm32"))]
         if (width as u64) * (height as u64) >= 200_000 {
             if let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) {
+                let pixels = (width as u64) * (height as u64);
                 let empty_deep = HashMap::new();
-                let (ctx, pixmap, vello_res) = match session.reusable_ctx.take() {
-                    Some((cw, ch, mut c, p, r)) if cw == w_u16 && ch == h_u16 => {
+                let (ctx, vello_res) = match session.reusable_ctx.take() {
+                    Some((cw, ch, mut c, r)) if cw == w_u16 && ch == h_u16 => {
                         c.reset();
-                        (c, p, r)
+                        (c, r)
                     }
-                    _ => (
-                        RenderContext::new_with(w_u16, h_u16, VelloSettings::default()),
-                        Pixmap::new(w_u16, h_u16),
-                        hayro::vello_cpu::Resources::new(),
-                    ),
+                    _ => {
+                        let mut vsettings = VelloSettings::default();
+                        if pixels < 1_000_000 {
+                            vsettings.num_threads = 0;
+                        } else {
+                            let avail = std::thread::available_parallelism()
+                                .map(|n| n.get())
+                                .unwrap_or(1);
+                            vsettings.num_threads = avail.saturating_sub(1).clamp(1, 12) as u16;
+                        }
+                        (
+                            RenderContext::new_with(w_u16, h_u16, vsettings),
+                            hayro::vello_cpu::Resources::new(),
+                        )
+                    }
                 };
                 let outlines = std::mem::take(&mut session.outline_cache);
                 let mut device = DeepPatternDevice::from_reusable(
@@ -323,16 +355,26 @@ impl FastPdf {
                     self.pdf.xref(),
                     InterpreterSettings::default(),
                 );
-                let pushed_crop = push_crop_clip_if_needed(page, base_transform, width, height, &mut device);
-                interpret_page(page, &mut ictx, &mut device);
+                let pushed_crop =
+                    push_crop_clip_if_needed(page, base_transform, width, height, &mut device);
+                interpret_page_with_form_cache(
+                    page,
+                    self.pdf.xref(),
+                    base_transform,
+                    width,
+                    height,
+                    &mut session.form_raster_cache,
+                    &mut ictx,
+                    &mut device,
+                );
                 if pushed_crop {
                     device.pop_clip_path();
                 }
                 let ok = !device.hit_unsupported;
-                let (out_ctx, out_outlines, out_pix, out_res, raster) =
-                    device.finish_reusable(pixmap, vello_res, ok);
+                let (out_ctx, out_outlines, out_res, raster) =
+                    device.finish_reusable(vello_res, ok);
                 session.outline_cache = out_outlines;
-                session.reusable_ctx = Some((w_u16, h_u16, out_ctx, out_pix, out_res));
+                session.reusable_ctx = Some((w_u16, h_u16, out_ctx, out_res));
                 if let Some(r) = raster {
                     return Ok(r);
                 }
@@ -407,6 +449,518 @@ fn push_crop_clip_if_needed<'a, D: Device<'a>>(
         fill: FillRule::NonZero,
     });
     true
+}
+
+/// Interpret `page` into `device` with a general-purpose session-level Form
+/// XObject raster cache.
+///
+/// - **Cold Form XObjects (1st encounter in session)** and high-resolution
+///   instances (`> 1.5M px`, e.g. 4000 px zoom) render **directly** into the
+///   main canvas with zero intermediate buffer overhead.
+/// - **Hot Form XObjects (2nd+ encounter at the same device transform & state,
+///   `<= 1.5M px`)** are rasterised once into a transparent `Arc<Pixmap>`
+///   cropped to their transformed `/BBox` and composited directly on subsequent
+///   pages — accelerating multi-page scrolling on any PDF with shared headers,
+///   footers, borders, watermarks, or letterheads.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn interpret_page_with_form_cache<'a, 'c>(
+    page: &Page<'a>,
+    xref: &'a hayro::hayro_syntax::xref::XRef,
+    base_transform: Affine,
+    width: u32,
+    height: u32,
+    form_cache: &mut HashMap<FormCacheKey, FormCacheEntry>,
+    ictx: &mut InterpretContext<'c>,
+    device: &mut DeepPatternDevice<'_>,
+) where
+    'a: 'c,
+{
+    // Pages with annotations or without a decoded page stream go straight
+    // through `hayro_interpret::interpret_page`.
+    if page.raw().get::<Array<'_>>(keys::ANNOTS).is_some() {
+        interpret_page(page, ictx, device);
+        return;
+    }
+    let Some(stream) = page.page_stream() else {
+        interpret_page(page, ictx, device);
+        return;
+    };
+    // Quick O(N) check: skip tokenization if the page stream contains no `Do`.
+    if !stream.windows(2).any(|w| w == b"Do") {
+        interpret_page(page, ictx, device);
+        return;
+    }
+
+    #[derive(Clone, Copy)]
+    struct StateSnap {
+        ctm: Affine,
+        dirty: bool,
+        fill_rgb: [u8; 4],
+        stroke_rgb: [u8; 4],
+        lw: f64,
+    }
+
+    let mut state = StateSnap {
+        ctm: Affine::IDENTITY,
+        dirty: false,
+        fill_rgb: [0, 0, 0, 255],
+        stroke_rgb: [0, 0, 0, 255],
+        lw: 1.0,
+    };
+    let mut stack: Vec<StateSnap> = Vec::with_capacity(8);
+    let mut nums = [0.0f64; 8];
+    let mut n_nums = 0usize;
+    let mut last_name: Option<(usize, &[u8])> = None;
+    let mut in_text = false;
+
+    let resources = page.resources();
+    let mut cursor = 0usize;
+    let mut any_intercepted = false;
+    let len = stream.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = stream[i];
+        if b <= b' ' {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < len && stream[i] != b'\n' && stream[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            i += 1;
+            let mut pd = 1usize;
+            while i < len && pd > 0 {
+                match stream[i] {
+                    b'\\' => i += 2,
+                    b'(' => {
+                        pd += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        pd -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if b == b'<' {
+            if i + 1 < len && stream[i + 1] == b'<' {
+                i += 2;
+                let mut d = 1usize;
+                while i + 1 < len && d > 0 {
+                    if stream[i] == b'<' && stream[i + 1] == b'<' {
+                        d += 1;
+                        i += 2;
+                    } else if stream[i] == b'>' && stream[i + 1] == b'>' {
+                        d -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                i += 1;
+                while i < len && stream[i] != b'>' {
+                    i += 1;
+                }
+                i = (i + 1).min(len);
+            }
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            let mut d = 1usize;
+            while i < len && d > 0 {
+                match stream[i] {
+                    b'(' => {
+                        i += 1;
+                        let mut pd = 1usize;
+                        while i < len && pd > 0 {
+                            match stream[i] {
+                                b'\\' => i += 2,
+                                b'(' => {
+                                    pd += 1;
+                                    i += 1;
+                                }
+                                b')' => {
+                                    pd -= 1;
+                                    i += 1;
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                    }
+                    b'[' => {
+                        d += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        d -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        if b == b'/' {
+            let token_start = i;
+            let name_start = i + 1;
+            i += 1;
+            while i < len
+                && stream[i] > b' '
+                && !matches!(
+                    stream[i],
+                    b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
+                )
+            {
+                i += 1;
+            }
+            last_name = Some((token_start, &stream[name_start..i]));
+            continue;
+        }
+        if b.is_ascii_digit() || b == b'-' || b == b'+' || b == b'.' {
+            let start = i;
+            i += 1;
+            while i < len
+                && stream[i] > b' '
+                && !matches!(
+                    stream[i],
+                    b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
+                )
+            {
+                i += 1;
+            }
+            if let Some(v) = fast_parse_f64(&stream[start..i]) {
+                if n_nums < 8 {
+                    nums[n_nums] = v;
+                    n_nums += 1;
+                }
+            }
+            continue;
+        }
+
+        let op_start = i;
+        i += 1;
+        while i < len
+            && stream[i] > b' '
+            && !matches!(
+                stream[i],
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
+            )
+        {
+            i += 1;
+        }
+        let op = &stream[op_start..i];
+
+        if in_text {
+            if op == b"ET" {
+                in_text = false;
+            }
+            n_nums = 0;
+            last_name = None;
+            continue;
+        }
+
+        match op {
+            b"BT" => in_text = true,
+            b"q" => stack.push(state),
+            b"Q" => {
+                if let Some(prev) = stack.pop() {
+                    state = prev;
+                }
+            }
+            b"cm" if n_nums >= 6 => {
+                let m = Affine::new([
+                    nums[n_nums - 6],
+                    nums[n_nums - 5],
+                    nums[n_nums - 4],
+                    nums[n_nums - 3],
+                    nums[n_nums - 2],
+                    nums[n_nums - 1],
+                ]);
+                state.ctm *= m;
+            }
+            b"rg" if n_nums >= 3 => {
+                state.fill_rgb = [
+                    (nums[n_nums - 3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (nums[n_nums - 2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    255,
+                ];
+            }
+            b"RG" if n_nums >= 3 => {
+                state.stroke_rgb = [
+                    (nums[n_nums - 3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (nums[n_nums - 2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    255,
+                ];
+            }
+            b"g" if n_nums >= 1 => {
+                let v = (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                state.fill_rgb = [v, v, v, 255];
+            }
+            b"G" if n_nums >= 1 => {
+                let v = (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                state.stroke_rgb = [v, v, v, 255];
+            }
+            b"k" if n_nums >= 4 => {
+                let (cc, mm, yy, kk) = (
+                    nums[n_nums - 4],
+                    nums[n_nums - 3],
+                    nums[n_nums - 2],
+                    nums[n_nums - 1],
+                );
+                state.fill_rgb = [
+                    (((1.0 - cc) * (1.0 - kk)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (((1.0 - mm) * (1.0 - kk)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (((1.0 - yy) * (1.0 - kk)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    255,
+                ];
+            }
+            b"K" if n_nums >= 4 => {
+                let (cc, mm, yy, kk) = (
+                    nums[n_nums - 4],
+                    nums[n_nums - 3],
+                    nums[n_nums - 2],
+                    nums[n_nums - 1],
+                );
+                state.stroke_rgb = [
+                    (((1.0 - cc) * (1.0 - kk)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (((1.0 - mm) * (1.0 - kk)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (((1.0 - yy) * (1.0 - kk)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    255,
+                ];
+            }
+            b"w" if n_nums >= 1 => state.lw = nums[n_nums - 1].abs(),
+            b"W" | b"W*" | b"gs" | b"BMC" | b"BDC" | b"BI" | b"cs" | b"CS" | b"sc" | b"scn"
+            | b"SC" | b"SCN" | b"d" => {
+                state.dirty = true;
+            }
+            b"Do" if !state.dirty => {
+                if let Some((do_start, name_bytes)) = last_name {
+                    if let Some(name_obj) = Name::new(name_bytes) {
+                        if let Some(f_stream) = resources.get_x_object(&name_obj) {
+                            let f_dict = f_stream.dict();
+                            let is_clean_form = f_dict
+                                .get::<Name<'_>>(keys::SUBTYPE)
+                                .as_deref()
+                                == Some(b"Form")
+                                && f_dict.get::<Dict<'_>>(b"Group").is_none()
+                                && f_dict.get::<Object<'_>>(b"OC").is_none()
+                                && f_dict
+                                    .get::<Dict<'_>>(keys::RESOURCES)
+                                    .and_then(|r| r.get::<Dict<'_>>(keys::PATTERN))
+                                    .is_none();
+                            if is_clean_form {
+                                if let Some(bbox) = f_dict.get::<PdfRect>(keys::BBOX) {
+                                    let f_mat = f_dict
+                                        .get::<Array<'_>>(keys::MATRIX)
+                                        .and_then(|a| affine_from_pdf_array(&a))
+                                        .unwrap_or(Affine::IDENTITY);
+                                    let dev_xform = base_transform * state.ctm * f_mat;
+                                    let corners = [
+                                        dev_xform * Point::new(bbox.x0, bbox.y0),
+                                        dev_xform * Point::new(bbox.x1, bbox.y0),
+                                        dev_xform * Point::new(bbox.x1, bbox.y1),
+                                        dev_xform * Point::new(bbox.x0, bbox.y1),
+                                    ];
+                                    let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+                                    let max_x = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+                                    let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+                                    let max_y = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+                                    if min_x.is_finite()
+                                        && max_x.is_finite()
+                                        && min_y.is_finite()
+                                        && max_y.is_finite()
+                                    {
+                                        let bx0 = (min_x.floor() as i64).clamp(0, width as i64) as u32;
+                                        let by0 = (min_y.floor() as i64).clamp(0, height as i64) as u32;
+                                        let bx1 = (max_x.ceil() as i64).clamp(0, width as i64) as u32;
+                                        let by1 = (max_y.ceil() as i64).clamp(0, height as i64) as u32;
+                                        let bw = bx1.saturating_sub(bx0);
+                                        let bh = by1.saturating_sub(by0);
+                                        if bw > 0
+                                            && bh > 0
+                                            && (bw as u64) * (bh as u64) <= 1_500_000
+                                            && bw <= u32::from(u16::MAX)
+                                            && bh <= u32::from(u16::MAX)
+                                        {
+                                            let c = dev_xform.as_coeffs();
+                                            let key = FormCacheKey {
+                                                dict_ptr: f_dict.data().as_ptr() as usize,
+                                                xform_bits: [
+                                                    c[0].to_bits(),
+                                                    c[1].to_bits(),
+                                                    c[2].to_bits(),
+                                                    c[3].to_bits(),
+                                                    c[4].to_bits(),
+                                                    c[5].to_bits(),
+                                                ],
+                                                bx0,
+                                                by0,
+                                                bw,
+                                                bh,
+                                                fill_rgb: state.fill_rgb,
+                                                stroke_rgb: state.stroke_rgb,
+                                                lw_bits: state.lw.to_bits(),
+                                            };
+
+                                            let cached_pix = match form_cache.get(&key) {
+                                                Some(FormCacheEntry::Cached(p)) => Some(Arc::clone(p)),
+                                                Some(FormCacheEntry::SeenOnce) => {
+                                                    // 2nd hit in session: rasterise once onto transparent
+                                                    // Pixmap and cache for all subsequent pages!
+                                                    let sub_base = Affine::translate((
+                                                        -(bx0 as f64),
+                                                        -(by0 as f64),
+                                                    )) * base_transform
+                                                        * state.ctm;
+                                                    let mut vsettings = VelloSettings::default();
+                                                    vsettings.num_threads = 0;
+                                                    let empty_deep = HashMap::new();
+                                                    let mut sub_dev = DeepPatternDevice {
+                                                        ctx: RenderContext::new_with(
+                                                            bw as u16,
+                                                            bh as u16,
+                                                            vsettings,
+                                                        ),
+                                                        width: bw,
+                                                        height: bh,
+                                                        base_transform: sub_base,
+                                                        deep_patterns: &empty_deep,
+                                                        outline_cache: HashMap::new(),
+                                                        clip_depth: 0,
+                                                        used_deep_pattern: false,
+                                                        hit_unsupported: false,
+                                                    };
+                                                    let sub_cache = InterpreterCache::new();
+                                                    let mut sub_ictx = InterpretContext::new(
+                                                        sub_base,
+                                                        Rect::new(0.0, 0.0, bw as f64, bh as f64),
+                                                        &sub_cache,
+                                                        xref,
+                                                        InterpreterSettings::default(),
+                                                    );
+                                                    let preamble = format!(
+                                                        "{:.5} {:.5} {:.5} rg {:.5} {:.5} {:.5} RG {:.5} w ",
+                                                        f64::from(state.fill_rgb[0]) / 255.0,
+                                                        f64::from(state.fill_rgb[1]) / 255.0,
+                                                        f64::from(state.fill_rgb[2]) / 255.0,
+                                                        f64::from(state.stroke_rgb[0]) / 255.0,
+                                                        f64::from(state.stroke_rgb[1]) / 255.0,
+                                                        f64::from(state.stroke_rgb[2]) / 255.0,
+                                                        state.lw,
+                                                    );
+                                                    hayro::hayro_interpret::interpret(
+                                                        TypedIter::new(preamble.as_bytes()),
+                                                        resources,
+                                                        &mut sub_ictx,
+                                                        &mut sub_dev,
+                                                    );
+                                                    hayro::hayro_interpret::interpret(
+                                                        TypedIter::new(&stream[do_start..i]),
+                                                        resources,
+                                                        &mut sub_ictx,
+                                                        &mut sub_dev,
+                                                    );
+                                                    if !sub_dev.hit_unsupported {
+                                                        let mut pix =
+                                                            Pixmap::new(bw as u16, bh as u16);
+                                                        let mut res =
+                                                            hayro::vello_cpu::Resources::new();
+                                                        sub_dev.ctx.flush();
+                                                        sub_dev
+                                                            .ctx
+                                                            .render_to_pixmap(&mut res, &mut pix);
+                                                        let arc = Arc::new(pix);
+                                                        form_cache.insert(
+                                                            key,
+                                                            FormCacheEntry::Cached(Arc::clone(
+                                                                &arc,
+                                                            )),
+                                                        );
+                                                        Some(arc)
+                                                    } else {
+                                                        form_cache.insert(
+                                                            key,
+                                                            FormCacheEntry::Uncacheable,
+                                                        );
+                                                        None
+                                                    }
+                                                }
+                                                None => {
+                                                    // 1st hit (cold): render directly with zero extra
+                                                    // buffer overhead, just mark seen once.
+                                                    form_cache
+                                                        .insert(key, FormCacheEntry::SeenOnce);
+                                                    None
+                                                }
+                                                Some(FormCacheEntry::Uncacheable) => None,
+                                            };
+
+                                            if let Some(pix) = cached_pix {
+                                                if do_start > cursor {
+                                                    hayro::hayro_interpret::interpret(
+                                                        TypedIter::new(&stream[cursor..do_start]),
+                                                        resources,
+                                                        ictx,
+                                                        device,
+                                                    );
+                                                }
+                                                device.ctx.set_transform(Affine::IDENTITY);
+                                                device.ctx.set_paint_transform(Affine::translate((
+                                                    bx0 as f64, by0 as f64,
+                                                )));
+                                                device.ctx.set_paint(PaintType::Image(
+                                                    VelloImage {
+                                                        image: ImageSource::Pixmap(pix),
+                                                        sampler: ImageSampler {
+                                                            x_extend: PenikoExtend::Pad,
+                                                            y_extend: PenikoExtend::Pad,
+                                                            quality: ImageQuality::Low,
+                                                            alpha: 1.0,
+                                                        },
+                                                    },
+                                                ));
+                                                device.ctx.fill_rect(&Rect::new(
+                                                    bx0 as f64,
+                                                    by0 as f64,
+                                                    bx1 as f64,
+                                                    by1 as f64,
+                                                ));
+                                                cursor = i;
+                                                any_intercepted = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        n_nums = 0;
+        last_name = None;
+    }
+
+    if !any_intercepted {
+        interpret_page(page, ictx, device);
+    } else if cursor < len {
+        hayro::hayro_interpret::interpret(TypedIter::new(&stream[cursor..]), resources, ictx, device);
+    }
 }
 
 /// Try rendering a `hayro_syntax::page::Page` via all accelerated fast paths.
@@ -574,9 +1128,9 @@ fn try_render_page_fast_with_session(
     // Fast-Path 3: Sub-pixel dash duty-cycle OR giant path (>40k segments)
     // OR deep recursive Form XObject LOD culling.
     let maybe_fast_vector = max_form_nodes > 20_000
-        || page.page_stream().is_some_and(|s| {
-            s.len() >= 160_000 || s.windows(2).any(|w| w[1] == b'd' && w[0] <= b' ')
-        });
+        || page
+            .page_stream()
+            .is_some_and(|s| s.len() >= 160_000 || has_dash_operator_bytes(s));
     if maybe_fast_vector {
         if let Some(raster) = try_render_fast_vector(page, base_transform, width, height)? {
             return Ok(Some(raster));
@@ -584,6 +1138,36 @@ fn try_render_page_fast_with_session(
     }
 
     Ok(None)
+}
+
+/// Fast O(N) byte check for whether a PDF content stream can possibly contain
+/// a `d` (setdash) operator (`[dashArray] dashPhase d`). Avoids false positives
+/// on text words like `" de"` while matching every valid PDF dash invocation.
+fn has_dash_operator_bytes(s: &[u8]) -> bool {
+    let n = s.len();
+    for i in 1..n {
+        if s[i] == b'd'
+            && s[i - 1] <= b' '
+            && (i + 1 == n
+                || s[i + 1] <= b' '
+                || matches!(s[i + 1], b'/' | b'[' | b'(' | b'<' | b'%'))
+        {
+            let mut j = i - 1;
+            while j > 0 && s[j] <= b' ' {
+                j -= 1;
+            }
+            while j > 0 && (s[j].is_ascii_digit() || matches!(s[j], b'.' | b'-' | b'+')) {
+                j -= 1;
+            }
+            while j > 0 && s[j] <= b' ' {
+                j -= 1;
+            }
+            if s[j] == b']' {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Convenience entry point for `PdfDoc::render(index, scale)`.
@@ -1623,33 +2207,42 @@ impl<'d> DeepPatternDevice<'d> {
 
     fn finish_reusable(
         mut self,
-        mut pixmap: Pixmap,
         mut res: hayro::vello_cpu::Resources,
         render: bool,
     ) -> (
         RenderContext,
         HashMap<u128, Rc<BezPath>>,
-        Pixmap,
         hayro::vello_cpu::Resources,
         Option<Raster>,
     ) {
         let raster = if render {
+            let mut rgba = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
             self.ctx.flush();
-            self.ctx.render_to_pixmap(&mut res, &mut pixmap);
-            let rgba = crate::pdf::opaque_pixmap_to_rgba(&pixmap);
+            self.ctx.render_to_buffer(
+                &mut res,
+                &mut rgba,
+                self.width as u16,
+                self.height as u16,
+                RenderMode::OptimizeSpeed,
+            );
             Some(Raster::from_rgba(self.width, self.height, rgba))
         } else {
             None
         };
-        (self.ctx, self.outline_cache, pixmap, res, raster)
+        (self.ctx, self.outline_cache, res, raster)
     }
 
     fn finish(mut self) -> Raster {
-        let mut pixmap = Pixmap::new(self.width as u16, self.height as u16);
+        let mut rgba = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
         let mut res = hayro::vello_cpu::Resources::new();
         self.ctx.flush();
-        self.ctx.render_to_pixmap(&mut res, &mut pixmap);
-        let rgba = crate::pdf::opaque_pixmap_to_rgba(&pixmap);
+        self.ctx.render_to_buffer(
+            &mut res,
+            &mut rgba,
+            self.width as u16,
+            self.height as u16,
+            RenderMode::OptimizeSpeed,
+        );
         Raster::from_rgba(self.width, self.height, rgba)
     }
 
@@ -3646,14 +4239,16 @@ const MASSIVE_STREAM_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 enum ChunkDrawOp {
     Fill {
-        ops: Vec<FastPathOp>,
+        op_start: u32,
+        op_len: u32,
         rgb: [u8; 3],
         inherited_rgb: bool,
         even_odd: bool,
         continues_prev: bool,
     },
     Stroke {
-        ops: Vec<FastPathOp>,
+        op_start: u32,
+        op_len: u32,
         rgb: [u8; 3],
         inherited_rgb: bool,
         line_width: f64,
@@ -3676,6 +4271,9 @@ struct MassiveChunkOut {
     inherited_splats: Vec<(u32, f32)>,
     /// Sparse `(pixel_idx, [r*cov, g*cov, b*cov, cov])` splats with known color.
     splats: Vec<(u32, [f32; 4])>,
+    /// Flat arena holding all `FastPathOp`s referenced by `draws` (one Vec per
+    /// chunk instead of thousands of small per-path Vec heap allocations).
+    ops_arena: Vec<FastPathOp>,
     draws: Vec<ChunkDrawOp>,
     /// Any unpainted path ops left open at the end of this chunk (e.g. a giant
     /// multi-chunk path) to be stitched onto the next chunk's first paint op!
@@ -3745,6 +4343,10 @@ fn find_safe_pdf_op_split(buf: &[u8]) -> Option<usize> {
             }
             continue;
         }
+        if b == b']' || b == b'>' || b == b')' {
+            i += 1;
+            continue;
+        }
         if b == b'<' || b == b'[' || b == b'/' || b.is_ascii_digit() || b == b'-' || b == b'+' || b == b'.' {
             i += 1;
             while i < n && tail[i] > b' ' && !matches!(tail[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%') {
@@ -3757,25 +4359,38 @@ fn find_safe_pdf_op_split(buf: &[u8]) -> Option<usize> {
         while i < n && tail[i] > b' ' && !matches!(tail[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%') {
             i += 1;
         }
-        // Only accept split points where the operator is followed by whitespace
-        // (so it cannot be truncated at the very end of `buf`).
-        if i >= n || tail[i] > b' ' {
-            break;
-        }
+        // Only accept split points where the operator is followed by a delimiter
+        // or whitespace (not truncated at EOF); never abort the loop on
+        // tightly-packed delimiters like `BT/F1` or `Td(...)`!
         let op = &tail[s..i];
         if op == b"BT" {
             in_text = true;
         } else if op == b"ET" {
+            if !in_text {
+                // `scan_start` landed inside a `BT..ET` block; discard any
+                // earlier tentative split points before this closing `ET`.
+                best_paint = None;
+                best_op = None;
+            }
             in_text = false;
-            best_paint = Some(scan_start + i + 1);
-        } else if !in_text {
+            if i < n && tail[i] <= b' ' {
+                best_paint = Some(scan_start + i + 1);
+            } else if i < n {
+                best_paint = Some(scan_start + i);
+            }
+        } else if !in_text && i < n {
+            let split_pos = if tail[i] <= b' ' {
+                scan_start + i + 1
+            } else {
+                scan_start + i
+            };
             match op {
                 b"f" | b"F" | b"f*" | b"S" | b"s" | b"n" => {
-                    best_paint = Some(scan_start + i + 1);
+                    best_paint = Some(split_pos);
                 }
                 b"h" | b"re" | b"m" | b"l" | b"c" | b"rg" | b"RG" | b"g" | b"G" | b"w"
                 | b"scn" | b"SCN" => {
-                    best_op = Some(scan_start + i + 1);
+                    best_op = Some(split_pos);
                 }
                 _ => {}
             }
@@ -3806,6 +4421,7 @@ fn parse_massive_chunk_parallel(
         ok: true,
         inherited_splats: Vec::new(),
         splats: Vec::new(),
+        ops_arena: Vec::new(),
         draws: Vec::new(),
         tail_path_ops: Vec::new(),
         tail_bbox: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
@@ -3832,6 +4448,7 @@ fn parse_massive_chunk_parallel(
     let mut stroke_cs_comps = 3u8;
 
     let mut nums = [0.0f64; 8];
+    let mut num_spans = [(0usize, 0usize); 8];
     let mut n_nums = 0usize;
     let mut last_name: &[u8] = b"";
 
@@ -3845,6 +4462,7 @@ fn parse_massive_chunk_parallel(
     let mut bt_start = 0usize;
     let mut bt_font_size = 0.0f64;
     let mut bt_tm_scale = 1.0f64;
+    let mut last_text_rgb: Option<[u8; 3]> = None;
 
     #[inline(always)]
     fn push_pt(
@@ -3986,18 +4604,23 @@ fn parse_massive_chunk_parallel(
             continue;
         }
         if b.is_ascii_digit() || b == b'-' || b == b'+' || b == b'.' {
-            let start = i;
-            i += 1;
-            while i < len
-                && chunk[i] > b' '
-                && !matches!(
-                    chunk[i],
-                    b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
-                )
-            {
+            if in_text {
+                let start = i;
                 i += 1;
-            }
-            if let Some(v) = fast_parse_f64(&chunk[start..i]) {
+                while i < len
+                    && chunk[i] > b' '
+                    && !matches!(
+                        chunk[i],
+                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
+                    )
+                {
+                    i += 1;
+                }
+                if n_nums < 8 {
+                    num_spans[n_nums] = (start, i);
+                    n_nums += 1;
+                }
+            } else if let Some(v) = scan_parse_f64(chunk, &mut i) {
                 if n_nums < 8 {
                     nums[n_nums] = v;
                     n_nums += 1;
@@ -4021,30 +4644,42 @@ fn parse_massive_chunk_parallel(
 
         if in_text {
             match op {
-                b"Tf" if n_nums >= 1 => bt_font_size = nums[n_nums - 1].abs(),
+                b"Tf" if n_nums >= 1 => {
+                    let (a, b) = num_spans[n_nums - 1];
+                    if let Some(v) = fast_parse_f64(&chunk[a..b]) {
+                        bt_font_size = v.abs();
+                    }
+                }
                 b"Tm" if n_nums >= 4 => {
-                    let a = nums[n_nums - 6.min(n_nums)];
-                    let b_ = nums[n_nums - 5.min(n_nums)];
-                    let cc = nums[n_nums - 4.min(n_nums)];
-                    let d = nums[n_nums - 3.min(n_nums)];
+                    let p = |idx: usize| -> f64 {
+                        let (a, b) = num_spans[idx];
+                        fast_parse_f64(&chunk[a..b]).unwrap_or(0.0)
+                    };
+                    let a = p(n_nums - 6.min(n_nums));
+                    let b_ = p(n_nums - 5.min(n_nums));
+                    let cc = p(n_nums - 4.min(n_nums));
+                    let d = p(n_nums - 3.min(n_nums));
                     bt_tm_scale = (a.hypot(b_)).max(cc.hypot(d));
                 }
                 b"ET" => {
                     in_text = false;
                     let eff_px = bt_font_size * bt_tm_scale * scale;
                     if eff_px >= 0.7 {
-                        let [r, g, bl] = fill_rgb;
-                        out.visible_text.extend_from_slice(
-                            format!(
-                                "q {:.4} {:.4} {:.4} rg ",
-                                f64::from(r) / 255.0,
-                                f64::from(g) / 255.0,
-                                f64::from(bl) / 255.0
-                            )
-                            .as_bytes(),
-                        );
+                        if last_text_rgb != Some(fill_rgb) {
+                            let [r, g, bl] = fill_rgb;
+                            out.visible_text.extend_from_slice(
+                                format!(
+                                    "{:.4} {:.4} {:.4} rg ",
+                                    f64::from(r) / 255.0,
+                                    f64::from(g) / 255.0,
+                                    f64::from(bl) / 255.0
+                                )
+                                .as_bytes(),
+                            );
+                            last_text_rgb = Some(fill_rgb);
+                        }
                         out.visible_text.extend_from_slice(&chunk[bt_start..i]);
-                        out.visible_text.extend_from_slice(b" Q\n");
+                        out.visible_text.push(b'\n');
                     }
                 }
                 _ => {}
@@ -4115,8 +4750,12 @@ fn parse_massive_chunk_parallel(
                 let continues_prev = !first_paint_seen;
                 first_paint_seen = true;
                 if continues_prev {
+                    let op_start = out.ops_arena.len() as u32;
+                    let op_len = path_ops.len() as u32;
+                    out.ops_arena.extend_from_slice(&path_ops);
                     out.draws.push(ChunkDrawOp::Fill {
-                        ops: std::mem::take(&mut path_ops),
+                        op_start,
+                        op_len,
                         rgb: fill_rgb,
                         inherited_rgb: !has_fill_rgb,
                         even_odd: op == b"f*",
@@ -4153,8 +4792,12 @@ fn parse_massive_chunk_parallel(
                             }
                         }
                     } else {
+                        let op_start = out.ops_arena.len() as u32;
+                        let op_len = path_ops.len() as u32;
+                        out.ops_arena.extend_from_slice(&path_ops);
                         out.draws.push(ChunkDrawOp::Fill {
-                            ops: std::mem::take(&mut path_ops),
+                            op_start,
+                            op_len,
                             rgb: fill_rgb,
                             inherited_rgb: !has_fill_rgb,
                             even_odd: op == b"f*",
@@ -4176,8 +4819,12 @@ fn parse_massive_chunk_parallel(
                 first_paint_seen = true;
                 let dev_w = line_width * scale;
                 if continues_prev {
+                    let op_start = out.ops_arena.len() as u32;
+                    let op_len = path_ops.len() as u32;
+                    out.ops_arena.extend_from_slice(&path_ops);
                     out.draws.push(ChunkDrawOp::Stroke {
-                        ops: std::mem::take(&mut path_ops),
+                        op_start,
+                        op_len,
                         rgb: stroke_rgb,
                         inherited_rgb: !has_stroke_rgb,
                         line_width,
@@ -4194,17 +4841,43 @@ fn parse_massive_chunk_parallel(
                     && p_min_x <= w_f + dev_w.max(2.0)
                     && p_min_y <= h_f + dev_w.max(2.0)
                 {
-                    out.draws.push(ChunkDrawOp::Stroke {
-                        ops: std::mem::take(&mut path_ops),
-                        rgb: stroke_rgb,
-                        inherited_rgb: !has_stroke_rgb,
-                        line_width,
-                        inherited_lw: !has_line_width,
-                        line_cap,
-                        line_join,
-                        miter_limit,
-                        continues_prev: false,
-                    });
+                    let bw = p_max_x - p_min_x;
+                    let bh = p_max_y - p_min_y;
+                    if has_line_width && has_stroke_rgb && bw < 0.85 && bh < 0.85 && dev_w < 1.0 {
+                        let cx = (0.5 * (p_min_x + p_max_x)).floor() as i32;
+                        let cy = (0.5 * (p_min_y + p_max_y)).floor() as i32;
+                        if cx >= 0 && cy >= 0 && cx < w_i && cy < h_i {
+                            let cov = ((2.0 * (bw + bh) * dev_w).min(1.0)) as f32;
+                            if cov > 1e-4 {
+                                let idx = (cy as u32) * u32::from(width) + (cx as u32);
+                                out.splats.push((
+                                    idx,
+                                    [
+                                        f32::from(stroke_rgb[0]) * cov,
+                                        f32::from(stroke_rgb[1]) * cov,
+                                        f32::from(stroke_rgb[2]) * cov,
+                                        cov,
+                                    ],
+                                ));
+                            }
+                        }
+                    } else {
+                        let op_start = out.ops_arena.len() as u32;
+                        let op_len = path_ops.len() as u32;
+                        out.ops_arena.extend_from_slice(&path_ops);
+                        out.draws.push(ChunkDrawOp::Stroke {
+                            op_start,
+                            op_len,
+                            rgb: stroke_rgb,
+                            inherited_rgb: !has_stroke_rgb,
+                            line_width,
+                            inherited_lw: !has_line_width,
+                            line_cap,
+                            line_join,
+                            miter_limit,
+                            continues_prev: false,
+                        });
+                    }
                 }
                 path_ops.clear();
                 p_min_x = f64::INFINITY;
@@ -4465,6 +5138,8 @@ fn try_render_massive_flate_pipelined(
     let per_stream_slots: Vec<std::sync::Mutex<Vec<(usize, MassiveChunkOut)>>> = (0..raw_streams.len())
         .map(|_| std::sync::Mutex::new(Vec::new()))
         .collect();
+    let deferred_guards: std::sync::Mutex<Vec<crate::parallel_deflate::ParallelInflateGuard>> =
+        std::sync::Mutex::new(Vec::new());
 
     rayon::scope(|s| {
         for (stream_idx, (raw_cow, is_flate)) in raw_streams.iter().enumerate() {
@@ -4474,6 +5149,7 @@ fn try_render_massive_flate_pipelined(
             let budget_exceeded = &budget_exceeded;
             let any_bail = &any_bail;
             let slot_mtx = &per_stream_slots[stream_idx];
+            let guards_mtx = &deferred_guards;
 
             s.spawn(move |s2| {
                 if budget_exceeded.load(Ordering::Relaxed) || any_bail.load(Ordering::Relaxed) {
@@ -4493,6 +5169,54 @@ fn try_render_massive_flate_pipelined(
                     }
                     slot_mtx.lock().unwrap().push((0, res));
                     return;
+                }
+
+                // Speculative parallel RFC 1951 inflate + inline chunk parsing
+                // across all CPU cores for large Flate streams (>= 8 MiB raw).
+                // Falls back seamlessly to streaming `zlib-rs` if any block
+                // boundary cannot be verified to the exact bit.
+                if raw_slice.len() >= 8 * 1024 * 1024 {
+                    let prev_total = total_decompressed.load(Ordering::Relaxed);
+                    match crate::parallel_deflate::parallel_inflate_zlib_streaming(
+                        raw_slice,
+                        MAX_SAFE_CONTENT_STREAM_BYTES,
+                        total_decompressed,
+                        budget_exceeded,
+                        any_bail,
+                        find_safe_pdf_op_split,
+                        |chunk| {
+                            let res = parse_massive_chunk_parallel(
+                                chunk,
+                                base_transform,
+                                w_u16,
+                                h_u16,
+                            );
+                            if res.ok { Some(res) } else { None }
+                        },
+                    ) {
+                        Ok(Some((ordered_chunks, guard))) => {
+                            guards_mtx.lock().unwrap().push(guard);
+                            let mut guard_slots = slot_mtx.lock().unwrap();
+                            for (idx, res) in ordered_chunks.into_iter().enumerate() {
+                                guard_slots.push((idx, res));
+                            }
+                            return;
+                        }
+                        Err(()) => {
+                            budget_exceeded.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        Ok(None) => {
+                            if budget_exceeded.load(Ordering::Relaxed)
+                                || any_bail.load(Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            // Reset total counter contribution from the aborted
+                            // speculative attempt before falling back to zlib-rs.
+                            total_decompressed.store(prev_total, Ordering::Relaxed);
+                        }
+                    }
                 }
 
                 use std::io::Read;
@@ -4610,16 +5334,19 @@ fn try_render_massive_flate_pipelined(
         }
     });
 
+    let deferred_guards = deferred_guards.into_inner().unwrap();
     if budget_exceeded.load(Ordering::Relaxed) {
+        drop(deferred_guards);
         return Err(ReaderError::Pdf(
             "compressed stream exceeds safe decompressed size limit".into(),
         ));
     }
     if any_bail.load(Ordering::Relaxed) {
+        drop(deferred_guards);
         return Ok(None);
     }
 
-    let per_stream_results: Vec<Vec<MassiveChunkOut>> = per_stream_slots
+    let mut per_stream_results: Vec<Vec<MassiveChunkOut>> = per_stream_slots
         .into_iter()
         .map(|m| {
             let mut v = m.into_inner().unwrap();
@@ -4628,7 +5355,30 @@ fn try_render_massive_flate_pipelined(
         })
         .collect();
 
+    // Extract splat vectors (tagged with each chunk's resolved inherited fill RGB)
+    // so splat accumulation AND parallel `Vec<u16>` slice deallocation execute
+    // concurrently with `vello_cpu` vector & text rendering inside `rayon::scope`!
+    let mut splat_batches: Vec<([u8; 3], Vec<(u32, f32)>, Vec<(u32, [f32; 4])>)> = Vec::new();
+    {
+        let mut scan_fill_rgb = [0u8; 3];
+        for stream_chunks in &mut per_stream_results {
+            for res in stream_chunks.iter_mut() {
+                if !res.inherited_splats.is_empty() || !res.splats.is_empty() {
+                    splat_batches.push((
+                        scan_fill_rgb,
+                        std::mem::take(&mut res.inherited_splats),
+                        std::mem::take(&mut res.splats),
+                    ));
+                }
+                if let Some(rgb) = res.exit_fill_rgb {
+                    scan_fill_rgb = rgb;
+                }
+            }
+        }
+    }
+
     let mut device = TrueCoverageDevice::new(w_u16, h_u16);
+    device.ctx.set_transform(base_transform);
     let mut cur_fill_rgb = [0u8; 3];
     let mut cur_stroke_rgb = [0u8; 3];
     let mut cur_lw = 1.0f64;
@@ -4637,8 +5387,7 @@ fn try_render_massive_flate_pipelined(
     let mut pending_ops: Vec<FastPathOp> = Vec::new();
     let mut total_chunks = 0usize;
 
-    let build_bez = |ops: &[FastPathOp]| -> BezPath {
-        let mut p = BezPath::new();
+    let append_ops = |p: &mut BezPath, ops: &[FastPathOp]| {
         for op in ops {
             match *op {
                 FastPathOp::MoveTo(x, y) => p.move_to((x, y)),
@@ -4656,163 +5405,237 @@ fn try_render_massive_flate_pipelined(
                 FastPathOp::Close => p.close_path(),
             }
         }
-        p
     };
 
-    for stream_chunks in per_stream_results {
-        for res in stream_chunks {
-            total_chunks += 1;
-            if !res.inherited_splats.is_empty() || !res.splats.is_empty() {
-                if device.splat_rgba.is_empty() {
-                    device.splat_rgba = vec![[0.0; 4]; (width * height) as usize];
-                }
-                device.has_splats = true;
-                for (idx, cov) in res.inherited_splats {
-                    let slot = &mut device.splat_rgba[idx as usize];
-                    slot[0] += f32::from(cur_fill_rgb[0]) * cov;
-                    slot[1] += f32::from(cur_fill_rgb[1]) * cov;
-                    slot[2] += f32::from(cur_fill_rgb[2]) * cov;
-                    slot[3] += cov;
-                }
-                for (idx, s) in res.splats {
-                    let slot = &mut device.splat_rgba[idx as usize];
-                    slot[0] += s[0];
-                    slot[1] += s[1];
-                    slot[2] += s[2];
-                    slot[3] += s[3];
-                }
-            }
-            for draw in res.draws {
-                match draw {
-                    ChunkDrawOp::EndPath { continues_prev } => {
-                        if continues_prev {
-                            pending_ops.clear();
+    let mut fill_bez = BezPath::new();
+    let mut bg_splat_rgba: Vec<[f32; 4]> = Vec::new();
+    let bg_has_splats = !splat_batches.is_empty();
+    let n_pixels = (width as usize) * (height as usize);
+
+    std::thread::scope(|s| {
+        if bg_has_splats || !deferred_guards.is_empty() {
+            let out_splats = &mut bg_splat_rgba;
+            s.spawn(move || {
+                if bg_has_splats {
+                    let mut acc = vec![[0.0f32; 4]; n_pixels];
+                    for (inherited_rgb, inh, sp) in splat_batches {
+                        for (idx, cov) in inh {
+                            let slot = &mut acc[idx as usize];
+                            slot[0] += f32::from(inherited_rgb[0]) * cov;
+                            slot[1] += f32::from(inherited_rgb[1]) * cov;
+                            slot[2] += f32::from(inherited_rgb[2]) * cov;
+                            slot[3] += cov;
+                        }
+                        for (idx, sv) in sp {
+                            let slot = &mut acc[idx as usize];
+                            slot[0] += sv[0];
+                            slot[1] += sv[1];
+                            slot[2] += sv[2];
+                            slot[3] += sv[3];
                         }
                     }
-                    ChunkDrawOp::Fill {
-                        ops,
-                        rgb,
-                        inherited_rgb,
-                        even_odd,
-                        continues_prev,
-                    } => {
-                        let [r, g, bl] = if inherited_rgb { cur_fill_rgb } else { rgb };
-                        let final_ops = if continues_prev && !pending_ops.is_empty() {
-                            let mut combined = std::mem::take(&mut pending_ops);
-                            combined.extend_from_slice(&ops);
-                            combined
-                        } else {
+                    *out_splats = acc;
+                }
+                for g in deferred_guards {
+                    g.drop_sequential();
+                }
+            });
+        }
+
+        for stream_chunks in per_stream_results {
+            for res in stream_chunks {
+                total_chunks += 1;
+                for draw in res.draws {
+                    match draw {
+                        ChunkDrawOp::EndPath { continues_prev } => {
                             if continues_prev {
                                 pending_ops.clear();
                             }
-                            ops
-                        };
-                        if final_ops.is_empty() {
-                            continue;
                         }
-                        let bez = build_bez(&final_ops);
-                        device.ctx.set_transform(base_transform);
-                        device
-                            .ctx
-                            .set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, bl, 255)));
-                        device.ctx.set_fill_rule(if even_odd {
-                            VelloFill::EvenOdd
-                        } else {
-                            VelloFill::NonZero
-                        });
-                        device.ctx.fill_path(&bez);
-                    }
-                    ChunkDrawOp::Stroke {
-                        ops,
-                        rgb,
-                        inherited_rgb,
-                        line_width,
-                        inherited_lw,
-                        line_cap,
-                        line_join,
-                        miter_limit,
-                        continues_prev,
-                    } => {
-                        let lw = if inherited_lw { cur_lw } else { line_width };
-                        let dev_w = lw * scale;
-                        if dev_w < 0.015 {
-                            if continues_prev {
+                        ChunkDrawOp::Fill {
+                            op_start,
+                            op_len,
+                            rgb,
+                            inherited_rgb,
+                            even_odd,
+                            continues_prev,
+                        } => {
+                            let ops =
+                                &res.ops_arena[op_start as usize..(op_start + op_len) as usize];
+                            let [r, g, bl] = if inherited_rgb { cur_fill_rgb } else { rgb };
+                            let had_pending = continues_prev && !pending_ops.is_empty();
+                            if !had_pending && ops.is_empty() {
+                                if continues_prev {
+                                    pending_ops.clear();
+                                }
+                                continue;
+                            }
+                            fill_bez.truncate(0);
+                            if had_pending {
+                                append_ops(&mut fill_bez, &pending_ops);
+                                pending_ops.clear();
+                            } else if continues_prev {
                                 pending_ops.clear();
                             }
-                            continue;
+                            append_ops(&mut fill_bez, ops);
+                            device.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
+                                r, g, bl, 255,
+                            )));
+                            device.ctx.set_fill_rule(if even_odd {
+                                VelloFill::EvenOdd
+                            } else {
+                                VelloFill::NonZero
+                            });
+                            device.ctx.fill_path(&fill_bez);
                         }
-                        let final_ops = if continues_prev && !pending_ops.is_empty() {
-                            let mut combined = std::mem::take(&mut pending_ops);
-                            combined.extend_from_slice(&ops);
-                            combined
-                        } else {
-                            if continues_prev {
-                                pending_ops.clear();
+                        ChunkDrawOp::Stroke {
+                            op_start,
+                            op_len,
+                            rgb,
+                            inherited_rgb,
+                            line_width,
+                            inherited_lw,
+                            line_cap,
+                            line_join,
+                            miter_limit,
+                            continues_prev,
+                        } => {
+                            let lw = if inherited_lw { cur_lw } else { line_width };
+                            let dev_w = lw * scale;
+                            if dev_w < 0.015 {
+                                if continues_prev {
+                                    pending_ops.clear();
+                                }
+                                continue;
                             }
-                            ops
-                        };
-                        if final_ops.is_empty() {
-                            continue;
+                            let ops =
+                                &res.ops_arena[op_start as usize..(op_start + op_len) as usize];
+                            let had_pending = continues_prev && !pending_ops.is_empty();
+                            if !had_pending && ops.is_empty() {
+                                if continues_prev {
+                                    pending_ops.clear();
+                                }
+                                continue;
+                            }
+                            let [r, g, bl] = if inherited_rgb { cur_stroke_rgb } else { rgb };
+                            let (alpha, eff_w) = if dev_w < 1.0 {
+                                (((255.0 * dev_w).round() as u8).max(1), 1.0 / scale)
+                            } else {
+                                (255u8, lw)
+                            };
+                            device.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
+                                r, g, bl, alpha,
+                            )));
+                            device.ctx.set_stroke(
+                                Stroke::new(eff_w)
+                                    .with_caps(line_cap)
+                                    .with_join(line_join)
+                                    .with_miter_limit(miter_limit),
+                            );
+                            // Split giant compound strokes (> 2048 ops) at independent
+                            // `MoveTo`/`Rect` subpath boundaries so `vello_cpu`'s
+                            // multi-threaded dispatcher distributes flattening & binning
+                            // evenly across all worker threads instead of stalling on 1 core!
+                            let total_ops = (if had_pending { pending_ops.len() } else { 0 }) + ops.len();
+                            if total_ops > 2048 {
+                                let mut chunk_count = 0usize;
+                                fill_bez.truncate(0);
+                                let mut push_op = |op: FastPathOp, dev: &mut TrueCoverageDevice, bez: &mut BezPath| {
+                                    let is_subpath_start = matches!(op, FastPathOp::MoveTo(..) | FastPathOp::Rect(..));
+                                    if is_subpath_start && chunk_count >= 1024 && !bez.is_empty() {
+                                        dev.ctx.stroke_path(bez);
+                                        bez.truncate(0);
+                                        chunk_count = 0;
+                                    }
+                                    match op {
+                                        FastPathOp::MoveTo(x, y) => bez.move_to((x, y)),
+                                        FastPathOp::LineTo(x, y) => bez.line_to((x, y)),
+                                        FastPathOp::CurveTo(x1, y1, x2, y2, x3, y3) => {
+                                            bez.curve_to((x1, y1), (x2, y2), (x3, y3));
+                                        }
+                                        FastPathOp::Rect(x, y, w, h) => {
+                                            bez.move_to((x, y));
+                                            bez.line_to((x + w, y));
+                                            bez.line_to((x + w, y + h));
+                                            bez.line_to((x, y + h));
+                                            bez.close_path();
+                                        }
+                                        FastPathOp::Close => bez.close_path(),
+                                    }
+                                    chunk_count += 1;
+                                };
+                                if had_pending {
+                                    for &op in &pending_ops {
+                                        push_op(op, &mut device, &mut fill_bez);
+                                    }
+                                    pending_ops.clear();
+                                } else if continues_prev {
+                                    pending_ops.clear();
+                                }
+                                for &op in ops {
+                                    push_op(op, &mut device, &mut fill_bez);
+                                }
+                                if !fill_bez.is_empty() {
+                                    device.ctx.stroke_path(&fill_bez);
+                                }
+                            } else {
+                                fill_bez.truncate(0);
+                                if had_pending {
+                                    append_ops(&mut fill_bez, &pending_ops);
+                                    pending_ops.clear();
+                                } else if continues_prev {
+                                    pending_ops.clear();
+                                }
+                                append_ops(&mut fill_bez, ops);
+                                device.ctx.stroke_path(&fill_bez);
+                            }
                         }
-                        let [r, g, bl] = if inherited_rgb { cur_stroke_rgb } else { rgb };
-                        let (alpha, eff_w) = if dev_w < 1.0 {
-                            (((255.0 * dev_w).round() as u8).max(1), 1.0 / scale)
-                        } else {
-                            (255u8, lw)
-                        };
-                        let bez = build_bez(&final_ops);
-                        device.ctx.set_transform(base_transform);
-                        device
-                            .ctx
-                            .set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, bl, alpha)));
-                        device.ctx.set_stroke(
-                            Stroke::new(eff_w)
-                                .with_caps(line_cap)
-                                .with_join(line_join)
-                                .with_miter_limit(miter_limit),
-                        );
-                        device.ctx.stroke_path(&bez);
                     }
                 }
-            }
-            if !res.tail_path_ops.is_empty() {
-                pending_ops.extend_from_slice(&res.tail_path_ops);
-            }
-            if !res.visible_text.is_empty() {
-                visible_text_all.extend_from_slice(&res.visible_text);
-            }
-            if let Some(rgb) = res.exit_fill_rgb {
-                cur_fill_rgb = rgb;
-            }
-            if let Some(rgb) = res.exit_stroke_rgb {
-                cur_stroke_rgb = rgb;
-            }
-            if let Some(lw) = res.exit_line_width {
-                cur_lw = lw;
+                if !res.tail_path_ops.is_empty() {
+                    pending_ops.extend_from_slice(&res.tail_path_ops);
+                }
+                if !res.visible_text.is_empty() {
+                    visible_text_all.extend_from_slice(&res.visible_text);
+                }
+                if let Some(rgb) = res.exit_fill_rgb {
+                    cur_fill_rgb = rgb;
+                }
+                if let Some(rgb) = res.exit_stroke_rgb {
+                    cur_stroke_rgb = rgb;
+                }
+                if let Some(lw) = res.exit_line_width {
+                    cur_lw = lw;
+                }
             }
         }
-    }
+
+        if total_chunks > 0 && !visible_text_all.is_empty() {
+            let cache = InterpreterCache::new();
+            let clip_bbox = Rect::new(0.0, 0.0, f64::from(w_u16), f64::from(h_u16));
+            let mut ctx = InterpretContext::new(
+                base_transform,
+                clip_bbox,
+                &cache,
+                xref,
+                InterpreterSettings::default(),
+            );
+            hayro::hayro_interpret::interpret(
+                TypedIter::new(&visible_text_all),
+                page.resources(),
+                &mut ctx,
+                &mut device,
+            );
+        }
+    });
 
     if total_chunks == 0 {
         return Ok(None);
     }
 
-    if !visible_text_all.is_empty() {
-        let cache = InterpreterCache::new();
-        let clip_bbox = Rect::new(0.0, 0.0, f64::from(w_u16), f64::from(h_u16));
-        let mut ctx = InterpretContext::new(
-            base_transform,
-            clip_bbox,
-            &cache,
-            xref,
-            InterpreterSettings::default(),
-        );
-        hayro::hayro_interpret::interpret(
-            TypedIter::new(&visible_text_all),
-            page.resources(),
-            &mut ctx,
-            &mut device,
-        );
+    if bg_has_splats {
+        device.splat_rgba = bg_splat_rgba;
+        device.has_splats = true;
     }
 
     Ok(Some(device.finish()))
@@ -4886,64 +5709,102 @@ fn try_render_large_true_coverage(
     Ok(Some(device.finish()))
 }
 
+const POW10_INV: [f64; 16] = [
+    1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14,
+    1e-15,
+];
+
+/// Single-pass fused scanner + parser for ASCII PDF numbers starting at `*pos`.
+/// Advances `*pos` past the token and parses integer + fractional digits with
+/// pure integer arithmetic + a single `POW10_INV` multiply (zero float division).
 #[inline(always)]
-fn fast_parse_f64(bytes: &[u8]) -> Option<f64> {
-    let n = bytes.len();
-    if n == 0 {
+fn scan_parse_f64(buf: &[u8], pos: &mut usize) -> Option<f64> {
+    let n = buf.len();
+    let start = *pos;
+    let mut i = start;
+    if i >= n {
         return None;
     }
-    let mut i = 0usize;
-    let neg = match bytes[0] {
+    let neg = match buf[i] {
         b'-' => {
-            i = 1;
+            i += 1;
             true
         }
         b'+' => {
-            i = 1;
+            i += 1;
             false
         }
         _ => false,
     };
-    if i >= n {
-        return None;
-    }
     let mut int_part: u64 = 0;
     let mut digits = 0u32;
-    while i < n && bytes[i].is_ascii_digit() {
-        int_part = int_part.wrapping_mul(10).wrapping_add(u64::from(bytes[i] - b'0'));
-        digits += 1;
-        i += 1;
-        if digits > 17 {
-            return std::str::from_utf8(bytes).ok()?.parse::<f64>().ok();
+    while i < n {
+        let d = buf[i].wrapping_sub(b'0');
+        if d < 10 {
+            int_part = int_part.wrapping_mul(10).wrapping_add(u64::from(d));
+            digits += 1;
+            i += 1;
+            if digits > 17 {
+                while i < n
+                    && buf[i] > b' '
+                    && !matches!(buf[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%')
+                {
+                    i += 1;
+                }
+                *pos = i;
+                return std::str::from_utf8(&buf[start..i]).ok()?.parse::<f64>().ok();
+            }
+        } else {
+            break;
         }
     }
     let mut val = int_part as f64;
-    if i < n && bytes[i] == b'.' {
+    if i < n && buf[i] == b'.' {
         i += 1;
         let mut frac: u64 = 0;
-        let mut frac_scale: f64 = 1.0;
-        let mut fdigits = 0u32;
-        while i < n && bytes[i].is_ascii_digit() {
-            if fdigits < 15 {
-                frac = frac.wrapping_mul(10).wrapping_add(u64::from(bytes[i] - b'0'));
-                frac_scale *= 10.0;
-                fdigits += 1;
+        let mut fdigits = 0usize;
+        while i < n {
+            let d = buf[i].wrapping_sub(b'0');
+            if d < 10 {
+                if fdigits < 15 {
+                    frac = frac.wrapping_mul(10).wrapping_add(u64::from(d));
+                    fdigits += 1;
+                }
+                digits += 1;
+                i += 1;
+            } else {
+                break;
             }
-            digits += 1;
-            i += 1;
         }
         if fdigits > 0 {
-            val += (frac as f64) / frac_scale;
+            val += (frac as f64) * POW10_INV[fdigits];
         }
     }
+    if i < n
+        && buf[i] > b' '
+        && !matches!(buf[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%')
+    {
+        while i < n
+            && buf[i] > b' '
+            && !matches!(buf[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%')
+        {
+            i += 1;
+        }
+        *pos = i;
+        return std::str::from_utf8(&buf[start..i]).ok()?.parse::<f64>().ok();
+    }
+    *pos = i;
     if digits == 0 {
         return None;
     }
-    if i < n {
-        // Scientific notation or malformed token -> fall back to std parser.
-        return std::str::from_utf8(bytes).ok()?.parse::<f64>().ok();
-    }
     Some(if neg { -val } else { val })
+}
+
+#[inline(always)]
+fn fast_parse_f64(bytes: &[u8]) -> Option<f64> {
+    let mut i = 0usize;
+    let v = scan_parse_f64(bytes, &mut i)?;
+    (i == bytes.len()).then_some(v)
 }
 
 #[derive(Clone, Copy)]
@@ -5553,6 +6414,12 @@ struct TrueCoverageDevice {
     width: u32,
     height: u32,
     outline_cache: HashMap<u128, (Rc<BezPath>, Rect)>,
+    /// Batched opaque solid-color glyph fills (flushed on color/clip/path change
+    /// or every 512 glyphs) so tens of thousands of tiny text labels dispatch to
+    /// multi-threaded `vello_cpu` in ~80 batches instead of 40,000 tiny messages.
+    glyph_batch_rgba: Option<[u8; 4]>,
+    glyph_batch_path: BezPath,
+    glyph_batch_count: usize,
     /// Deferred area-weighted sub-pixel splats `(r_sum, g_sum, b_sum, cov_sum)`
     /// for tiny filled polygons (< 0.85 px) so millions of microscopic buildings
     /// composite cleanly without flooding `vello_cpu`.
@@ -5571,37 +6438,66 @@ impl TrueCoverageDevice {
             width: width as u32,
             height: height as u32,
             outline_cache: HashMap::new(),
+            glyph_batch_rgba: None,
+            glyph_batch_path: BezPath::new(),
+            glyph_batch_count: 0,
             splat_rgba: Vec::new(),
             has_splats: false,
             clip_depth: 0,
         }
     }
 
+    fn flush_glyph_batch(&mut self) {
+        if let Some([r, g, b, a]) = self.glyph_batch_rgba.take() {
+            if !self.glyph_batch_path.is_empty() {
+                self.ctx.set_transform(Affine::IDENTITY);
+                self.ctx
+                    .set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, b, a)));
+                self.ctx.set_fill_rule(VelloFill::NonZero);
+                self.ctx.fill_path(&self.glyph_batch_path);
+                self.glyph_batch_path.truncate(0);
+            }
+        }
+        self.glyph_batch_count = 0;
+    }
+
     fn finish(mut self) -> Raster {
-        let mut pixmap = Pixmap::new(self.width as u16, self.height as u16);
+        self.flush_glyph_batch();
+        let mut rgba = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
         let mut res = hayro::vello_cpu::Resources::new();
         self.ctx.flush();
-        self.ctx.render_to_pixmap(&mut res, &mut pixmap);
-        let mut rgba: Vec<u8> = crate::pdf::opaque_pixmap_to_rgba(&pixmap);
+        self.ctx.render_to_buffer(
+            &mut res,
+            &mut rgba,
+            self.width as u16,
+            self.height as u16,
+            RenderMode::OptimizeSpeed,
+        );
 
         if self.has_splats {
-            for (idx, s) in self.splat_rgba.iter().enumerate() {
-                let cov = s[3];
-                if cov <= 1e-4 {
-                    continue;
+            let splats = &self.splat_rgba;
+            let row_bytes = (self.width as usize) * 4;
+            let w_usize = self.width as usize;
+            for_each_chunk_mut(&mut rgba, row_bytes, |y, row| {
+                let row_splats = &splats[y * w_usize..(y + 1) * w_usize];
+                for (x, s) in row_splats.iter().enumerate() {
+                    let cov = s[3];
+                    if cov <= 1e-4 {
+                        continue;
+                    }
+                    // `1 - exp(-cov)` is the exact expected coverage of overlapping
+                    // sub-pixel primitives inside a pixel cell.
+                    let a = (1.0 - (-cov).exp()).clamp(0.0, 1.0);
+                    let inv_cov = a / cov;
+                    let off = x * 4;
+                    let inv = 1.0 - a;
+                    row[off] = (row[off] as f32 * inv + s[0] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
+                    row[off + 1] =
+                        (row[off + 1] as f32 * inv + s[1] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
+                    row[off + 2] =
+                        (row[off + 2] as f32 * inv + s[2] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
                 }
-                // `1 - exp(-cov)` is the exact expected coverage of overlapping
-                // sub-pixel primitives inside a pixel cell.
-                let a = (1.0 - (-cov).exp()).clamp(0.0, 1.0);
-                let sr = s[0] / cov;
-                let sg = s[1] / cov;
-                let sb = s[2] / cov;
-                let off = idx * 4;
-                let inv = 1.0 - a;
-                rgba[off] = (rgba[off] as f32 * inv + sr * a + 0.5).clamp(0.0, 255.0) as u8;
-                rgba[off + 1] = (rgba[off + 1] as f32 * inv + sg * a + 0.5).clamp(0.0, 255.0) as u8;
-                rgba[off + 2] = (rgba[off + 2] as f32 * inv + sb * a + 0.5).clamp(0.0, 255.0) as u8;
-            }
+            });
         }
 
         Raster::from_rgba(self.width, self.height, rgba)
@@ -5683,6 +6579,9 @@ impl<'a> Device<'a> for TrueCoverageDevice {
         if rgba8[3] == 0 {
             return;
         }
+        if self.glyph_batch_count > 0 {
+            self.flush_glyph_batch();
+        }
 
         match draw_mode {
             PathDrawMode::Fill(rule) => {
@@ -5746,6 +6645,9 @@ impl<'a> Device<'a> for TrueCoverageDevice {
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        if self.glyph_batch_count > 0 {
+            self.flush_glyph_batch();
+        }
         self.ctx.set_transform(Affine::IDENTITY);
         self.ctx.set_fill_rule(match clip_path.fill {
             FillRule::NonZero => VelloFill::NonZero,
@@ -5756,6 +6658,9 @@ impl<'a> Device<'a> for TrueCoverageDevice {
     }
 
     fn pop_clip_path(&mut self) {
+        if self.glyph_batch_count > 0 {
+            self.flush_glyph_batch();
+        }
         if self.clip_depth > 0 {
             self.ctx.pop_clip_path();
             self.clip_depth -= 1;
@@ -5806,12 +6711,36 @@ impl<'a> Device<'a> for TrueCoverageDevice {
             return;
         };
         let rgba8 = color.to_rgba().to_rgba8();
-        self.ctx.set_transform(full);
-        self.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-            rgba8[0], rgba8[1], rgba8[2], rgba8[3],
-        )));
-        self.ctx.set_fill_rule(VelloFill::NonZero);
-        self.ctx.fill_path(outline.as_ref());
+        if rgba8[3] == 0 {
+            return;
+        }
+        if rgba8[3] == 255 {
+            if self.glyph_batch_rgba != Some(rgba8) || self.glyph_batch_count >= 512 {
+                self.flush_glyph_batch();
+                self.glyph_batch_rgba = Some(rgba8);
+            }
+            for el in outline.elements() {
+                match *el {
+                    PathEl::MoveTo(p) => self.glyph_batch_path.move_to(full * p),
+                    PathEl::LineTo(p) => self.glyph_batch_path.line_to(full * p),
+                    PathEl::QuadTo(p1, p2) => self.glyph_batch_path.quad_to(full * p1, full * p2),
+                    PathEl::CurveTo(p1, p2, p3) => {
+                        self.glyph_batch_path
+                            .curve_to(full * p1, full * p2, full * p3);
+                    }
+                    PathEl::ClosePath => self.glyph_batch_path.close_path(),
+                }
+            }
+            self.glyph_batch_count += 1;
+        } else {
+            self.flush_glyph_batch();
+            self.ctx.set_transform(full);
+            self.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
+                rgba8[0], rgba8[1], rgba8[2], rgba8[3],
+            )));
+            self.ctx.set_fill_rule(VelloFill::NonZero);
+            self.ctx.fill_path(outline.as_ref());
+        }
     }
 
     fn draw_image(&mut self, _image: InterpretImage<'a, '_>, _transform: Affine) {}

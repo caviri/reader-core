@@ -15,6 +15,8 @@
 pub mod error;
 mod form_cache;
 mod gouraud_mesh;
+#[cfg(not(target_arch = "wasm32"))]
+mod parallel_deflate;
 pub(crate) mod pdf;
 #[allow(dead_code)]
 pub mod pdf_fast;
