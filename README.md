@@ -42,6 +42,16 @@ let doc = EngineDoc::open_file("book.pdf")?;
 let page = doc.render_page(0, 1600)?;
 ```
 
+### Check It Against `hayro`
+
+Every accelerated path replaces `hayro::render` for the pages it takes. `difftest` renders the same pages both ways and says which renderer drew each one, how long each took, and where the two pictures disagree:
+
+```bash
+cargo run --release --example difftest -- --side 1000 --pages 5 path/to/pdfs
+```
+
+It exits with status 1 if any page differs from `hayro` over more than 5% of its pixels (`--fail-over`), or if a file `hayro` opens is refused. `cargo test` holds the small cases: for each path, a page it must take and one it must hand back.
+
 ## License
 
 Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE).
