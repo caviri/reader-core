@@ -32,13 +32,13 @@ jobs:
       - name: Build optional WASM module for static demo
         run: wasm-pack build --target web --out-dir demo/pkg --release --features wasm
 
-      - name: Fetch Whole Earth 1968 HiRes specimen from GitHub Release
+      - name: Fetch Whole Earth 1968 Ultimate specimen (OCG + Tiled + Alternates + Linearized) from GitHub Release
         run: |
           mkdir -p demo/samples
           curl -fL --retry 4 --retry-delay 5 \
-            "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf" \
-            -o demo/samples/whole-earth-1968.pdf
-          ls -lh demo/samples/whole-earth-1968.pdf
+            "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf" \
+            -o demo/samples/whole-earth-1968-ultimate.pdf
+          ls -lh demo/samples/whole-earth-1968-ultimate.pdf
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

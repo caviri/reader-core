@@ -1304,6 +1304,14 @@
     .cinema-load-anchor.visible {
       display: inline-flex;
     }
+    .cinema-load-anchor.cancelable {
+      pointer-events: auto;
+      cursor: pointer;
+    }
+    .cinema-load-anchor.cancelable:hover {
+      background: var(--accent);
+      color: var(--paper);
+    }
     .btn-dither-spin {
       display: inline-block;
       width: 12px;
@@ -1588,8 +1596,8 @@
     }
 
     @keyframes gloveNudgeRight {
-      0%, 100% { transform: translateX(0px) rotate(0deg); }
-      50% { transform: translateX(5px) rotate(4deg); }
+      0%, 100% { transform: translate(0px, 0px) rotate(0deg); }
+      50% { transform: translate(4px, -2px) rotate(8deg); }
     }
 
     @keyframes gloveNudgeLeft {
@@ -1602,9 +1610,19 @@
       animation: gloveNudgeRight 0.92s ease-in-out infinite;
     }
 
+    .ink-btn.is-downloading {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .ink-btn.is-downloading:hover {
+      background: var(--accent);
+      color: var(--paper);
+    }
+
     .archivist-glove[data-state="turn-right-press"] svg {
-      transform-origin: 20px 18px;
-      transform: translateX(6px) scale(0.92) rotate(6deg);
+      transform-origin: 18px 22px;
+      transform: translate(5px, -2px) scale(0.92) rotate(12deg);
     }
 
     .archivist-glove[data-state="turn-left"] svg {
@@ -2002,7 +2020,7 @@
             <button id="btn-sfx" class="ink-btn active" title="Toggle 35mm slide projector click">SFX: ON</button>
             <button id="btn-logs" class="ink-btn" title="Toggle live loading & cache logs">Logs</button>
             <button id="btn-controls" class="ink-btn">? Controls</button>
-            <button id="btn-sample-wec" class="ink-btn" data-sample="whole-earth">Open Whole Earth 1968 &middot; 287 MB</button>
+            <button id="btn-sample-wec" class="ink-btn" data-sample="whole-earth">Stream Whole Earth &middot; 431 MB</button>
           </div>
         </div>
       </div>
@@ -2029,13 +2047,15 @@
                     fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round" />
             </svg>
             <div class="cover-actions">
-              <button class="ink-btn" data-sample="whole-earth">Open Whole Earth 1968 &middot; 287 MB</button>
+              <button id="btn-stream-wec" class="ink-btn" data-sample="whole-earth">Stream Whole Earth</button>
+              <button id="btn-download-wec" class="ink-btn" data-download-sample="whole-earth">Download Whole Earth</button>
               <label class="ink-btn accent-btn" for="file-input">+ Drop PDF</label>
             </div>
             <div class="cover-credit">
-              Specimen: Whole Earth Catalog (Fall 1968, 68p &middot; 350 DPI + OCR + /Thumb) &middot; Portola Institute
-              &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">Download PDF</a>
-              &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Vector_Captions.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">Vector Edition (144 MB)</a>
+              Specimen: Whole Earth Catalog (Fall 1968, 68p &middot; Linearized + OCG + 1024px Tiled + /Alternates + /Thumb + OCR)
+              &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">Ultimate (431 MB)</a>
+              &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">HiRes (287 MB)</a>
+              &middot; <a href="https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Vector_Captions.pdf" download style="color:inherit;text-decoration:underline;text-underline-offset:2px;">Vector (144 MB)</a>
             </div>
             <div id="wasm-hint" class="hint-box"></div>
           </div>
@@ -2152,9 +2172,11 @@
 
     const SAMPLES = {
       "whole-earth": {
-        url: "./samples/whole-earth-1968.pdf",
+        url: "./samples/whole-earth-1968-ultimate.pdf",
+        releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
+        downloadName: "Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
         label: "Whole Earth 1968",
-        approxMb: 287,
+        approxMb: 431,
       },
     };
     const APP_VERSION = "v0.1.1";
@@ -2870,7 +2892,39 @@
       cinemaVeil.style.setProperty("--vy", `${cy}px`);
     }
 
+    let cinemaCancelHandler = null;
+    let cinemaAnchorHovered = false;
+    let cinemaAnchorLastShort = "";
+
+    function renderCinemaAnchorLabel() {
+      if (!cinemaLoadAnchor) return;
+      if (cinemaCancelHandler && cinemaAnchorHovered) {
+        cinemaLoadAnchor.innerHTML = `<span>Stop</span>`;
+      } else {
+        const html = `<span class="btn-dither-spin" aria-hidden="true"></span><span>${cinemaAnchorLastShort.replace(/</g, "&lt;")}</span>`;
+        cinemaLoadAnchor.innerHTML = html;
+      }
+    }
+
+    cinemaLoadAnchor?.addEventListener("pointerenter", () => {
+      cinemaAnchorHovered = true;
+      if (cinemaCancelHandler) renderCinemaAnchorLabel();
+    });
+    cinemaLoadAnchor?.addEventListener("pointerleave", () => {
+      cinemaAnchorHovered = false;
+      if (cinemaCancelHandler) renderCinemaAnchorLabel();
+    });
+    cinemaLoadAnchor?.addEventListener("click", (e) => {
+      if (!cinemaCancelHandler) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const fn = cinemaCancelHandler;
+      cinemaCancelHandler = null;
+      fn();
+    });
+
     function setActiveButtonProgress(shortText) {
+      cinemaAnchorLastShort = shortText;
       const html = `<span class="btn-dither-spin" aria-hidden="true"></span><span>${shortText.replace(/</g, "&lt;")}</span>`;
       if (activeLoadBtn) {
         activeLoadBtn.classList.add("is-loading");
@@ -2878,15 +2932,19 @@
         activeLoadBtn.style.visibility = "hidden";
       }
       if (cinemaLoadAnchor) {
-        cinemaLoadAnchor.innerHTML = html;
+        renderCinemaAnchorLabel();
         positionCinemaLoadAnchor();
         cinemaLoadAnchor.classList.add("visible");
+        cinemaLoadAnchor.classList.toggle("cancelable", Boolean(cinemaCancelHandler));
       }
     }
 
     function restoreActiveButton() {
+      cinemaCancelHandler = null;
+      cinemaAnchorHovered = false;
+      cinemaAnchorLastShort = "";
       if (cinemaLoadAnchor) {
-        cinemaLoadAnchor.classList.remove("visible");
+        cinemaLoadAnchor.classList.remove("visible", "cancelable");
         cinemaLoadAnchor.innerHTML = "";
       }
       if (!activeLoadBtn) return;
@@ -2897,10 +2955,14 @@
       activeLoadBtnOrigHtml = "";
     }
 
-    function showCinemaLoading(text, shortBtnText, originEl = null) {
+    function showCinemaLoading(text, shortBtnText, originEl = null, onCancel = undefined) {
       clearTimeout(cinemaDissolveTimer);
+      if (onCancel !== undefined) {
+        cinemaCancelHandler = onCancel;
+      }
       if (originEl && originEl !== activeLoadBtn) {
         restoreActiveButton();
+        if (onCancel !== undefined) cinemaCancelHandler = onCancel;
         activeLoadBtn = originEl;
         activeLoadBtnOrigHtml = originEl.innerHTML;
       }
@@ -2986,10 +3048,10 @@
       /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
       Boolean(window.matchMedia?.("(pointer: coarse)")?.matches && Math.min(window.screen?.width || 999, window.screen?.height || 999) <= 920);
     const BUCKETS = IS_MOBILE_DEVICE ? [160, 480, 960, 1600, 2400] : [160, 480, 960, 1600, 2400, 3200, 4800, 6400];
-    const MAX_ZOOM_GRID = 24.0;
-    const MAX_ZOOM_STRIP = 24.0;
-    const MAX_ZOOM_PAGE = 28.0;
-    const MIDDLE_PEEK_FACTOR = 3.5;
+    const MAX_ZOOM_GRID = 64.0;
+    const MAX_ZOOM_STRIP = 64.0;
+    const MAX_ZOOM_PAGE = 80.0;
+    const MIDDLE_PEEK_FACTOR = 6.5;
     const MAX_HIRES_BITMAPS = IS_MOBILE_DEVICE ? 8 : 64;
     const MAX_OVERVIEW_BITMAPS = IS_MOBILE_DEVICE ? 110 : 1600;
     const MOBILE_WARM_RADIUS = 40;
@@ -4584,15 +4646,23 @@
     let zoomSettleTimer = 0;
     let pendingPinAnchor = null; // { pageIdx, localU, localV, screenX, screenY }
 
+    let gridHoverPage = null;
+
     function syncTrail() {
       if ((mode !== "strip" && mode !== "grid") || pageCount === 0) return;
+      const len = 1020;
+      if (mode === "grid" && gridHoverPage !== null && gridHoverPage >= 0 && gridHoverPage < pageCount) {
+        const frac = pageCount > 1 ? gridHoverPage / (pageCount - 1) : 1;
+        trailProgress.style.strokeDashoffset = String(Math.round(len * (1 - Math.max(0.02, frac))));
+        trailLeft.textContent = `${gridHoverPage + 1} / ${pageCount}`;
+        return;
+      }
       const isHoriz = mode === "strip";
       const maxScroll = isHoriz
         ? Math.max(1, stripStage.scrollWidth - stripStage.clientWidth)
         : Math.max(1, stripStage.scrollHeight - stripStage.clientHeight);
       const pos = isHoriz ? stripStage.scrollLeft : stripStage.scrollTop;
       const frac = Math.max(0, Math.min(1, pos / maxScroll));
-      const len = 1020;
       trailProgress.style.strokeDashoffset = String(Math.round(len * (1 - Math.max(0.06, frac))));
       const approxPage = Math.min(pageCount, Math.max(1, Math.round(frac * (pageCount - 1)) + 1));
       trailLeft.textContent =
@@ -4600,6 +4670,48 @@
           ? `${approxPage} / ${pageCount} · ${stripRows}L`
           : `${approxPage} / ${pageCount}`;
     }
+
+    function updateGridHoverTrailFromPointer(clientX, clientY, target) {
+      if (mode !== "grid" || pageCount === 0) return;
+      let hitPage = null;
+      if (target instanceof Element) {
+        const leafEl = target.closest(".sheet-leaf");
+        if (leafEl && leafEl.dataset && leafEl.dataset.page !== undefined) {
+          const parsed = Number.parseInt(leafEl.dataset.page, 10);
+          if (Number.isFinite(parsed)) hitPage = parsed;
+        }
+      }
+      if (hitPage === null && stripLeaves.size > 0) {
+        let bestDist = Infinity;
+        for (const [pIdx, leaf] of stripLeaves) {
+          const r = leaf.leafEl.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          const dx = Math.max(r.left - clientX, 0, clientX - r.right);
+          const dy = Math.max(r.top - clientY, 0, clientY - r.bottom);
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestDist) {
+            bestDist = d2;
+            hitPage = pIdx;
+          }
+        }
+      }
+      if (hitPage !== gridHoverPage) {
+        gridHoverPage = hitPage;
+        syncTrail();
+      }
+    }
+
+    stripStage.addEventListener("pointermove", (e) => {
+      if (mode === "grid" && pageCount > 0) {
+        updateGridHoverTrailFromPointer(e.clientX, e.clientY, e.target);
+      }
+    }, { passive: true });
+    stripStage.addEventListener("pointerleave", () => {
+      if (gridHoverPage !== null) {
+        gridHoverPage = null;
+        syncTrail();
+      }
+    }, { passive: true });
 
     function commitZoomGlide(gs, scheduleHiRes = true) {
       if (!gs) return;
@@ -6055,13 +6167,116 @@
       await openPdfBytes(buf, file.name);
     }
 
-    async function fetchPdfWithProgress(url, label, approxMb = 0, originEl = null) {
+    // Active cancellable transfer registry (click again to cancel; hover shows "Stop")
+    const activeTransfers = new WeakMap(); // buttonEl -> { controller, origText, liveText, hovered }
+
+    function beginButtonTransfer(btn, initialLiveText) {
+      const controller = new AbortController();
+      if (!btn) return { controller, update: () => {}, finish: () => {} };
+      const origText = btn.dataset.origLabel || btn.textContent;
+      btn.dataset.origLabel = origText;
+      const rec = { controller, origText, liveText: initialLiveText, hovered: btn.matches(":hover") };
+      activeTransfers.set(btn, rec);
+      btn.classList.add("is-downloading");
+      const refresh = () => {
+        if (!activeTransfers.has(btn)) return;
+        btn.textContent = rec.hovered ? "Stop" : rec.liveText;
+      };
+      const onEnter = () => { rec.hovered = true; refresh(); };
+      const onLeave = () => { rec.hovered = false; refresh(); };
+      btn.addEventListener("pointerenter", onEnter);
+      btn.addEventListener("pointerleave", onLeave);
+      refresh();
+      return {
+        controller,
+        update(text) {
+          rec.liveText = text;
+          refresh();
+        },
+        finish() {
+          btn.removeEventListener("pointerenter", onEnter);
+          btn.removeEventListener("pointerleave", onLeave);
+          activeTransfers.delete(btn);
+          btn.classList.remove("is-downloading");
+          btn.textContent = origText;
+        },
+      };
+    }
+
+    async function fetchPdfWithProgress(url, label, approxMb = 0, originEl = null, opts = {}) {
+      const { signal, useRange = false, onProgress = null, showCinema = true } = opts;
       const upperLabel = label.toUpperCase();
-      docWhisper.textContent = `— LOADING ${upperLabel}...`;
-      const initialLabel = approxMb > 0 ? `0 / ${approxMb} MB · 0%` : `LOADING…`;
-      showCinemaLoading(initialLabel, initialLabel, originEl);
-      pushLog("DL", `fetching ${url}`);
-      const resp = await fetch(url);
+      const emit = (compact) => {
+        if (showCinema) {
+          docWhisper.textContent = `— ${upperLabel} · ${compact}`;
+          showCinemaLoading(`${upperLabel} · ${compact}`, compact);
+        }
+        if (onProgress) onProgress(compact);
+      };
+      if (showCinema) {
+        docWhisper.textContent = `— LOADING ${upperLabel}...`;
+        const initialLabel = approxMb > 0 ? `0 / ${approxMb} MB · 0%` : `LOADING…`;
+        showCinemaLoading(initialLabel, initialLabel, originEl, opts.onCancel || null);
+      }
+      pushLog("DL", `${useRange ? "HTTP Range probing" : "fetching"} ${url}`);
+
+      // Fast HTTP Range streaming for Annex F Linearized PDFs (parallel 4-way 4 MiB Range chunks!)
+      if (useRange) {
+        try {
+          const probe = await fetch(url, { headers: { Range: "bytes=0-65535" }, signal });
+          if (probe.status === 206) {
+            const cr = probe.headers.get("content-range") || "";
+            const m = cr.match(/bytes\s+\d+-\d+\/(\d+)/i);
+            const total = m ? Number(m[1]) : 0;
+            if (total > 65536) {
+              const firstBuf = new Uint8Array(await probe.arrayBuffer());
+              const headText = new TextDecoder("latin1").decode(firstBuf.subarray(0, Math.min(1024, firstBuf.length)));
+              const isLinear = /\/Linearized\s+1/.test(headText);
+              const totalMb = Math.max(1, Math.round(total / (1024 * 1024)));
+              pushLog("RANGE", `206 Partial Content · ${totalMb} MB${isLinear ? " · Annex F Linearized (Fast Web View)" : ""}`);
+
+              const out = new Uint8Array(total);
+              out.set(firstBuf, 0);
+              let received = firstBuf.byteLength;
+              const tStart = performance.now();
+              const CHUNK = 4 * 1024 * 1024;
+              const ranges = [];
+              for (let pos = firstBuf.byteLength; pos < total; pos += CHUNK) {
+                ranges.push([pos, Math.min(total - 1, pos + CHUNK - 1)]);
+              }
+              let nextIdx = 0;
+              const CONCURRENCY = IS_MOBILE_DEVICE ? 2 : 4;
+              const worker = async () => {
+                while (nextIdx < ranges.length) {
+                  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+                  const [start, end] = ranges[nextIdx++];
+                  const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+                  if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status} on Range ${start}-${end}`);
+                  const part = new Uint8Array(await r.arrayBuffer());
+                  out.set(part.subarray(0, Math.min(part.byteLength, total - start)), start);
+                  received += part.byteLength;
+                  const pct = Math.min(99, Math.round((received / total) * 100));
+                  const recvMb = Math.round(received / (1024 * 1024));
+                  const mbps = (received / 1048576 / Math.max(0.2, (performance.now() - tStart) / 1000)).toFixed(1);
+                  emit(`${recvMb} / ${totalMb} MB · ${pct}% · ${mbps} MB/s`);
+                }
+              };
+              await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, worker));
+              if (showCinema) {
+                docWhisper.textContent = `— OPENING ${upperLabel}...`;
+                showCinemaLoading(`OPENING ${upperLabel}…`, `OPENING…`);
+              }
+              pushLog("RANGE", `streamed ${(out.byteLength / 1048576).toFixed(1)} MB via ${ranges.length + 1} HTTP Range requests`);
+              return out.buffer;
+            }
+          }
+        } catch (err) {
+          if (err?.name === "AbortError") throw err;
+          pushLog("RANGE", `Range probe fallback to full stream (${err?.message || err})`);
+        }
+      }
+
+      const resp = await fetch(url, { signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
       const total = Number(resp.headers.get("content-length") || 0);
       const totalMb = total > 0 ? Math.max(1, Math.round(total / (1024 * 1024))) : approxMb;
@@ -6083,8 +6298,7 @@
           } else {
             compact = `${recvMb} MB…`;
           }
-          docWhisper.textContent = `— ${upperLabel} · ${compact}`;
-          showCinemaLoading(`${upperLabel} · ${compact}`, compact);
+          emit(compact);
         }
         const merged = new Uint8Array(received);
         let off = 0;
@@ -6097,8 +6311,10 @@
       } else {
         buf = await resp.arrayBuffer();
       }
-      docWhisper.textContent = `— OPENING ${upperLabel}...`;
-      showCinemaLoading(`OPENING ${upperLabel}…`, `OPENING…`);
+      if (showCinema) {
+        docWhisper.textContent = `— OPENING ${upperLabel}...`;
+        showCinemaLoading(`OPENING ${upperLabel}…`, `OPENING…`);
+      }
       pushLog("DL", `downloaded ${(buf.byteLength / 1048576).toFixed(1)} MB`);
       return buf;
     }
@@ -6106,15 +6322,80 @@
     async function loadSample(key, originEl = null) {
       const spec = SAMPLES[key];
       if (!spec) return;
+      // Clicking the active stream button again cancels immediately!
+      if (originEl && activeTransfers.has(originEl)) {
+        activeTransfers.get(originEl).controller.abort();
+        return;
+      }
       primePageRiffleSound();
+      const tx = beginButtonTransfer(originEl, `Streaming 0%`);
       try {
-        const buf = await fetchPdfWithProgress(spec.url, spec.label, spec.approxMb || 0, originEl);
+        const buf = await fetchPdfWithProgress(spec.url, spec.label, spec.approxMb || 0, originEl, {
+          signal: tx.controller.signal,
+          useRange: true,
+          showCinema: true,
+          onCancel: () => tx.controller.abort(),
+          onProgress: (compact) => {
+            const m = compact.match(/(\d+%)/);
+            tx.update(m ? `Streaming ${m[1]}` : `Streaming…`);
+          },
+        });
+        tx.finish();
         await openPdfBytes(buf, spec.label, key);
       } catch (err) {
+        tx.finish();
         hideLoadingWheel();
+        if (err?.name === "AbortError") {
+          docWhisper.textContent = "";
+          pushLog("ABORT", "sample stream canceled by user");
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         wasmHint.innerHTML = `<strong>Sample load error:</strong> ${msg.replace(/</g, "&lt;")}`;
         wasmHint.classList.add("visible");
+      }
+    }
+
+    async function downloadSampleFile(key, btnEl = null) {
+      const spec = SAMPLES[key];
+      if (!spec) return;
+      // Clicking the Download button again while active cancels the download!
+      if (btnEl && activeTransfers.has(btnEl)) {
+        activeTransfers.get(btnEl).controller.abort();
+        return;
+      }
+      const tx = beginButtonTransfer(btnEl, `Downloading 0%`);
+      try {
+        const buf = await fetchPdfWithProgress(spec.url, spec.label, spec.approxMb || 0, btnEl, {
+          signal: tx.controller.signal,
+          useRange: true,
+          showCinema: false,
+          onProgress: (compact) => {
+            const m = compact.match(/(\d+%)/);
+            tx.update(m ? `Downloading ${m[1]}` : `Downloading…`);
+          },
+        });
+        tx.finish();
+        const blob = new Blob([buf], { type: "application/pdf" });
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = objUrl;
+        a.download = spec.downloadName || `${spec.label}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
+        pushLog("DL", `saved ${a.download}`);
+      } catch (err) {
+        tx.finish();
+        if (err?.name === "AbortError") {
+          pushLog("ABORT", "download canceled by user");
+          return;
+        }
+        // Fallback to direct GitHub Release asset download if local `./samples/` isn't present
+        if (spec.releaseUrl) {
+          window.open(spec.releaseUrl, "_blank", "noopener");
+        }
       }
     }
 
@@ -6192,6 +6473,9 @@
 
     document.querySelectorAll("[data-sample]").forEach((el) => {
       el.addEventListener("click", () => void loadSample(el.dataset.sample, el));
+    });
+    document.querySelectorAll("[data-download-sample]").forEach((el) => {
+      el.addEventListener("click", () => void downloadSampleFile(el.dataset.downloadSample, el));
     });
 
     // -----------------------------------------------------------------------
@@ -6580,6 +6864,42 @@
       return true;
     }
 
+    // Right-Click + Left-Click chord (`RMB + LMB`) -> Instant Text Selection Mode!
+    // Hold RMB and press/drag LMB to select text immediately with the pinch glove;
+    // quick RMB + LMB click when already in text mode toggles back to Pan.
+    let rmbLmbChord = null;
+    window.addEventListener("pointerdown", (e) => {
+      if (pageCount === 0 || e.button !== 0) return;
+      const rightHeld = rightBtnDown || (e.buttons & 2) !== 0;
+      if (!rightHeld) return;
+      if (e.target instanceof Element && e.target.closest("header.ink-bar, .more-menu, .logs-modal, .secret-vault, .page-float-nav")) {
+        return;
+      }
+      rightBtnZoomed = true;
+      if (rmbTapDown) rmbTapDown.zoomed = true;
+      suppressRmbHintUntil = performance.now() + 900;
+      rmbLmbChord = { startX: e.clientX, startY: e.clientY, wasTextMode: textSelectMode };
+      if (!textSelectMode) {
+        textSelectMode = true;
+        updateUi();
+        hydrateVisibleTextLayers();
+        pushLog("TEXT", "RMB + LMB chord -> Text Select ON");
+      }
+    }, true);
+
+    window.addEventListener("pointerup", (e) => {
+      if (e.button !== 0 || !rmbLmbChord) return;
+      const chord = rmbLmbChord;
+      rmbLmbChord = null;
+      const dist = Math.hypot(e.clientX - chord.startX, e.clientY - chord.startY);
+      const sel = window.getSelection?.()?.toString?.()?.trim() || "";
+      if (chord.wasTextMode && dist < 6 && !sel) {
+        textSelectMode = false;
+        updateUi();
+        pushLog("TEXT", "RMB + LMB chord -> Pan Mode");
+      }
+    }, true);
+
     window.addEventListener("contextmenu", (e) => {
       if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]')) {
         return;
@@ -6628,7 +6948,7 @@
             rightBtnZoomed = true;
             if (rmbTapDown) rmbTapDown.zoomed = true;
           }
-          const step = Math.exp(-Math.max(-80, Math.min(80, e.deltaY)) * 0.006);
+          const step = Math.exp(-Math.max(-120, Math.min(120, e.deltaY)) * 0.0072);
           zoomBy(step, e.clientX, e.clientY);
           return;
         }
@@ -6949,8 +7269,8 @@
         : (activeMode === "page" ? pageZoom : activeMode === "grid" ? gridZoom : stripZoom);
       const minZ = activeMode === "page" ? 0.5 : computeMinZoom();
       const stops = activeMode === "page"
-        ? [0.55, 1.0, 1.75, 3.0, 5.2, 8.8, MAX_ZOOM_PAGE]
-        : [minZ, 0.45, 0.72, 1.0, 1.65, 2.75, 4.6, MAX_ZOOM_STRIP].filter((v, i, a) => v >= minZ - 0.001 && (i === 0 || v > a[i - 1] * 1.15));
+        ? [0.55, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, MAX_ZOOM_PAGE]
+        : [minZ, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, MAX_ZOOM_STRIP].filter((v, i, a) => v >= minZ - 0.001 && (i === 0 || v > a[i - 1] * 1.15));
       let nextZ = curZ;
       if (dir > 0) {
         const higher = stops.find((s) => s > curZ * 1.08);
@@ -7549,21 +7869,22 @@
             <path fill="none" stroke-width="0.8" stroke-dasharray="1.5 1.4" d="M17.9 35.1 Q23.2 34.4 28.5 35.1" />
           </g>
 
-          <!-- Pose 5: Animated Right Page Turn — Archivist Glove with THUMB Pointing Right -->
+          <!-- Pose 5: Animated Right Page Turn — Relaxed Slightly-Turned Archivist Hand with Gently Angled Thumb Pointing Right -->
           <g class="glove-pose glove-pose-turn-right" stroke="#111110" stroke-linejoin="round" stroke-linecap="round">
             <path fill="#F5F1E6" stroke-width="1.65"
-              d="M6.4 27.8 L6.2 18.2 C6.2 16.4 7.5 15.1 9.1 15.1 C10.4 15.1 11.4 15.8 11.8 16.9
-                 C12.3 15.6 13.5 14.8 14.9 14.9 C16.3 15.0 17.3 15.9 17.6 17.2
-                 L18.4 16.4 C21.2 14.8 25.0 14.2 29.8 14.6 C32.0 14.8 33.8 15.9 33.8 17.5
-                 C33.8 19.2 32.0 20.4 29.4 20.6 L22.0 21.1
-                 C22.4 22.3 22.2 23.7 21.5 24.9 C20.8 26.1 19.6 27.1 18.2 27.8
-                 L18.8 33.8 L6.0 33.8 L6.4 27.8 Z" />
-            <!-- Curled finger creases + thumb joint + stitched cuff & dorsal ribs -->
-            <path fill="none" stroke-width="1.2" d="M11.8 16.9 L11.8 22.4 M17.5 17.3 L17.3 23.2 M21.4 21.2 C19.4 21.4 18.2 22.2 17.4 23.2" />
-            <path fill="none" stroke-width="1.0" d="M26.6 15.6 C27.0 17.0 26.9 18.5 26.4 19.6" />
-            <path fill="none" stroke-width="1.2" d="M6.2 29.8 Q12.4 29.1 18.6 29.8" />
-            <path fill="none" stroke-width="0.85" stroke-dasharray="1.6 1.5" d="M6.1 31.8 Q12.4 31.1 18.7 31.8" />
-            <path fill="none" stroke-width="0.95" d="M9.6 23.6 L9.8 27.6 M12.6 23.6 L12.6 27.6 M15.4 24.0 L15.2 27.6" />
+              d="M7.2 28.4 L6.4 20.6 C6.0 18.6 7.2 17.0 8.9 16.8 C10.1 16.7 11.2 17.3 11.8 18.2
+                 C11.8 16.4 13.0 15.0 14.7 14.9 C16.0 14.8 17.1 15.6 17.7 16.7
+                 L20.4 13.4 C22.8 10.6 25.8 8.4 28.6 7.8 C30.4 7.4 31.8 8.5 31.6 10.3
+                 C31.3 12.2 29.5 14.2 26.8 16.4 L23.0 19.6
+                 C23.5 21.0 23.2 22.8 22.2 24.4 C21.2 26.0 19.6 27.2 18.0 28.1
+                 L19.0 34.4 L6.8 34.8 L7.2 28.4 Z" />
+            <!-- Soft turned-palm finger folds + thumb crease + stitched cuff & dorsal ribs -->
+            <path fill="none" stroke-width="1.2" d="M11.8 18.2 C12.4 20.6 12.8 22.4 12.6 23.8 M17.7 16.7 C18.2 19.2 18.0 21.6 17.2 23.6" />
+            <path fill="none" stroke-width="1.1" d="M22.8 19.6 C20.6 20.4 18.9 21.6 17.6 23.3" />
+            <path fill="none" stroke-width="0.95" d="M25.6 10.4 C26.6 11.4 27.1 12.8 26.8 14.0" />
+            <path fill="none" stroke-width="1.2" d="M7.0 30.5 Q13.0 29.6 18.7 30.3" />
+            <path fill="none" stroke-width="0.85" stroke-dasharray="1.6 1.5" d="M6.9 32.5 Q13.0 31.7 18.9 32.3" />
+            <path fill="none" stroke-width="0.95" d="M10.4 24.8 L10.8 28.4 M13.4 24.6 L13.5 28.4 M16.1 25.0 L15.9 28.4" />
           </g>
 
           <!-- Pose 6: Animated Left Page Turn — Classic Manicule Glove with INDEX Finger Pointing Left -->
@@ -7602,7 +7923,7 @@
       `;
       document.body.appendChild(el);
 
-      const INTERACTIVE_SEL = 'button:not(:disabled), a[href], label.ink-btn, [role="button"], .ink-btn:not(:disabled), [data-sample]:not(.hidden)';
+      const INTERACTIVE_SEL = 'button:not(:disabled), a[href], label.ink-btn, [role="button"], .ink-btn:not(:disabled), [data-sample]:not(.hidden), .cinema-load-anchor.cancelable';
       const NATIVE_SEL = 'input, textarea, select, [contenteditable="true"]';
       const PROXIMITY_PX = 22;
       const HOTSPOTS = {
@@ -7611,8 +7932,8 @@
         press: { x: 13, y: 4 },
         grab: { x: 16, y: 14 },
         lens: { x: 14, y: 13 },
-        "turn-right": { x: 30, y: 17 },
-        "turn-right-press": { x: 30, y: 17 },
+        "turn-right": { x: 29, y: 10 },
+        "turn-right-press": { x: 29, y: 10 },
         "turn-left": { x: 4, y: 15 },
         "turn-left-press": { x: 4, y: 15 },
         pinch: { x: 6, y: 15 },
@@ -7708,6 +8029,7 @@
       }
 
       function resolvePose(target) {
+        if (rmbLmbChord && isOverSelectableText(target)) return "pinch-drag";
         if (state.rightHold || state.midHold || state.modHold) return "lens";
         const isPanning = stripStage.classList.contains("panning") || pageStage.classList.contains("panning");
         if (isPanning) return "grab";
