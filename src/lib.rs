@@ -12,6 +12,7 @@
 //! - Multi-threaded Type 5 (lattice-form Gouraud) mesh rasterizer (`gouraud_mesh`).
 //!   Free-form, Coons and tensor-product meshes are drawn by `hayro`.
 
+mod clip_runs;
 pub mod error;
 mod form_cache;
 mod gouraud_mesh;
@@ -25,8 +26,11 @@ pub mod pdf_stream;
 pub mod pdf_thumb;
 pub mod ps_vm;
 pub mod raster;
+mod round_marks;
+pub(crate) mod settled;
 #[cfg(feature = "wasm")]
 pub mod wasm;
+mod winding;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;

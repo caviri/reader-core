@@ -712,9 +712,15 @@ fn find_dynamic_block_boundary(
 enum SliceBuf {
     /// Slice 0: 100% concrete bytes from byte 0.
     Concrete(Vec<u8>),
-    /// Slices 1..N: `0..=255` = literal byte, `256 + (back - 1)` = byte at
-    /// `prev_tail_window[len - back]` (`back in 1..=32768`, fits in `256..33024`).
-    Marked(Vec<u16>),
+    /// Slices 1..N: a short `marked` prefix (`0..=255` literal, `256 + (back - 1)`
+    /// back-reference into `prev_tail_window`), followed by `concrete` (`Vec<u8>`,
+    /// 1 byte/byte) as soon as a full 32 KiB window of concrete bytes has been
+    /// emitted (~40–60 KiB into the slice), halving memory footprint and avoiding
+    /// LUT resolution across 99.9% of every slice.
+    Split {
+        marked: Vec<u16>,
+        concrete: Vec<u8>,
+    },
 }
 
 struct ParallelSliceOut {
@@ -724,13 +730,136 @@ struct ParallelSliceOut {
     buf: SliceBuf,
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn decode_huffman_block_concrete(
+    br: &mut BitReader<'_>,
+    lit: &HuffTable<2048>,
+    dist: &HuffTable<512>,
+    out8: &mut Vec<u8>,
+    base_offset: u64,
+    max_total_bytes: u64,
+    total_decompressed: &AtomicU64,
+    budget_exceeded: &AtomicBool,
+    last_reported: &mut u64,
+) -> Option<()> {
+    let mut budget_tick = 0u32;
+    loop {
+        if br.bits_in < 48 {
+            br.refill();
+        }
+        let sym = if br.bits_in >= 48 {
+            let s = lit.decode_fast(br)?;
+            if s < 256 {
+                out8.push(s as u8);
+                budget_tick = budget_tick.wrapping_add(1);
+                if (budget_tick & 0x3FFF) == 0 {
+                    let bytes_now = base_offset + out8.len() as u64;
+                    let delta = bytes_now - *last_reported;
+                    if delta >= 512 * 1024 {
+                        *last_reported = bytes_now;
+                        let prev = total_decompressed.fetch_add(delta, Ordering::Relaxed);
+                        if prev.saturating_add(delta) > max_total_bytes {
+                            budget_exceeded.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                    }
+                    if budget_exceeded.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            s
+        } else {
+            let s = lit.decode(br)?;
+            if s < 256 {
+                out8.push(s as u8);
+                continue;
+            }
+            s
+        };
+        if sym == 256 {
+            return Some(());
+        } else if sym <= 285 {
+            let li = (sym - 257) as usize;
+            let le = u32::from(LEN_EXTRA[li]);
+            let extra_l = if le > 0 {
+                if br.bits_in >= le {
+                    br.read_bits_fast(le) as usize
+                } else {
+                    br.read_bits(le)? as usize
+                }
+            } else {
+                0
+            };
+            let length = usize::from(LEN_BASE[li]) + extra_l;
+            let dsym = if br.bits_in >= 28 {
+                dist.decode_fast(br)?
+            } else {
+                dist.decode(br)?
+            };
+            if dsym >= 30 {
+                return None;
+            }
+            let de = u32::from(DIST_EXTRA[dsym as usize]);
+            let extra_d = if de > 0 {
+                if br.bits_in >= de {
+                    br.read_bits_fast(de) as usize
+                } else {
+                    br.read_bits(de)? as usize
+                }
+            } else {
+                0
+            };
+            let distance = usize::from(DIST_BASE[dsym as usize]) + extra_d;
+            let cur = out8.len();
+            if distance > cur {
+                return None;
+            }
+            let src_start = cur - distance;
+            if distance == 1 {
+                let b = out8[src_start];
+                out8.resize(cur + length, b);
+            } else if distance >= length {
+                out8.extend_from_within(src_start..src_start + length);
+            } else {
+                out8.reserve(length);
+                for j in 0..length {
+                    let b = out8[src_start + j];
+                    out8.push(b);
+                }
+            }
+        } else {
+            return None;
+        }
+        budget_tick = budget_tick.wrapping_add(1);
+        if (budget_tick & 0x3FFF) == 0 {
+            let bytes_now = base_offset + out8.len() as u64;
+            let delta = bytes_now - *last_reported;
+            if delta >= 512 * 1024 {
+                *last_reported = bytes_now;
+                let prev = total_decompressed.fetch_add(delta, Ordering::Relaxed);
+                if prev.saturating_add(delta) > max_total_bytes {
+                    budget_exceeded.store(true, Ordering::Relaxed);
+                    return None;
+                }
+            }
+            if budget_exceeded.load(Ordering::Relaxed) {
+                return None;
+            }
+        }
+    }
+}
+
 /// Decode one slice `[start_bit .. stop_bit)` (or until `BFINAL=1` if
 /// `stop_bit == usize::MAX`).
 ///
 /// - Slice 0 decodes directly into `Vec<u8>` (`SliceBuf::Concrete`).
-/// - Slices `1..N` decode directly into `Vec<u16>` (`SliceBuf::Marked`), so
-///   every LZ77 copy (`distance <= cur`) is a single `extend_from_within`
-///   (`memcpy`) with zero per-byte marker branches or patch allocations!
+/// - Slices `1..N` decode into `Vec<u16>` only until 32 KiB of consecutive
+///   concrete bytes have been emitted (~40–60 KiB into the slice), then switch
+///   into `Vec<u8>` (`SliceBuf::Split`) for 1 byte/byte RSS and full speed.
+#[allow(clippy::too_many_arguments)]
 fn decode_slice(
     data: &[u8],
     start_bit: usize,
@@ -748,10 +877,9 @@ fn decode_slice(
     } else {
         (stop_bit.saturating_sub(start_bit)) >> 3
     };
-    // 4.5x pre-allocation matches typical ASCII/vector PDF Flate expansion
-    // (~3.8-4.2x) without triggering a late 2x `Vec` doubling reallocation!
     let est_out = (est_comp.saturating_mul(9) / 2).clamp(64 * 1024, 64 * 1024 * 1024);
 
+    let mut in_concrete = is_first;
     let mut out8: Vec<u8> = if is_first {
         Vec::with_capacity(est_out)
     } else {
@@ -760,8 +888,9 @@ fn decode_slice(
     let mut out16: Vec<u16> = if is_first {
         Vec::new()
     } else {
-        Vec::with_capacity(est_out)
+        Vec::with_capacity(64 * 1024)
     };
+    let mut last_unresolved: isize = -1;
 
     let mut last_reported: u64 = 0;
     let mut reached_bfinal = false;
@@ -779,8 +908,20 @@ fn decode_slice(
         !budget_exceeded.load(Ordering::Relaxed)
     };
 
+    let try_switch_concrete =
+        |in_concrete: &mut bool, out16: &mut Vec<u16>, out8: &mut Vec<u8>, last_unres: isize| {
+            if !*in_concrete && (out16.len() as isize) - last_unres > WINDOW_SIZE as isize {
+                let split_at = out16.len() - WINDOW_SIZE;
+                out8.reserve(est_out.max(WINDOW_SIZE + 4096));
+                out8.extend(out16[split_at..].iter().map(|&v| v as u8));
+                out16.truncate(split_at);
+                out16.shrink_to_fit();
+                *in_concrete = true;
+            }
+        };
+
     loop {
-        let cur_len = if is_first { out8.len() } else { out16.len() } as u64;
+        let cur_len = (out16.len() + out8.len()) as u64;
         if !check_budget(cur_len, &mut last_reported) {
             return None;
         }
@@ -804,13 +945,14 @@ fn decode_slice(
                     return None;
                 }
                 let bytes = br.read_aligned_bytes(len as usize)?;
-                if is_first {
+                if in_concrete {
                     out8.extend_from_slice(bytes);
                 } else {
                     out16.reserve(bytes.len());
                     for &b in bytes {
                         out16.push(u16::from(b));
                     }
+                    try_switch_concrete(&mut in_concrete, &mut out16, &mut out8, last_unresolved);
                 }
             }
             1 | 2 => {
@@ -824,100 +966,41 @@ fn decode_slice(
                     (&tables.lit, &tables.dist)
                 };
 
-                if is_first {
-                    let mut budget_tick = 0u32;
-                    loop {
-                        // Single refill covers up to 15 + 5 + 15 + 13 = 48 bits!
-                        if br.bits_in < 48 {
-                            br.refill();
-                        }
-                        let sym = if br.bits_in >= 48 {
-                            let s = lit.decode_fast(&mut br)?;
-                            if s < 256 {
-                                out8.push(s as u8);
-                                budget_tick = budget_tick.wrapping_add(1);
-                                if (budget_tick & 0x3FFF) == 0
-                                    && !check_budget(out8.len() as u64, &mut last_reported)
-                                {
-                                    return None;
-                                }
-                                continue;
-                            }
-                            s
-                        } else {
-                            let s = lit.decode(&mut br)?;
-                            if s < 256 {
-                                out8.push(s as u8);
-                                continue;
-                            }
-                            s
-                        };
-                        if sym == 256 {
-                            break;
-                        } else if sym <= 285 {
-                            let li = (sym - 257) as usize;
-                            let le = u32::from(LEN_EXTRA[li]);
-                            let extra_l = if le > 0 {
-                                if br.bits_in >= le {
-                                    br.read_bits_fast(le) as usize
-                                } else {
-                                    br.read_bits(le)? as usize
-                                }
-                            } else {
-                                0
-                            };
-                            let length = usize::from(LEN_BASE[li]) + extra_l;
-                            let dsym = if br.bits_in >= 28 {
-                                dist.decode_fast(&mut br)?
-                            } else {
-                                dist.decode(&mut br)?
-                            };
-                            if dsym >= 30 {
-                                return None;
-                            }
-                            let de = u32::from(DIST_EXTRA[dsym as usize]);
-                            let extra_d = if de > 0 {
-                                if br.bits_in >= de {
-                                    br.read_bits_fast(de) as usize
-                                } else {
-                                    br.read_bits(de)? as usize
-                                }
-                            } else {
-                                0
-                            };
-                            let distance = usize::from(DIST_BASE[dsym as usize]) + extra_d;
-                            let cur = out8.len();
-                            if distance > cur {
-                                return None;
-                            }
-                            let src_start = cur - distance;
-                            if distance == 1 {
-                                let b = out8[src_start];
-                                out8.resize(cur + length, b);
-                            } else if distance >= length {
-                                out8.extend_from_within(src_start..src_start + length);
-                            } else {
-                                out8.reserve(length);
-                                for j in 0..length {
-                                    let b = out8[src_start + j];
-                                    out8.push(b);
-                                }
-                            }
-                        } else {
-                            return None;
-                        }
-                        budget_tick = budget_tick.wrapping_add(1);
-                        if (budget_tick & 0x3FFF) == 0
-                            && !check_budget(out8.len() as u64, &mut last_reported)
-                        {
-                            return None;
-                        }
-                    }
+                if in_concrete {
+                    decode_huffman_block_concrete(
+                        &mut br,
+                        lit,
+                        dist,
+                        &mut out8,
+                        out16.len() as u64,
+                        max_total_bytes,
+                        total_decompressed,
+                        budget_exceeded,
+                        &mut last_reported,
+                    )?;
                 } else {
-                    // Slices 1..N: flat `Vec<u16>` hot loop — 99.98% of copies
-                    // use a single SIMD `extend_from_within` with zero marker checks!
                     let mut budget_tick = 0u32;
                     loop {
+                        if (out16.len() as isize) - last_unresolved > WINDOW_SIZE as isize {
+                            try_switch_concrete(
+                                &mut in_concrete,
+                                &mut out16,
+                                &mut out8,
+                                last_unresolved,
+                            );
+                            decode_huffman_block_concrete(
+                                &mut br,
+                                lit,
+                                dist,
+                                &mut out8,
+                                out16.len() as u64,
+                                max_total_bytes,
+                                total_decompressed,
+                                budget_exceeded,
+                                &mut last_reported,
+                            )?;
+                            break;
+                        }
                         if br.bits_in < 48 {
                             br.refill();
                         }
@@ -982,17 +1065,29 @@ fn decode_slice(
                                 if distance == 1 {
                                     let v = out16[src_start];
                                     out16.resize(cur + length, v);
+                                    if v >= 256 {
+                                        last_unresolved = (out16.len() - 1) as isize;
+                                    }
                                 } else if distance >= length {
                                     out16.extend_from_within(src_start..src_start + length);
+                                    if (src_start as isize) <= last_unresolved {
+                                        for idx in cur..cur + length {
+                                            if out16[idx] >= 256 {
+                                                last_unresolved = idx as isize;
+                                            }
+                                        }
+                                    }
                                 } else {
                                     out16.reserve(length);
                                     for j in 0..length {
                                         let v = out16[src_start + j];
                                         out16.push(v);
+                                        if v >= 256 {
+                                            last_unresolved = (out16.len() - 1) as isize;
+                                        }
                                     }
                                 }
                             } else {
-                                // Only reachable within the first 32 KiB of the slice!
                                 out16.reserve(length);
                                 for _ in 0..length {
                                     let p = out16.len();
@@ -1006,6 +1101,9 @@ fn decode_slice(
                                         out16[p - distance]
                                     };
                                     out16.push(v);
+                                    if v >= 256 {
+                                        last_unresolved = p as isize;
+                                    }
                                 }
                             }
                         } else {
@@ -1029,7 +1127,7 @@ fn decode_slice(
         }
     }
 
-    let final_len = if is_first { out8.len() } else { out16.len() } as u64;
+    let final_len = (out16.len() + out8.len()) as u64;
     let rem_delta = final_len.saturating_sub(last_reported);
     if rem_delta > 0 {
         let prev = total_decompressed.fetch_add(rem_delta, Ordering::Relaxed);
@@ -1046,34 +1144,30 @@ fn decode_slice(
         buf: if is_first {
             SliceBuf::Concrete(out8)
         } else {
-            SliceBuf::Marked(out16)
+            SliceBuf::Split {
+                marked: out16,
+                concrete: out8,
+            }
         },
     })
 }
 
-/// Opaque RAII handle keeping parallel inflate slice allocations alive so the
-/// caller can drop them concurrently with downstream rendering inside a
-/// `rayon::scope` (hiding `munmap` TLB shootdown latency deterministically).
-pub(crate) struct ParallelInflateGuard {
-    slices: Vec<ParallelSliceOut>,
-}
-
-impl ParallelInflateGuard {
-    pub(crate) fn drop_sequential(self) {
-        drop(self.slices);
-    }
-}
-
 /// Decompress a zlib-wrapped DEFLATE stream in parallel across CPU cores,
 /// invoking `on_chunk(&[u8]) -> Option<T>` on operator-aligned concrete chunks
-/// IN PARALLEL across all cores, and returning all chunk results in exact
-/// stream order alongside a [`ParallelInflateGuard`] for deferred parallel drop!
+/// IN PARALLEL across all cores, freeing all raw slice buffers in parallel
+/// before returning the ordered chunk results!
 ///
 /// Returns:
-/// - `Ok(Some((results, guard)))` on exact verified parallel decode
-/// - `Ok(None)` if the stream is unsuitable for parallel splitting (caller
-///   falls back to sequential `zlib-rs`)
+/// - `Ok(Some(results))` on exact verified parallel decode
+/// - `Ok(None)` if the stream is unsuitable for parallel splitting or if fewer
+///   than 2 Rayon threads are available (caller falls back to sequential decode)
 /// - `Err(())` if `max_total_bytes` was exceeded (Flate bomb)
+/// Maximum compressed bytes inflated concurrently in a single parallel wave.
+/// Larger streams run across multiple consecutive waves, freeing each wave's
+/// raw slice buffers in parallel before inflating the next wave so peak RSS
+/// stays bounded instead of scaling linearly with full-stream size.
+const MAX_WAVE_COMPRESSED: usize = 32 * 1024 * 1024;
+
 pub(crate) fn parallel_inflate_zlib_streaming<T, S, F>(
     zlib_bytes: &[u8],
     max_total_bytes: u64,
@@ -1082,13 +1176,41 @@ pub(crate) fn parallel_inflate_zlib_streaming<T, S, F>(
     any_bail: &AtomicBool,
     find_split: S,
     on_chunk: F,
-) -> Result<Option<(Vec<T>, ParallelInflateGuard)>, ()>
+) -> Result<Option<Vec<T>>, ()>
 where
     T: Send,
     S: Fn(&[u8]) -> Option<usize> + Sync,
     F: Fn(&[u8]) -> Option<T> + Sync,
 {
-    if zlib_bytes.len() < 8 * 1024 * 1024 {
+    parallel_inflate_zlib_streaming_waves(
+        zlib_bytes,
+        max_total_bytes,
+        MAX_WAVE_COMPRESSED,
+        total_decompressed,
+        budget_exceeded,
+        any_bail,
+        find_split,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_inflate_zlib_streaming_waves<T, S, F>(
+    zlib_bytes: &[u8],
+    max_total_bytes: u64,
+    max_wave_compressed: usize,
+    total_decompressed: &AtomicU64,
+    budget_exceeded: &AtomicBool,
+    any_bail: &AtomicBool,
+    find_split: S,
+    on_chunk: F,
+) -> Result<Option<Vec<T>>, ()>
+where
+    T: Send,
+    S: Fn(&[u8]) -> Option<usize> + Sync,
+    F: Fn(&[u8]) -> Option<T> + Sync,
+{
+    if rayon::current_num_threads() < 2 || zlib_bytes.len() < 8 * 1024 * 1024 {
         return Ok(None);
     }
     let cmf = zlib_bytes[0];
@@ -1103,15 +1225,19 @@ where
 
     let n_workers = rayon::current_num_threads()
         .min(28)
-        .min((deflate.len() / (3 * 1024 * 1024)).max(2));
+        .min((deflate.len() / (2 * 1024 * 1024)).max(2));
     if n_workers < 2 {
         return Ok(None);
     }
 
-    let step_bytes = deflate.len() / n_workers;
+    let n_waves = deflate.len().div_ceil(max_wave_compressed.max(1)).max(1);
+    let target_slices = (n_workers * n_waves)
+        .min((deflate.len() / (1024 * 1024)).max(2))
+        .max(2);
+    let step_bytes = deflate.len() / target_slices;
 
     // Step 1: Locate exact RFC 1951 dynamic block boundaries in parallel.
-    let found_bits: Vec<Option<usize>> = (1..n_workers)
+    let found_bits: Vec<Option<usize>> = (1..target_slices)
         .into_par_iter()
         .map(|k| {
             let start_bit = (k * step_bytes) * 8;
@@ -1121,7 +1247,7 @@ where
         })
         .collect();
 
-    let mut boundaries: Vec<usize> = Vec::with_capacity(n_workers);
+    let mut boundaries: Vec<usize> = Vec::with_capacity(target_slices);
     boundaries.push(0);
     for b in found_bits.into_iter().flatten() {
         if b > *boundaries.last().unwrap() + 64 * 1024 {
@@ -1132,349 +1258,414 @@ where
         return Ok(None);
     }
 
-    // Step 2: Inflate all slices completely in parallel across CPU cores!
-    let num_slices = boundaries.len();
-    let slices_opt: Vec<Option<ParallelSliceOut>> = (0..num_slices)
-        .into_par_iter()
-        .map(|idx| {
-            let start_bit = boundaries[idx];
-            let stop_bit = if idx + 1 < num_slices {
-                boundaries[idx + 1]
-            } else {
-                usize::MAX
-            };
-            let mut tables = InflateTables::new();
-            decode_slice(
-                deflate,
-                start_bit,
-                stop_bit,
-                idx == 0,
-                max_total_bytes,
-                total_decompressed,
-                budget_exceeded,
-                &mut tables,
-            )
-        })
-        .collect();
-
-    if budget_exceeded.load(Ordering::Relaxed) {
-        return Err(());
-    }
-
-    let mut slices: Vec<ParallelSliceOut> = Vec::with_capacity(num_slices);
-    for opt in slices_opt {
-        match opt {
-            Some(s) => slices.push(s),
-            None => return Ok(None),
+    let buf_len = |buf: &SliceBuf| -> usize {
+        match buf {
+            SliceBuf::Concrete(v8) => v8.len(),
+            SliceBuf::Split { marked, concrete } => marked.len() + concrete.len(),
         }
-    }
+    };
 
-    // Step 3: Verify exact bit continuity & propagate 32 KiB sliding windows (~0.3 ms!).
-    for k in 1..num_slices {
-        if slices[k - 1].end_bit != slices[k].start_bit {
-            return Ok(None);
+    let resolve_buf_range = |buf: &SliceBuf,
+                             lut: Option<&[u8; 65536]>,
+                             plen: usize,
+                             start: usize,
+                             end: usize,
+                             out: &mut Vec<u8>|
+     -> bool {
+        out.clear();
+        if start >= end {
+            return true;
         }
-    }
-    if !slices[num_slices - 1].reached_bfinal {
-        return Ok(None);
-    }
+        out.reserve(end - start);
+        match buf {
+            SliceBuf::Concrete(v8) => {
+                out.extend_from_slice(&v8[start..end]);
+                true
+            }
+            SliceBuf::Split { marked, concrete } => {
+                let mlen = marked.len();
+                if start < mlen {
+                    let m_end = end.min(mlen);
+                    let Some(lut) = lut else {
+                        return false;
+                    };
+                    let max_sym = (256 + plen.min(WINDOW_SIZE)) as u16;
+                    for &sym in &marked[start..m_end] {
+                        if sym >= max_sym {
+                            return false;
+                        }
+                        out.push(lut[sym as usize]);
+                    }
+                }
+                if end > mlen {
+                    let c_start = start.saturating_sub(mlen);
+                    let c_end = end - mlen;
+                    out.extend_from_slice(&concrete[c_start..c_end]);
+                }
+                true
+            }
+        }
+    };
 
-    let mut resolved_tails: Vec<Vec<u8>> = Vec::with_capacity(num_slices);
-    match &slices[0].buf {
-        SliceBuf::Concrete(v) => {
-            let start = v.len().saturating_sub(WINDOW_SIZE);
-            resolved_tails.push(v[start..].to_vec());
+    let total_slices = boundaries.len();
+    let wave_stride = n_workers.max(2);
+    let mut all_ordered: Vec<T> = Vec::new();
+    let mut prev_wave_tail: Vec<u8> = Vec::new();
+    let mut prev_wave_end_bit: usize = 0;
+    let mut prev_wave_tail_seam: Vec<u8> = Vec::new();
+
+    for wave_start in (0..total_slices).step_by(wave_stride) {
+        let wave_end = (wave_start + wave_stride).min(total_slices);
+        let wave_len = wave_end - wave_start;
+        let wave_is_first = wave_start == 0;
+        let wave_is_last = wave_end == total_slices;
+
+        // Step 2: Inflate all slices in this wave in parallel across CPU cores.
+        let slices_opt: Vec<Option<ParallelSliceOut>> = (wave_start..wave_end)
+            .into_par_iter()
+            .map(|idx| {
+                let start_bit = boundaries[idx];
+                let stop_bit = if idx + 1 < total_slices {
+                    boundaries[idx + 1]
+                } else {
+                    usize::MAX
+                };
+                let mut tables = InflateTables::new();
+                decode_slice(
+                    deflate,
+                    start_bit,
+                    stop_bit,
+                    idx == 0,
+                    max_total_bytes,
+                    total_decompressed,
+                    budget_exceeded,
+                    &mut tables,
+                )
+            })
+            .collect();
+
+        if budget_exceeded.load(Ordering::Relaxed) {
+            return Err(());
         }
-        SliceBuf::Marked(_) => return Ok(None),
-    }
-    for k in 1..num_slices {
-        let prev = &resolved_tails[k - 1];
-        let SliceBuf::Marked(v16) = &slices[k].buf else {
-            return Ok(None);
-        };
-        let tail_start = v16.len().saturating_sub(WINDOW_SIZE);
-        let tail_slice = &v16[tail_start..];
-        let need_prev = WINDOW_SIZE.saturating_sub(tail_slice.len()).min(prev.len());
-        let mut cur = Vec::with_capacity(need_prev + tail_slice.len());
-        if need_prev > 0 {
-            cur.extend_from_slice(&prev[prev.len() - need_prev..]);
-        }
-        for &sym in tail_slice {
-            if sym < 256 {
-                cur.push(sym as u8);
-            } else {
-                let back = (sym as usize - 256) + 1;
-                if back > prev.len() {
+
+        let mut slices: Vec<ParallelSliceOut> = Vec::with_capacity(wave_len);
+        for opt in slices_opt {
+            match opt {
+                Some(s) => slices.push(s),
+                None => {
+                    slices.into_par_iter().for_each(drop);
                     return Ok(None);
                 }
-                cur.push(prev[prev.len() - back]);
             }
         }
-        resolved_tails.push(cur);
-    }
 
-    // Build one branchless 64 KiB LUT per slice `k >= 1` (`lut[0..256] = 0..255`,
-    // `lut[256 + b] = prev[plen - 1 - b]`) so resolving 414M `u16` symbols uses
-    // `lut[sym as usize]` with ZERO branches and ZERO runtime bounds checks!
-    let mut slice_luts: Vec<Option<Box<[u8; 65536]>>> = Vec::with_capacity(num_slices);
-    slice_luts.push(None);
-    for k in 1..num_slices {
-        let prev = &resolved_tails[k - 1];
-        let plen = prev.len();
-        let mut lut: Box<[u8; 65536]> = vec![0u8; 65536].into_boxed_slice().try_into().unwrap();
-        for b in 0..256usize {
-            lut[b] = b as u8;
+        // Step 3: Verify exact bit continuity & propagate 32 KiB sliding windows.
+        if !wave_is_first && slices[0].start_bit != prev_wave_end_bit {
+            slices.into_par_iter().for_each(drop);
+            return Ok(None);
         }
-        for b in 0..plen {
-            lut[256 + b] = prev[plen - 1 - b];
-        }
-        slice_luts.push(Some(lut));
-    }
-
-    // Step 4 + 5 FUSED & FINE-GRAINED (zero 414 MB `Vec<u8>` materialisation
-    // AND zero coarse-slice stragglers!):
-    // 4a. In parallel across the `num_slices` slices (< 1 ms total!), resolve
-    //     ONLY the tiny <= 64 KiB head/tail seam windows and 16 KiB boundary
-    //     probes every 2 MiB to compute exact operator-aligned sub-chunk ranges.
-    // 4b. Run all ~200 fine-grained 2 MiB sub-chunks + seams across ALL CPU
-    //     cores, each thread reusing ONE thread-local L3-hot scratch buffer!
-    #[inline]
-    fn resolve_slice_into(v16: &[u16], lut: &[u8; 65536], max_sym: u16, dst: &mut Vec<u8>) -> bool {
-        dst.clear();
-        if max_sym == (256 + WINDOW_SIZE - 1) as u16 {
-            // Common case (`prev.len() == 32768`): every possible emitted symbol
-            // in `0..33024` is valid — pure branchless zero-bounds-check copy!
-            dst.extend(v16.iter().map(|&sym| lut[sym as usize]));
-            true
-        } else {
-            dst.reserve(v16.len());
-            for &sym in v16 {
-                if sym > max_sym {
-                    return false;
-                }
-                dst.push(lut[sym as usize]);
-            }
-            true
-        }
-    }
-
-    struct SlicePlan {
-        head_seam: Vec<u8>,
-        tail_seam: Vec<u8>,
-        ranges: Vec<(usize, usize)>,
-    }
-
-    const FUSED_CHUNK: usize = 2 * 1024 * 1024;
-    const PROBE_WIN: usize = 16 * 1024;
-    let resolve_ok = AtomicBool::new(true);
-
-    let plans_opt: Vec<Option<SlicePlan>> = slices
-        .par_iter()
-        .enumerate()
-        .map(|(k, slice)| {
-            let is_first = k == 0;
-            let is_last = k + 1 == num_slices;
-            match &slice.buf {
-                SliceBuf::Concrete(v8) => {
-                    let len = v8.len();
-                    let tail_start = if is_last {
-                        len
-                    } else {
-                        find_split(v8).unwrap_or(len)
-                    };
-                    let mut ranges = Vec::new();
-                    let mut cur = 0usize;
-                    while cur < tail_start {
-                        let next_target = (cur + FUSED_CHUNK).min(tail_start);
-                        let split = if next_target < tail_start {
-                            let w_start = next_target.saturating_sub(PROBE_WIN).max(cur);
-                            find_split(&v8[w_start..next_target])
-                                .filter(|&rel| w_start + rel > cur)
-                                .map(|rel| w_start + rel)
-                                .unwrap_or(next_target)
-                        } else {
-                            tail_start
-                        };
-                        if split > cur {
-                            ranges.push((cur, split));
-                        }
-                        cur = split;
-                    }
-                    let tail_seam = if is_last {
-                        Vec::new()
-                    } else {
-                        v8[tail_start..].to_vec()
-                    };
-                    Some(SlicePlan {
-                        head_seam: Vec::new(),
-                        tail_seam,
-                        ranges,
-                    })
-                }
-                SliceBuf::Marked(v16) => {
-                    let lut = slice_luts[k].as_deref().unwrap();
-                    let max_sym = (255 + resolved_tails[k - 1].len()) as u16;
-                    let len = v16.len();
-                    let mut probe_buf = Vec::with_capacity(64 * 1024);
-
-                    let (head_seam, head_end) = if is_first {
-                        (Vec::new(), 0usize)
-                    } else {
-                        let probe = len.min(64 * 1024);
-                        if !resolve_slice_into(&v16[..probe], lut, max_sym, &mut probe_buf) {
-                            resolve_ok.store(false, Ordering::Relaxed);
-                            return None;
-                        }
-                        let hs = find_split(&probe_buf).unwrap_or(0);
-                        (probe_buf[..hs].to_vec(), hs)
-                    };
-
-                    let (tail_seam, tail_start) = if is_last {
-                        (Vec::new(), len)
-                    } else {
-                        let p_start = len.saturating_sub(32 * 1024).max(head_end);
-                        if !resolve_slice_into(&v16[p_start..], lut, max_sym, &mut probe_buf) {
-                            resolve_ok.store(false, Ordering::Relaxed);
-                            return None;
-                        }
-                        let ts_rel = find_split(&probe_buf).unwrap_or(probe_buf.len());
-                        (probe_buf[ts_rel..].to_vec(), p_start + ts_rel)
-                    };
-
-                    let mut ranges = Vec::new();
-                    let mut cur = head_end;
-                    while cur < tail_start {
-                        let next_target = (cur + FUSED_CHUNK).min(tail_start);
-                        let split = if next_target < tail_start {
-                            let w_start = next_target.saturating_sub(PROBE_WIN).max(cur);
-                            if !resolve_slice_into(
-                                &v16[w_start..next_target],
-                                lut,
-                                max_sym,
-                                &mut probe_buf,
-                            ) {
-                                resolve_ok.store(false, Ordering::Relaxed);
-                                return None;
-                            }
-                            find_split(&probe_buf)
-                                .filter(|&rel| w_start + rel > cur)
-                                .map(|rel| w_start + rel)
-                                .unwrap_or(next_target)
-                        } else {
-                            tail_start
-                        };
-                        if split > cur {
-                            ranges.push((cur, split));
-                        }
-                        cur = split;
-                    }
-                    Some(SlicePlan {
-                        head_seam,
-                        tail_seam,
-                        ranges,
-                    })
-                }
-            }
-        })
-        .collect();
-
-    if !resolve_ok.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
-    let mut plans: Vec<SlicePlan> = Vec::with_capacity(num_slices);
-    for opt in plans_opt {
-        match opt {
-            Some(p) => plans.push(p),
-            None => return Ok(None),
-        }
-    }
-
-    let seam_bufs: Vec<Vec<u8>> = (0..num_slices - 1)
-        .map(|k| {
-            let a = &plans[k].tail_seam;
-            let b = &plans[k + 1].head_seam;
-            let mut s = Vec::with_capacity(a.len() + b.len());
-            s.extend_from_slice(a);
-            s.extend_from_slice(b);
-            s
-        })
-        .collect();
-
-    enum FineJob {
-        SliceRange(usize, usize, usize),
-        Seam(usize),
-    }
-    let mut jobs: Vec<FineJob> = Vec::with_capacity(plans.iter().map(|p| p.ranges.len() + 1).sum());
-    for (k, plan) in plans.iter().enumerate() {
-        for &(a, b) in &plan.ranges {
-            jobs.push(FineJob::SliceRange(k, a, b));
-        }
-        if k + 1 < num_slices && !seam_bufs[k].is_empty() {
-            jobs.push(FineJob::Seam(k));
-        }
-    }
-
-    thread_local! {
-        static RESOLVE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    let results_opt: Vec<Option<T>> = jobs
-        .par_iter()
-        .map(|job| {
-            if any_bail.load(Ordering::Relaxed) || !resolve_ok.load(Ordering::Relaxed) {
-                return None;
-            }
-            match *job {
-                FineJob::Seam(k) => {
-                    let r = on_chunk(&seam_bufs[k]);
-                    if r.is_none() {
-                        any_bail.store(true, Ordering::Relaxed);
-                    }
-                    r
-                }
-                FineJob::SliceRange(k, a, b) => match &slices[k].buf {
-                    SliceBuf::Concrete(v8) => {
-                        let r = on_chunk(&v8[a..b]);
-                        if r.is_none() {
-                            any_bail.store(true, Ordering::Relaxed);
-                        }
-                        r
-                    }
-                    SliceBuf::Marked(v16) => RESOLVE_SCRATCH.with(|cell| {
-                        let mut scratch = cell.borrow_mut();
-                        let lut = slice_luts[k].as_deref().unwrap();
-                        let max_sym = (255 + resolved_tails[k - 1].len()) as u16;
-                        if !resolve_slice_into(&v16[a..b], lut, max_sym, &mut scratch) {
-                            resolve_ok.store(false, Ordering::Relaxed);
-                            return None;
-                        }
-                        let r = on_chunk(&scratch);
-                        if r.is_none() {
-                            any_bail.store(true, Ordering::Relaxed);
-                        }
-                        r
-                    }),
-                },
-            }
-        })
-        .collect();
-
-    if !resolve_ok.load(Ordering::Relaxed) || any_bail.load(Ordering::Relaxed) {
-        slices.into_par_iter().for_each(drop);
-        return Ok(None);
-    }
-
-    let mut ordered = Vec::with_capacity(results_opt.len());
-    for opt in results_opt {
-        match opt {
-            Some(r) => ordered.push(r),
-            None => {
+        for k in 1..wave_len {
+            if slices[k - 1].end_bit != slices[k].start_bit {
                 slices.into_par_iter().for_each(drop);
                 return Ok(None);
             }
         }
+        if wave_is_last && !slices[wave_len - 1].reached_bfinal {
+            slices.into_par_iter().for_each(drop);
+            return Ok(None);
+        }
+
+        let mut resolved_tails: Vec<Vec<u8>> = Vec::with_capacity(wave_len);
+        for k in 0..wave_len {
+            if wave_is_first && k == 0 {
+                match &slices[0].buf {
+                    SliceBuf::Concrete(v) => {
+                        let start = v.len().saturating_sub(WINDOW_SIZE);
+                        resolved_tails.push(v[start..].to_vec());
+                    }
+                    SliceBuf::Split { .. } => {
+                        slices.into_par_iter().for_each(drop);
+                        return Ok(None);
+                    }
+                }
+                continue;
+            }
+            let prev: &[u8] = if k == 0 {
+                &prev_wave_tail
+            } else {
+                &resolved_tails[k - 1]
+            };
+            let SliceBuf::Split { marked, concrete } = &slices[k].buf else {
+                slices.into_par_iter().for_each(drop);
+                return Ok(None);
+            };
+            if concrete.len() >= WINDOW_SIZE {
+                resolved_tails.push(concrete[concrete.len() - WINDOW_SIZE..].to_vec());
+                continue;
+            }
+            let need_from_marked = WINDOW_SIZE - concrete.len();
+            let m_take = need_from_marked.min(marked.len());
+            let need_prev = (need_from_marked - m_take).min(prev.len());
+            let mut cur = Vec::with_capacity(need_prev + m_take + concrete.len());
+            if need_prev > 0 {
+                cur.extend_from_slice(&prev[prev.len() - need_prev..]);
+            }
+            for &sym in &marked[marked.len() - m_take..] {
+                if sym < 256 {
+                    cur.push(sym as u8);
+                } else {
+                    let back = (sym as usize - 256) + 1;
+                    if back > prev.len() {
+                        slices.into_par_iter().for_each(drop);
+                        return Ok(None);
+                    }
+                    cur.push(prev[prev.len() - back]);
+                }
+            }
+            cur.extend_from_slice(concrete);
+            resolved_tails.push(cur);
+        }
+
+        // Build 64 KiB branchless LUTs for any slice in this wave that may hold
+        // unresolved back-reference symbols.
+        let mut slice_luts: Vec<Option<Box<[u8; 65536]>>> = Vec::with_capacity(wave_len);
+        for k in 0..wave_len {
+            if wave_is_first && k == 0 {
+                slice_luts.push(None);
+                continue;
+            }
+            let prev: &[u8] = if k == 0 {
+                &prev_wave_tail
+            } else {
+                &resolved_tails[k - 1]
+            };
+            let plen = prev.len();
+            let mut lut: Box<[u8; 65536]> = vec![0u8; 65536].into_boxed_slice().try_into().unwrap();
+            for b in 0..256usize {
+                lut[b] = b as u8;
+            }
+            for back in 1..=WINDOW_SIZE.min(plen) {
+                lut[256 + (back - 1)] = prev[plen - back];
+            }
+            slice_luts.push(Some(lut));
+        }
+
+        // Step 4: Plan fine-grained 2 MiB operator-aligned jobs across this wave.
+        struct SlicePlan {
+            head_seam: Vec<u8>,
+            tail_seam: Vec<u8>,
+            ranges: Vec<(usize, usize)>,
+        }
+
+        const FUSED_CHUNK: usize = 2 * 1024 * 1024;
+        const PROBE_WIN: usize = 16 * 1024;
+        const SEAM_WIN: usize = 64 * 1024;
+        let resolve_ok = AtomicBool::new(true);
+
+        let plans_opt: Vec<Option<SlicePlan>> = slices
+            .par_iter()
+            .enumerate()
+            .map(|(k, slice)| {
+                let global_is_first = wave_is_first && k == 0;
+                let global_is_last = wave_is_last && k + 1 == wave_len;
+                let total_len = buf_len(&slice.buf);
+                let lut = slice_luts[k].as_deref();
+                let plen = if global_is_first {
+                    0
+                } else if k == 0 {
+                    prev_wave_tail.len()
+                } else {
+                    resolved_tails[k - 1].len()
+                };
+                let mut probe = Vec::with_capacity(SEAM_WIN);
+
+                let (head_seam, head_start) = if global_is_first {
+                    (Vec::new(), 0usize)
+                } else {
+                    let probe_end = total_len.min(SEAM_WIN);
+                    if !resolve_buf_range(&slice.buf, lut, plen, 0, probe_end, &mut probe) {
+                        resolve_ok.store(false, Ordering::Relaxed);
+                        return None;
+                    }
+                    let hs = match find_split(&probe) {
+                        Some(pos) => pos,
+                        None if global_is_last && probe_end == total_len => total_len,
+                        None => {
+                            resolve_ok.store(false, Ordering::Relaxed);
+                            return None;
+                        }
+                    };
+                    (probe[..hs].to_vec(), hs)
+                };
+
+                let (tail_seam, tail_start) = if global_is_last || head_start >= total_len {
+                    (Vec::new(), total_len)
+                } else {
+                    let p_start = total_len.saturating_sub(SEAM_WIN).max(head_start);
+                    if !resolve_buf_range(&slice.buf, lut, plen, p_start, total_len, &mut probe) {
+                        resolve_ok.store(false, Ordering::Relaxed);
+                        return None;
+                    }
+                    let Some(rel) = find_split(&probe) else {
+                        resolve_ok.store(false, Ordering::Relaxed);
+                        return None;
+                    };
+                    let ts = p_start + rel;
+                    (probe[rel..].to_vec(), ts)
+                };
+
+                let mut ranges = Vec::new();
+                let mut cur = head_start;
+                while cur < tail_start {
+                    let next_target = (cur + FUSED_CHUNK).min(tail_start);
+                    let split = if next_target < tail_start {
+                        let w_start = next_target.saturating_sub(PROBE_WIN).max(cur);
+                        if !resolve_buf_range(&slice.buf, lut, plen, w_start, next_target, &mut probe)
+                        {
+                            resolve_ok.store(false, Ordering::Relaxed);
+                            return None;
+                        }
+                        find_split(&probe)
+                            .filter(|&rel| w_start + rel > cur)
+                            .map(|rel| w_start + rel)
+                            .unwrap_or(next_target)
+                    } else {
+                        tail_start
+                    };
+                    if split > cur {
+                        ranges.push((cur, split));
+                    }
+                    cur = split;
+                }
+
+                Some(SlicePlan {
+                    head_seam,
+                    tail_seam,
+                    ranges,
+                })
+            })
+            .collect();
+
+        if !resolve_ok.load(Ordering::Relaxed) {
+            slices.into_par_iter().for_each(drop);
+            return Ok(None);
+        }
+        let mut plans: Vec<SlicePlan> = Vec::with_capacity(wave_len);
+        for opt in plans_opt {
+            match opt {
+                Some(p) => plans.push(p),
+                None => {
+                    slices.into_par_iter().for_each(drop);
+                    return Ok(None);
+                }
+            }
+        }
+
+        let inter_wave_seam: Vec<u8> = if !wave_is_first {
+            let mut s =
+                Vec::with_capacity(prev_wave_tail_seam.len() + plans[0].head_seam.len());
+            s.extend_from_slice(&prev_wave_tail_seam);
+            s.extend_from_slice(&plans[0].head_seam);
+            s
+        } else {
+            Vec::new()
+        };
+
+        let seam_bufs: Vec<Vec<u8>> = (0..wave_len.saturating_sub(1))
+            .map(|k| {
+                let a = &plans[k].tail_seam;
+                let b = &plans[k + 1].head_seam;
+                let mut s = Vec::with_capacity(a.len() + b.len());
+                s.extend_from_slice(a);
+                s.extend_from_slice(b);
+                s
+            })
+            .collect();
+
+        enum FineJob {
+            InterWaveSeam,
+            SliceRange(usize, usize, usize),
+            Seam(usize),
+        }
+        let mut jobs: Vec<FineJob> =
+            Vec::with_capacity(plans.iter().map(|p| p.ranges.len() + 1).sum::<usize>() + 1);
+        if !inter_wave_seam.is_empty() {
+            jobs.push(FineJob::InterWaveSeam);
+        }
+        for (k, plan) in plans.iter().enumerate() {
+            for &(a, b) in &plan.ranges {
+                jobs.push(FineJob::SliceRange(k, a, b));
+            }
+            if k + 1 < wave_len && !seam_bufs[k].is_empty() {
+                jobs.push(FineJob::Seam(k));
+            }
+        }
+
+        // Step 5: Execute all operator-aligned chunks in this wave in parallel.
+        let results_opt: Vec<Option<T>> = jobs
+            .par_iter()
+            .map_init(
+                || Vec::with_capacity(FUSED_CHUNK + PROBE_WIN),
+                |scratch, job| {
+                    if any_bail.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let r = match *job {
+                        FineJob::InterWaveSeam => on_chunk(&inter_wave_seam),
+                        FineJob::Seam(k) => on_chunk(&seam_bufs[k]),
+                        FineJob::SliceRange(k, a, b) => match &slices[k].buf {
+                            SliceBuf::Concrete(v8) => on_chunk(&v8[a..b]),
+                            SliceBuf::Split { marked, concrete } if a >= marked.len() => {
+                                let mlen = marked.len();
+                                on_chunk(&concrete[a - mlen..b - mlen])
+                            }
+                            buf => {
+                                let lut = slice_luts[k].as_deref();
+                                let plen = if wave_is_first && k == 0 {
+                                    0
+                                } else if k == 0 {
+                                    prev_wave_tail.len()
+                                } else {
+                                    resolved_tails[k - 1].len()
+                                };
+                                if !resolve_buf_range(buf, lut, plen, a, b, scratch) {
+                                    any_bail.store(true, Ordering::Relaxed);
+                                    return None;
+                                }
+                                on_chunk(scratch)
+                            }
+                        },
+                    };
+                    if r.is_none() {
+                        any_bail.store(true, Ordering::Relaxed);
+                    }
+                    r
+                },
+            )
+            .collect();
+
+        // Capture tiny wave-carry state (~32 KiB tail + ~100 B seam) and drop
+        // all raw inflated slice buffers of this wave in parallel BEFORE the
+        // next wave begins inflating!
+        prev_wave_end_bit = slices[wave_len - 1].end_bit;
+        prev_wave_tail = resolved_tails.pop().unwrap();
+        prev_wave_tail_seam = plans.pop().unwrap().tail_seam;
+        slices.into_par_iter().for_each(drop);
+
+        if any_bail.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+
+        all_ordered.reserve(results_opt.len());
+        for opt in results_opt {
+            match opt {
+                Some(r) => all_ordered.push(r),
+                None => return Ok(None),
+            }
+        }
     }
-    Ok(Some((ordered, ParallelInflateGuard { slices })))
+
+    Ok(Some(all_ordered))
 }
 
 #[cfg(test)]
@@ -1486,12 +1677,17 @@ mod tests {
 
     #[test]
     fn parallel_inflate_matches_zlib_byte_for_byte() {
-        // Generate ~18 MiB of realistic PDF-like ASCII content that compresses
+        if rayon::current_num_threads() < 2 {
+            return;
+        }
+        // Generate ~45 MiB of realistic PDF-like ASCII content that compresses
         // into ~9+ MiB with dozens of dynamic Huffman blocks and back-references.
         let mut original = Vec::with_capacity(50 * 1024 * 1024);
         let mut state: u64 = 0x1234_5678_9ABC_DEF0;
         for i in 0..800_000u32 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let x = (state >> 16) % 14400;
             let y = (state >> 32) % 14400;
             let r = ((state >> 48) & 0xFF) as f32 / 255.0;
@@ -1514,7 +1710,7 @@ mod tests {
         let total = AtomicU64::new(0);
         let budget = AtomicBool::new(false);
         let bail = AtomicBool::new(false);
-        let (chunks, guard) = parallel_inflate_zlib_streaming(
+        let chunks = parallel_inflate_zlib_streaming(
             &compressed,
             256 * 1024 * 1024,
             &total,
@@ -1525,10 +1721,30 @@ mod tests {
         )
         .expect("must not hit budget")
         .expect("must succeed via parallel path");
-        guard.drop_sequential();
 
         let reconstructed: Vec<u8> = chunks.into_iter().flatten().collect();
         assert_eq!(reconstructed.len(), original.len());
         assert_eq!(reconstructed, original);
+
+        // Also verify multi-wave bounded execution across inter-wave seams.
+        let total_w = AtomicU64::new(0);
+        let budget_w = AtomicBool::new(false);
+        let bail_w = AtomicBool::new(false);
+        let wave_chunks = parallel_inflate_zlib_streaming_waves(
+            &compressed,
+            256 * 1024 * 1024,
+            3 * 1024 * 1024,
+            &total_w,
+            &budget_w,
+            &bail_w,
+            |buf| buf.iter().rposition(|&b| b == b'\n').map(|p| p + 1),
+            |chunk| Some(chunk.to_vec()),
+        )
+        .expect("multi-wave must not hit budget")
+        .expect("multi-wave must succeed via parallel path");
+
+        let reconstructed_w: Vec<u8> = wave_chunks.into_iter().flatten().collect();
+        assert_eq!(reconstructed_w.len(), original.len());
+        assert_eq!(reconstructed_w, original);
     }
 }

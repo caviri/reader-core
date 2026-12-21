@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use flate2::read::ZlibDecoder;
 use hayro::hayro_syntax::content::ops::TypedInstruction;
 use hayro::hayro_syntax::content::TypedIter;
+use hayro::hayro_syntax::object::Name;
 use hayro::vello_cpu::kurbo::Affine;
 
 use crate::error::{ReaderError, Result};
@@ -101,6 +102,8 @@ pub struct StreamingPdf {
     xref: Vec<XRefSlot>,
     pages_root_id: u32,
     page_count: usize,
+    /// Initial visibility by original optional-content group number.
+    layer_visibility: HashMap<u32, bool>,
     objstm_cache: HashMap<u32, DecodedObjStm>,
     objstm_lru: VecDeque<u32>,
     last_located: Option<(usize, u32, RawObj, InheritedProps)>,
@@ -127,6 +130,7 @@ impl StreamingPdf {
             xref,
             pages_root_id: 0,
             page_count: 0,
+            layer_visibility: HashMap::new(),
             objstm_cache: HashMap::new(),
             objstm_lru: VecDeque::new(),
             last_located: None,
@@ -135,6 +139,7 @@ impl StreamingPdf {
         };
 
         let catalog = pdf.read_object(root_id)?;
+        pdf.read_layer_visibility(&catalog.body);
         let pages_ref = extract_dict_ref(&catalog.body, b"Pages")
             .ok_or_else(|| ReaderError::Pdf("catalog missing /Pages".into()))?;
         pdf.pages_root_id = pages_ref;
@@ -148,6 +153,42 @@ impl StreamingPdf {
         pdf.page_count = count as usize;
 
         Ok(pdf)
+    }
+
+    fn resolved_entry(&mut self, dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        let value = extract_dict_value_bytes(dict, key)?;
+        match parse_single_ref(&value) {
+            Some(id) => Some(self.read_object(id).ok()?.body),
+            None => Some(value),
+        }
+    }
+
+    /// Resolve only the default configuration. Following every resource in
+    /// the catalogue would pull other pages' groups into each extracted page.
+    fn read_layer_visibility(&mut self, catalog: &[u8]) {
+        let Some(props) = self.resolved_entry(catalog, b"OCProperties") else {
+            return;
+        };
+        let Some(defaults) = self.resolved_entry(&props, b"D") else {
+            return;
+        };
+        let base = self.resolved_entry(&defaults, b"BaseState");
+        let visible = base
+            .as_deref()
+            .and_then(|bytes| Name::new(bytes.trim_ascii().strip_prefix(b"/")?))
+            .as_deref()
+            != Some(b"OFF");
+        for (dict, key, on) in [
+            (&props, b"OCGs".as_slice(), visible),
+            (&defaults, b"ON", true),
+            (&defaults, b"OFF", false),
+        ] {
+            if let Some(array) = self.resolved_entry(dict, key) {
+                for id in find_all_refs(&array) {
+                    self.layer_visibility.insert(id, on);
+                }
+            }
+        }
     }
 
     pub fn page_count(&self) -> usize {
@@ -653,7 +694,6 @@ impl StreamingPdf {
         // `/Parent` stripped (will be set to `2 0 R`).
         let mut page_dict = strip_dict_key(&page_obj.body, b"Parent");
         let mut extra = Vec::new();
-        extra.extend_from_slice(b" /Parent 2 0 R");
         if extract_dict_value_bytes(&page_dict, b"MediaBox").is_none() {
             if let Some(mb) = &inherited.media_box {
                 extra.extend_from_slice(b" /MediaBox ");
@@ -702,9 +742,6 @@ impl StreamingPdf {
         let mut has_huge_image = false;
 
         for orig_ref in find_all_refs(&page_dict) {
-            if orig_ref == 2 || orig_ref == page_id {
-                continue;
-            }
             if !remap.contains_key(&orig_ref) {
                 remap.insert(orig_ref, next_id);
                 next_id += 1;
@@ -815,8 +852,11 @@ impl StreamingPdf {
             }
         }
 
-        // Remap references in `page_dict` (preserving `/Parent 2 0 R`!).
-        let remapped_page = remap_refs_preserving_parent(&page_dict, &remap);
+        // Introduce the synthetic parent only after remapping source IDs.
+        // The original object 2 can itself be a page resource.
+        let mut remapped_page = remap_refs(&page_dict, &remap);
+        inject_before_dict_end(&mut remapped_page, b" /Parent 2 0 R");
+        collected.sort_by_key(|(_, id, _, _, _)| *id);
 
         // Emit valid standalone PDF with objects 1..next_id.
         let mut out: Vec<u8> = Vec::with_capacity(32 * 1024);
@@ -826,7 +866,29 @@ impl StreamingPdf {
 
         // 1 0 obj: Catalog
         offsets[1] = out.len() as u64;
-        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R");
+        if !self.layer_visibility.is_empty() {
+            let mut groups = String::new();
+            let mut hidden = String::new();
+            for (source, target, ..) in &collected {
+                if let Some(&visible) = self.layer_visibility.get(source) {
+                    let reference = format!("{target} 0 R ");
+                    groups.push_str(&reference);
+                    if !visible {
+                        hidden.push_str(&reference);
+                    }
+                }
+            }
+            // Preserve membership dictionaries and their policies. The
+            // interpreter still evaluates them against these remapped groups.
+            if !hidden.is_empty() {
+                out.extend_from_slice(
+                    format!(" /OCProperties << /OCGs [{groups}] /D << /OFF [{hidden}] >> >>")
+                        .as_bytes(),
+                );
+            }
+        }
+        out.extend_from_slice(b" >>\nendobj\n");
 
         // 2 0 obj: Pages
         offsets[2] = out.len() as u64;
@@ -839,7 +901,6 @@ impl StreamingPdf {
         out.extend_from_slice(b"\nendobj\n");
 
         // 4..next_id: collected dependencies
-        collected.sort_by_key(|(_, id, _, _, _)| *id);
         for (_orig_id, new_id, body, stream_data, _) in collected {
             let remapped_body = remap_refs(&body, &remap);
             offsets[new_id as usize] = out.len() as u64;
@@ -1628,7 +1689,7 @@ fn find_top_level_dict_entry(dict: &[u8], key: &[u8]) -> Option<(usize, usize, u
         let name = &dict[name_start..i];
         let val_start = skip_ws(dict, i);
         let val_end = skip_pdf_value(dict, val_start);
-        if name == key {
+        if name == key || (name.contains(&b'#') && Name::new(name).as_deref() == Some(key)) {
             return Some((key_start, val_start, val_end));
         }
         i = val_end;
@@ -2231,12 +2292,4 @@ mod tests {
         // Black square [240..340] x [40..140] (PDF y=90 => top-down y=110): black (0, 0, 0)
         assert_eq!(px(290, 110), [0, 0, 0]);
     }
-}
-
-fn remap_refs_preserving_parent(buf: &[u8], remap: &HashMap<u32, u32>) -> Vec<u8> {
-    // Strip our freshly injected `/Parent 2 0 R`, remap all other refs, then re-add `/Parent 2 0 R`.
-    let without_parent = strip_dict_key(buf, b"Parent");
-    let mut remapped = remap_refs(&without_parent, remap);
-    inject_before_dict_end(&mut remapped, b" /Parent 2 0 R");
-    remapped
 }
