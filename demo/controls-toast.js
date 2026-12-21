@@ -398,6 +398,16 @@ function buildControlsCalloutSvg(mode = "static") {
   // Help / Close key trace
   const helpTrace = sketchCurve(833, 122, 858, 86, 884, 74, 173, 1.6);
 
+  // Sculpted SVG highlight shapes matching the dithered mouse (cx=246, cy=208, rx=63, ry=102, seam~192, wheel cx=246 cy=150)
+  const lmbPath = "M 244 108 C 216 108, 190 132, 185 186 C 204 191, 224 196, 244 197 L 244 176 C 236 173, 234 162, 234 150 C 234 138, 236 127, 244 124 Z";
+  const rmbPath = "M 248 108 C 276 108, 302 132, 307 186 C 288 191, 268 196, 248 197 L 248 176 C 256 173, 258 162, 258 150 C 258 138, 256 127, 248 124 Z";
+  const mmbPath = "M 246 127 C 252.5 127, 256 136, 256 150 C 256 164, 252.5 173, 246 173 C 239.5 173, 236 164, 236 150 C 236 136, 239.5 127, 246 127 Z";
+  const wheelUpPath = "M 239 122 Q 246 113, 253 122";
+  const wheelDownPath = "M 239 178 Q 246 187, 253 178";
+  // Hidden-in-plain-sight secret tilt corner tucked on the lower-right rim of the mouse silhouette
+  const secretCornerArc = sketchCurve(282, 294, 302, 286, 308, 264, 913, 0.9);
+  const secretCornerTick = sketchCurve(290, 282, 297, 279, 300, 270, 919, 0.6);
+
   return `
     <svg class="ct-svg-overlay" viewBox="0 0 960 390" role="img" aria-label="Mouse and Keyboard Controls Diagram">
       <defs>
@@ -408,6 +418,23 @@ function buildControlsCalloutSvg(mode = "static") {
       </defs>
 
       <g filter="url(#ct-ink-wobble)" stroke-linecap="round" stroke-linejoin="round" fill="none">
+        <!-- Live Mouse Button / Wheel Red Highlight Overlays -->
+        <g class="ct-mouse-highlights">
+          <path class="ct-mouse-part" data-mouse="lmb" d="${lmbPath}"/>
+          <path class="ct-mouse-part" data-mouse="rmb" d="${rmbPath}"/>
+          <path class="ct-mouse-part" data-mouse="mmb" d="${mmbPath}"/>
+          <path class="ct-mouse-part ct-mouse-wheel-dir" data-mouse="wheel-up" d="${wheelUpPath}"/>
+          <path class="ct-mouse-part ct-mouse-wheel-dir" data-mouse="wheel-down" d="${wheelDownPath}"/>
+        </g>
+
+        <!-- Hidden Corner Tilt-Mode Trigger on the Mouse Drawing -->
+        <g class="ct-tilt-secret" data-action="toggle-tilt" role="button" tabindex="0" aria-label="Toggle Phone Tilt Mode">
+          <circle cx="297" cy="281" r="20" fill="transparent" stroke="none"/>
+          <path class="ct-tilt-mark" d="${secretCornerArc}" stroke-width="1.6"/>
+          <path class="ct-tilt-mark" d="${secretCornerTick}" stroke-width="1.3"/>
+          <circle class="ct-tilt-dot" cx="297" cy="281" r="2.2"/>
+        </g>
+
         <path d="${kbChassis}" fill="none" stroke="var(--_ink)" stroke-width="1.8" opacity="0.72"/>
         ${drawnKeycapsSvg}
 
@@ -522,6 +549,13 @@ function ensureToastStyles() {
   opacity: 1;
   pointer-events: auto;
 }
+body:not(.on-cover) .ct-toast {
+  background: rgba(8, 8, 8, 0.22);
+  backdrop-filter: none;
+}
+body:not(.on-cover) .ct-toast.is-live-preview {
+  background: rgba(8, 8, 8, 0.05);
+}
 .ct-toast *, .ct-toast *::before, .ct-toast *::after { box-sizing: border-box; }
 
 .ct-card {
@@ -538,7 +572,7 @@ function ensureToastStyles() {
   background: var(--_bg);
   padding: 26px 32px 22px;
   transform: scale(0.96);
-  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease, background 150ms ease;
   clip-path: polygon(
     0.4% 1.2%, 24% 0.3%, 53% 0.9%, 81% 0.4%, 99.5% 1.3%,
     99.8% 36%, 99.3% 72%, 99.7% 98.6%,
@@ -546,6 +580,13 @@ function ensureToastStyles() {
     0.1% 63%, 0.6% 28%
   );
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.68);
+}
+body:not(.on-cover) .ct-card {
+  background: color-mix(in srgb, var(--_bg) 82%, transparent);
+}
+body:not(.on-cover) .ct-toast.is-live-preview .ct-card {
+  opacity: 0.66;
+  background: color-mix(in srgb, var(--_bg) 68%, transparent);
 }
 .ct-card::-webkit-scrollbar { width: 6px; }
 .ct-card::-webkit-scrollbar-track { background: transparent; }
@@ -661,6 +702,145 @@ function ensureToastStyles() {
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.06em;
+}
+
+/* Live Red Active States for Pressed Keys, Mouse Buttons & Combos */
+.ct-keycap {
+  transition: transform 70ms ease;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.ct-keycap.is-active {
+  transform: translateY(2px) scale(0.96);
+}
+.ct-keycap.is-active path:first-of-type {
+  stroke: var(--_accent);
+  stroke-width: 2.8;
+  fill: var(--_accent);
+  fill-opacity: 0.28;
+}
+.ct-keycap.is-active path:last-of-type {
+  fill: var(--_accent);
+  fill-opacity: 1;
+  stroke: #F5F1E6;
+}
+.ct-keycap.is-active .ct-key-legend {
+  fill: #F5F1E6;
+}
+.ct-mouse-part {
+  fill: var(--_accent);
+  fill-opacity: 0;
+  stroke: var(--_accent);
+  stroke-width: 2.2;
+  opacity: 0;
+  transition: opacity 75ms ease, fill-opacity 75ms ease;
+  pointer-events: none;
+}
+.ct-mouse-part.is-active {
+  opacity: 1;
+  fill-opacity: 0.78;
+}
+.ct-mouse-wheel-dir {
+  fill: none;
+  stroke-width: 2.8;
+}
+.ct-mouse-wheel-dir.is-active {
+  fill: none;
+  opacity: 1;
+}
+.ct-combo.is-active path {
+  stroke: var(--_accent);
+  stroke-width: 2.8;
+  opacity: 1;
+}
+.ct-combo.is-active .ct-lbl,
+.ct-combo.is-active .ct-sub {
+  fill: var(--_accent);
+}
+
+/* Hidden Corner Tilt-Mode Trigger inside Mouse Diagram & Mobile Touch Diagram */
+.ct-tilt-secret {
+  cursor: pointer;
+  outline: none;
+}
+.ct-tilt-secret .ct-tilt-mark {
+  stroke: var(--_ink);
+  opacity: 0.24;
+  transition: opacity 160ms ease, stroke 160ms ease;
+}
+.ct-tilt-secret .ct-tilt-dot {
+  fill: var(--_ink);
+  opacity: 0.28;
+  transition: opacity 160ms ease, fill 160ms ease, r 160ms ease;
+}
+.ct-tilt-secret:hover .ct-tilt-mark,
+.ct-tilt-secret:focus-visible .ct-tilt-mark {
+  opacity: 0.72;
+  stroke: var(--_accent);
+}
+.ct-tilt-secret:hover .ct-tilt-dot,
+.ct-tilt-secret:focus-visible .ct-tilt-dot {
+  opacity: 0.85;
+  fill: var(--_accent);
+}
+.ct-tilt-secret.is-on .ct-tilt-mark {
+  opacity: 1;
+  stroke: var(--_accent);
+}
+.ct-tilt-secret.is-on .ct-tilt-dot {
+  opacity: 1;
+  fill: var(--_accent);
+}
+
+.ct-tilt-whisper {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--_accent);
+  opacity: 0;
+  transition: opacity 180ms ease;
+  white-space: nowrap;
+}
+.ct-tilt-whisper.is-visible {
+  opacity: 1;
+}
+
+.ct-mobile-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 76px;
+}
+.ct-tilt-secret-btn {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--_ink);
+  opacity: 0.34;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  transition: opacity 160ms ease, color 160ms ease, transform 140ms ease;
+}
+.ct-tilt-secret-btn:hover,
+.ct-tilt-secret-btn:focus-visible {
+  opacity: 0.82;
+  color: var(--_accent);
+}
+.ct-tilt-secret-btn.is-on {
+  opacity: 1;
+  color: var(--_accent);
+}
+.ct-tilt-secret-btn svg {
+  width: 22px;
+  height: 22px;
+  display: block;
 }
 
 /* Compact Touch / Phone Strip visible on desktop below mouse+keyboard diagram */
@@ -923,7 +1103,8 @@ function mountControlsTutorialToast(opts = {}) {
       <div class="ct-head">
         <div class="ct-title-group">
           <span class="ct-kicker">CONTROLS MANUAL</span>
-          <span class="ct-hint">PRESS ? ANYTIME</span>
+          <span class="ct-hint">TRY INPUTS LIVE &middot; PRESS ? ANYTIME</span>
+          <span class="ct-tilt-whisper" aria-live="polite"></span>
         </div>
         <button type="button" class="ct-dismiss" data-action="dismiss">GOT IT<span class="ct-dismiss-esc"> [ESC]</span></button>
       </div>
@@ -941,7 +1122,16 @@ function mountControlsTutorialToast(opts = {}) {
       </div>
 
       <div class="ct-mobile-body">
-        <canvas class="ct-mobile-canvas" width="220" height="76" aria-hidden="true"></canvas>
+        <div class="ct-mobile-canvas-wrap">
+          <canvas class="ct-mobile-canvas" width="220" height="76" aria-hidden="true"></canvas>
+          <button type="button" class="ct-tilt-secret-btn" data-action="toggle-tilt" aria-label="Toggle Phone Tilt Mode" title="Tilt Mode">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M5,20 C13,20 19,14 20,5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              <path d="M11,18 C15,16 17,13 18,9" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+              <circle cx="17" cy="17" r="2.1" fill="currentColor"/>
+            </svg>
+          </button>
+        </div>
         <div class="ct-mobile-section-lbl">TOUCH / PHONE GESTURES</div>
         <div class="ct-mobile-list">
           ${TOUCH_GESTURES.map(
@@ -964,6 +1154,135 @@ function mountControlsTutorialToast(opts = {}) {
   const desktopCanvas = root.querySelector("canvas.ct-canvas");
   const mobileCanvas = root.querySelector("canvas.ct-mobile-canvas");
   const dismissBtn = root.querySelector('button[data-action="dismiss"]');
+  const tiltWhisper = root.querySelector(".ct-tilt-whisper");
+  const tiltTriggers = Array.from(root.querySelectorAll('[data-action="toggle-tilt"]'));
+
+  const keycapEls = new Map();
+  root.querySelectorAll(".ct-keycap[data-key]").forEach((el) => {
+    keycapEls.set(el.getAttribute("data-key"), el);
+  });
+  const mousePartEls = new Map();
+  root.querySelectorAll(".ct-mouse-part[data-mouse]").forEach((el) => {
+    mousePartEls.set(el.getAttribute("data-mouse"), el);
+  });
+  const comboEls = new Map();
+  root.querySelectorAll(".ct-combo[data-combo]").forEach((el) => {
+    comboEls.set(el.getAttribute("data-combo"), el);
+  });
+
+  const activeKeys = new Set();
+  const activeMouse = new Set();
+  const pulseTimers = new Map();
+  let livePreviewTimer = 0;
+  let tiltWhisperTimer = 0;
+  let backdropDown = null;
+
+  const syncTiltIndicators = (enabled, msg = "") => {
+    for (const el of tiltTriggers) {
+      el.classList.toggle("is-on", Boolean(enabled));
+      el.setAttribute("aria-pressed", enabled ? "true" : "false");
+    }
+    if (!tiltWhisper) return;
+    clearTimeout(tiltWhisperTimer);
+    if (msg) {
+      tiltWhisper.textContent = msg;
+      tiltWhisper.classList.add("is-visible");
+      tiltWhisperTimer = window.setTimeout(() => {
+        if (opts.getTiltEnabled?.()) {
+          tiltWhisper.textContent = "TILT: ON";
+          tiltWhisper.classList.add("is-visible");
+        } else {
+          tiltWhisper.classList.remove("is-visible");
+        }
+      }, 2200);
+    } else if (enabled) {
+      tiltWhisper.textContent = "TILT: ON";
+      tiltWhisper.classList.add("is-visible");
+    } else {
+      tiltWhisper.classList.remove("is-visible");
+    }
+  };
+
+  const syncActiveVisuals = () => {
+    for (const [k, el] of keycapEls) {
+      el.classList.toggle("is-active", activeKeys.has(k));
+    }
+    for (const [m, el] of mousePartEls) {
+      el.classList.toggle("is-active", activeMouse.has(m));
+    }
+    const rmb = activeMouse.has("rmb");
+    const lmb = activeMouse.has("lmb");
+    const mmb = activeMouse.has("mmb");
+    const wheel = activeMouse.has("wheel-up") || activeMouse.has("wheel-down");
+    const ctrl = activeKeys.has("CTRL");
+    const stepKey = activeKeys.has("+") || activeKeys.has("\u2212") || activeKeys.has("0");
+    const slideKey = activeKeys.has("SPACE") || activeKeys.has("\u2190") || activeKeys.has("\u2192");
+    const modeKey = activeKeys.has("G") || activeKeys.has("P") || activeKeys.has("T") || activeKeys.has("N") || activeKeys.has("L") || activeKeys.has("S");
+    const helpKey = activeKeys.has("?") || activeKeys.has("ESC");
+
+    comboEls.get("rmb-zoom")?.classList.toggle("is-active", mmb || rmb || (ctrl && wheel));
+    comboEls.get("ctrl-zoom")?.classList.toggle("is-active", stepKey || (ctrl && !wheel));
+    comboEls.get("page-open")?.classList.toggle("is-active", lmb);
+    comboEls.get("left-pan")?.classList.toggle("is-active", lmb);
+    comboEls.get("wheel-glide")?.classList.toggle("is-active", wheel && !rmb && !ctrl);
+    comboEls.get("slide-nav")?.classList.toggle("is-active", slideKey);
+    comboEls.get("mode-keys")?.classList.toggle("is-active", modeKey);
+    comboEls.get("help-key")?.classList.toggle("is-active", helpKey);
+
+    const anyInput = activeKeys.size > 0 || activeMouse.size > 0;
+    if (anyInput) {
+      clearTimeout(livePreviewTimer);
+      root.classList.add("is-live-preview");
+    } else {
+      clearTimeout(livePreviewTimer);
+      livePreviewTimer = window.setTimeout(() => {
+        root.classList.remove("is-live-preview");
+      }, 420);
+    }
+  };
+
+  const clearAllLiveHighlights = () => {
+    activeKeys.clear();
+    activeMouse.clear();
+    for (const t of pulseTimers.values()) clearTimeout(t);
+    pulseTimers.clear();
+    clearTimeout(livePreviewTimer);
+    root.classList.remove("is-live-preview");
+    for (const el of keycapEls.values()) el.classList.remove("is-active");
+    for (const el of mousePartEls.values()) el.classList.remove("is-active");
+    for (const el of comboEls.values()) el.classList.remove("is-active");
+  };
+
+  const pulseInput = (set, token, ms = 260) => {
+    set.add(token);
+    syncActiveVisuals();
+    const prev = pulseTimers.get(token);
+    if (prev) clearTimeout(prev);
+    pulseTimers.set(
+      token,
+      window.setTimeout(() => {
+        pulseTimers.delete(token);
+        set.delete(token);
+        syncActiveVisuals();
+      }, ms)
+    );
+  };
+
+  const mapKeyToCap = (ev) => {
+    const k = ev.key;
+    if (k === "Escape") return "ESC";
+    if (k === "+" || k === "=" || ev.code === "NumpadAdd") return "+";
+    if (k === "-" || k === "_" || ev.code === "NumpadSubtract") return "\u2212";
+    if (k === "0" || ev.code === "Numpad0") return "0";
+    if (k === "?") return "?";
+    if (k === "Control" || k === "Meta") return "CTRL";
+    if (k === " ") return "SPACE";
+    if (k === "ArrowLeft" || k === "PageUp") return "\u2190";
+    if (k === "ArrowRight" || k === "PageDown") return "\u2192";
+    const up = k.length === 1 ? k.toUpperCase() : "";
+    if (keycapEls.has(up)) return up;
+    return null;
+  };
 
   const paintAll = () => {
     if (desktopCanvas) paintBitmapToCanvas(desktopCanvas, desktopBitmap, 480, 195);
@@ -1004,6 +1323,8 @@ function mountControlsTutorialToast(opts = {}) {
     if (destroyed) return;
     isOpen = true;
     paintAll();
+    clearAllLiveHighlights();
+    syncTiltIndicators(Boolean(opts.getTiltEnabled?.()));
     root.classList.add("is-open");
     root.setAttribute("aria-hidden", "false");
     fab?.classList.add("is-hidden");
@@ -1016,6 +1337,7 @@ function mountControlsTutorialToast(opts = {}) {
     if (destroyed) return;
     isOpen = false;
     persistDismissed();
+    clearAllLiveHighlights();
     root.classList.remove("is-open");
     root.setAttribute("aria-hidden", "true");
     fab?.classList.remove("is-hidden");
@@ -1026,10 +1348,48 @@ function mountControlsTutorialToast(opts = {}) {
   };
 
   const onDismissClick = () => hide();
+  const onRootPointerDown = (ev) => {
+    if (!isOpen) return;
+    if (ev.button === 0 && ev.target === root) {
+      backdropDown = { x: ev.clientX, y: ev.clientY, moved: false };
+    } else {
+      backdropDown = null;
+    }
+  };
+  const onRootPointerMove = (ev) => {
+    if (backdropDown && Math.hypot(ev.clientX - backdropDown.x, ev.clientY - backdropDown.y) >= 6) {
+      backdropDown.moved = true;
+    }
+  };
   const onBackdropClick = (ev) => {
-    if (ev.target === root && isOpen) hide();
+    if (ev.target === root && isOpen) {
+      const wasDrag = backdropDown?.moved;
+      backdropDown = null;
+      if (!wasDrag) hide();
+    }
   };
   const onTriggerClick = () => toggle();
+  const onTiltTrigger = async (ev) => {
+    ev.stopPropagation();
+    ev.preventDefault();
+    if (typeof opts.onToggleTilt !== "function") return;
+    try {
+      const res = await opts.onToggleTilt();
+      if (typeof res === "object" && res !== null) {
+        syncTiltIndicators(Boolean(res.enabled), res.message || (res.enabled ? "TILT MODE: ON" : "TILT MODE: OFF"));
+      } else {
+        const enabled = Boolean(res);
+        syncTiltIndicators(enabled, enabled ? "TILT MODE: ON" : "TILT MODE: OFF");
+      }
+    } catch {
+      syncTiltIndicators(false, "TILT: DENIED");
+    }
+  };
+  const onTiltKeyDown = (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      void onTiltTrigger(ev);
+    }
+  };
   const onKeyDown = (ev) => {
     if (destroyed) return;
     if (ev.key === "Escape" && isOpen) {
@@ -1040,14 +1400,75 @@ function mountControlsTutorialToast(opts = {}) {
     if (ev.key === "?" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isEditableTarget(ev.target)) {
       ev.preventDefault();
       toggle();
+      return;
     }
+    if (!isOpen || isEditableTarget(ev.target)) return;
+    const cap = mapKeyToCap(ev);
+    if (ev.ctrlKey || ev.metaKey) activeKeys.add("CTRL");
+    if (cap) activeKeys.add(cap);
+    if (cap || ev.ctrlKey || ev.metaKey) syncActiveVisuals();
+  };
+  const onKeyUp = (ev) => {
+    if (destroyed || !isOpen) return;
+    const cap = mapKeyToCap(ev);
+    if (cap) activeKeys.delete(cap);
+    if (!ev.ctrlKey && !ev.metaKey) activeKeys.delete("CTRL");
+    syncActiveVisuals();
+  };
+  const onLivePointerDown = (ev) => {
+    if (destroyed || !isOpen) return;
+    if (ev.target instanceof Element && ev.target.closest('[data-action="dismiss"], [data-action="toggle-tilt"]')) {
+      return;
+    }
+    if (ev.button === 0) activeMouse.add("lmb");
+    else if (ev.button === 1) activeMouse.add("mmb");
+    else if (ev.button === 2) activeMouse.add("rmb");
+    syncActiveVisuals();
+  };
+  const onLivePointerUp = (ev) => {
+    if (destroyed || !isOpen) return;
+    if (ev.button === 0) activeMouse.delete("lmb");
+    else if (ev.button === 1) activeMouse.delete("mmb");
+    else if (ev.button === 2) activeMouse.delete("rmb");
+    if (typeof ev.buttons === "number") {
+      if ((ev.buttons & 1) === 0) activeMouse.delete("lmb");
+      if ((ev.buttons & 4) === 0) activeMouse.delete("mmb");
+      if ((ev.buttons & 2) === 0) activeMouse.delete("rmb");
+    }
+    syncActiveVisuals();
+  };
+  const onLiveWheel = (ev) => {
+    if (destroyed || !isOpen) return;
+    if (ev.ctrlKey || ev.metaKey) activeKeys.add("CTRL");
+    if (ev.deltaY < 0 || (ev.deltaY === 0 && ev.deltaX < 0)) {
+      pulseInput(activeMouse, "wheel-up", 280);
+    } else if (ev.deltaY > 0 || ev.deltaX > 0) {
+      pulseInput(activeMouse, "wheel-down", 280);
+    }
+  };
+  const onWindowBlur = () => {
+    if (isOpen) clearAllLiveHighlights();
   };
 
   dismissBtn?.addEventListener("click", onDismissClick);
+  root.addEventListener("pointerdown", onRootPointerDown);
+  root.addEventListener("pointermove", onRootPointerMove, { passive: true });
   root.addEventListener("click", onBackdropClick);
+  for (const el of tiltTriggers) {
+    el.addEventListener("click", onTiltTrigger);
+    el.addEventListener("keydown", onTiltKeyDown);
+  }
   fab?.addEventListener("click", onTriggerClick);
   opts.triggerButton?.addEventListener("click", onTriggerClick);
-  if (typeof window !== "undefined") window.addEventListener("keydown", onKeyDown);
+  if (typeof window !== "undefined") {
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("pointerdown", onLivePointerDown);
+    window.addEventListener("pointerup", onLivePointerUp);
+    window.addEventListener("mouseup", onLivePointerUp);
+    window.addEventListener("wheel", onLiveWheel, { passive: true });
+    window.addEventListener("blur", onWindowBlur);
+  }
 
   let themeObs = null;
   if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
@@ -1074,15 +1495,33 @@ function mountControlsTutorialToast(opts = {}) {
     showOnce,
     hide,
     toggle,
+    isOpen: () => isOpen,
+    syncTiltIndicators,
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
+      clearAllLiveHighlights();
+      clearTimeout(tiltWhisperTimer);
       if (autoTimer && typeof window !== "undefined") window.clearTimeout(autoTimer);
       dismissBtn?.removeEventListener("click", onDismissClick);
+      root.removeEventListener("pointerdown", onRootPointerDown);
+      root.removeEventListener("pointermove", onRootPointerMove);
       root.removeEventListener("click", onBackdropClick);
+      for (const el of tiltTriggers) {
+        el.removeEventListener("click", onTiltTrigger);
+        el.removeEventListener("keydown", onTiltKeyDown);
+      }
       fab?.removeEventListener("click", onTriggerClick);
       opts.triggerButton?.removeEventListener("click", onTriggerClick);
-      if (typeof window !== "undefined") window.removeEventListener("keydown", onKeyDown);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("keyup", onKeyUp);
+        window.removeEventListener("pointerdown", onLivePointerDown);
+        window.removeEventListener("pointerup", onLivePointerUp);
+        window.removeEventListener("mouseup", onLivePointerUp);
+        window.removeEventListener("wheel", onLiveWheel);
+        window.removeEventListener("blur", onWindowBlur);
+      }
       themeObs?.disconnect();
       root.remove();
       fab?.remove();
