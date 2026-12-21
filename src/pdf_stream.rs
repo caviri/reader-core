@@ -106,6 +106,25 @@ pub struct StreamingPdf {
     last_located: Option<(usize, u32, RawObj, InheritedProps)>,
     length_depth: u32,
     last_path: Option<RenderPath>,
+    layers: Option<LayerDefaults>,
+}
+
+/// Which optional-content groups a document shows before anybody has
+/// touched its layers: the default configuration of the catalogue's
+/// `/OCProperties` (ISO 32000-1, 8.11.4.3).
+///
+/// A page is drawn from a document of its own, made for it, with a
+/// catalogue of its own. Without this that catalogue says nothing about
+/// layers, every group counts as on, and a layer the file keeps hidden — an
+/// alternative rendering laid over the page, say — is drawn on top of it.
+#[derive(Clone, Default)]
+struct LayerDefaults {
+    /// `/BaseState`, as written; absent means on.
+    base_state: Option<Vec<u8>>,
+    /// Every group the document declares.
+    groups: Vec<u32>,
+    on: Vec<u32>,
+    off: Vec<u32>,
 }
 
 impl StreamingPdf {
@@ -132,9 +151,11 @@ impl StreamingPdf {
             last_located: None,
             length_depth: 0,
             last_path: None,
+            layers: None,
         };
 
         let catalog = pdf.read_object(root_id)?;
+        pdf.layers = pdf.read_layer_defaults(&catalog.body);
         let pages_ref = extract_dict_ref(&catalog.body, b"Pages")
             .ok_or_else(|| ReaderError::Pdf("catalog missing /Pages".into()))?;
         pdf.pages_root_id = pages_ref;
@@ -152,6 +173,60 @@ impl StreamingPdf {
 
     pub fn page_count(&self) -> usize {
         self.page_count
+    }
+
+    /// The value of `key` in `dict`, read through a reference if it is one.
+    fn dict_value_resolved(&mut self, dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        let value = extract_dict_value_bytes(dict, key)?;
+        match parse_single_ref(&value) {
+            Some(id) => self.read_object(id).ok().map(|obj| obj.body),
+            None => Some(value),
+        }
+    }
+
+    fn read_layer_defaults(&mut self, catalog: &[u8]) -> Option<LayerDefaults> {
+        let properties = self.dict_value_resolved(catalog, b"OCProperties")?;
+        let config = self.dict_value_resolved(&properties, b"D")?;
+        let groups_of = |this: &mut Self, dict: &[u8], key: &[u8]| {
+            this.dict_value_resolved(dict, key)
+                .map(|array| find_all_refs(&array))
+                .unwrap_or_default()
+        };
+        Some(LayerDefaults {
+            base_state: extract_dict_name(&config, b"BaseState"),
+            groups: groups_of(self, &properties, b"OCGs"),
+            on: groups_of(self, &config, b"ON"),
+            off: groups_of(self, &config, b"OFF"),
+        })
+    }
+
+    /// The catalogue of a one-page document whose objects are those in
+    /// `remap`: the layer defaults again, for the groups that page uses.
+    fn single_page_catalog(&self, remap: &HashMap<u32, u32>) -> Vec<u8> {
+        let mut out = b"<< /Type /Catalog /Pages 2 0 R".to_vec();
+        if let Some(layers) = &self.layers {
+            let list = |ids: &[u32]| {
+                ids.iter()
+                    .filter_map(|id| remap.get(id))
+                    .map(|new| format!("{new} 0 R"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let groups = list(&layers.groups);
+            if !groups.is_empty() {
+                out.extend_from_slice(format!(" /OCProperties << /OCGs [{groups}] /D <<").as_bytes());
+                if let Some(state) = &layers.base_state {
+                    out.extend_from_slice(b" /BaseState /");
+                    out.extend_from_slice(state);
+                }
+                out.extend_from_slice(
+                    format!(" /ON [{}] /OFF [{}] >> >>", list(&layers.on), list(&layers.off))
+                        .as_bytes(),
+                );
+            }
+        }
+        out.extend_from_slice(b" >>");
+        out
     }
 
     /// Return `(width_pt, height_pt)` of 0-based `index` (accounting for `/Rotate`).
@@ -826,7 +901,9 @@ impl StreamingPdf {
 
         // 1 0 obj: Catalog
         offsets[1] = out.len() as u64;
-        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        out.extend_from_slice(b"1 0 obj\n");
+        out.extend_from_slice(&self.single_page_catalog(&remap));
+        out.extend_from_slice(b"\nendobj\n");
 
         // 2 0 obj: Pages
         offsets[2] = out.len() as u64;
@@ -2192,6 +2269,103 @@ mod tests {
         let text = String::from_utf8(pdf).unwrap();
         let huge = text.replacen("xref\n0 4\n", "xref\n0 99999999999\n", 1);
         assert!(open_bytes("huge_count", huge.as_bytes()).is_err());
+    }
+
+    /// A document of the given objects, numbered from 1, the first its
+    /// catalogue.
+    fn pdf_of(objects: &[String]) -> Vec<u8> {
+        let mut out: Vec<u8> = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref_off = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    /// A page with a blue left half on one layer and a red right half on
+    /// another, and the catalogue entry that says which are shown.
+    fn two_layers(oc_properties: &str, extra: &[&str]) -> Vec<u8> {
+        let content = "/OC /Blue BDC 0 0 1 rg 0 0 50 100 re f EMC \
+                       /OC /Red BDC 1 0 0 rg 50 0 50 100 re f EMC";
+        let mut objects = vec![
+            format!("<< /Type /Catalog /Pages 2 0 R /OCProperties {oc_properties} >>"),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+             /Resources << /Properties << /Blue 5 0 R /Red 6 0 R >> >> >>"
+                .to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /OCG /Name (Blue) >>".to_string(),
+            "<< /Type /OCG /Name (Red) >>".to_string(),
+        ];
+        objects.extend(extra.iter().map(|s| s.to_string()));
+        pdf_of(&objects)
+    }
+
+    fn left_and_right(name: &str, pdf: &[u8]) -> ([u8; 3], [u8; 3]) {
+        let tmp = std::env::temp_dir().join(format!(
+            "reader_core_stream_{name}_{}.pdf",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, pdf).unwrap();
+        let raster = StreamingPdf::open(&tmp).and_then(|mut doc| doc.render_fit(0, 100));
+        let _ = std::fs::remove_file(&tmp);
+        let raster = raster.unwrap();
+        let px = |x: u32| -> [u8; 3] {
+            let off = ((50 * raster.width + x) * 4) as usize;
+            [raster.rgba[off], raster.rgba[off + 1], raster.rgba[off + 2]]
+        };
+        (px(25), px(75))
+    }
+
+    #[test]
+    fn a_layer_the_document_keeps_off_stays_off_when_a_page_is_drawn_alone() {
+        let pdf = two_layers("<< /OCGs [5 0 R 6 0 R] /D << /OFF [6 0 R] >> >>", &[]);
+        assert_eq!(
+            left_and_right("layer_off", &pdf),
+            ([0, 0, 255], [255, 255, 255])
+        );
+    }
+
+    #[test]
+    fn layers_off_unless_listed_are_read_through_references() {
+        // The configuration, and the list of what is on, each in an object
+        // of its own.
+        let pdf = two_layers(
+            "7 0 R",
+            &[
+                "<< /OCGs [5 0 R 6 0 R] /D 8 0 R >>",
+                "<< /BaseState /OFF /ON 9 0 R >>",
+                "[6 0 R]",
+            ],
+        );
+        assert_eq!(
+            left_and_right("layer_base_off", &pdf),
+            ([255, 255, 255], [255, 0, 0])
+        );
+    }
+
+    #[test]
+    fn a_document_that_says_nothing_about_layers_shows_them_all() {
+        let pdf = two_layers("<< /OCGs [5 0 R 6 0 R] /D << >> >>", &[]);
+        assert_eq!(
+            left_and_right("layer_default", &pdf),
+            ([0, 0, 255], [255, 0, 0])
+        );
     }
 
     #[test]
