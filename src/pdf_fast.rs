@@ -34,6 +34,8 @@ mod canvas;
 mod graphics;
 mod input;
 mod labels;
+#[cfg(not(target_arch = "wasm32"))]
+mod parallel_stream;
 mod path;
 
 use std::collections::{HashMap, HashSet};
@@ -92,6 +94,7 @@ where
 use crate::error::{ReaderError, Result};
 use crate::ps_vm::CompiledPsFn;
 use crate::raster::Raster;
+use crate::settled::SettledContext;
 
 /// Threshold (segments in a single filled path) above which we switch to the
 /// winding mask rasteriser.
@@ -137,7 +140,7 @@ pub struct FastPersistentState {
     form_raster_cache: HashMap<FormCacheKey, FormCacheEntry>,
     safe_res_ptrs: HashSet<usize>,
     safe_xobj_ptrs: HashSet<usize>,
-    reusable_ctx: Option<(u16, u16, RenderContext, hayro::vello_cpu::Resources)>,
+    reusable_ctx: Option<(u16, u16, SettledContext, hayro::vello_cpu::Resources)>,
     /// Resource dictionaries already inspected by
     /// [`resources_need_general_renderer`], and what it found.
     general_res: HashMap<usize, bool>,
@@ -399,6 +402,22 @@ impl FastPdf {
         let sy = height as f64 / f64::from(hpt).max(f64::MIN_POSITIVE);
         let base_transform = page_to_device_affine(page, sx, sy);
 
+        // Fast multi-core parallel Flate inflate + chunk parsing for very large
+        // Flate `/Contents` streams (`>= 8 MiB` compressed) when Rayon has at
+        // least 2 workers. Single-threaded callers (`RAYON_NUM_THREADS=1`) and
+        // wasm32 skip straight to the sequential streaming reader below.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(raster) = parallel_stream::try_render_massive_flate_pipelined(
+            page,
+            self.pdf.xref(),
+            base_transform,
+            width,
+            height,
+        )? {
+            session.persistent.last_path = Some(RenderPath::MassiveFlate);
+            return Ok(raster);
+        }
+
         // Try the bounded reader before page_stream() can collect a large
         // expansion. Its refusal is transactional, including late refusals.
         let input = input::Input::large(page);
@@ -477,7 +496,7 @@ impl FastPdf {
                             vsettings.num_threads = avail.saturating_sub(1).clamp(1, 12) as u16;
                         }
                         (
-                            RenderContext::new_with(w_u16, h_u16, vsettings),
+                            SettledContext::new(w_u16, h_u16, vsettings),
                             hayro::vello_cpu::Resources::new(),
                         )
                     }
@@ -1135,7 +1154,7 @@ fn interpret_page_with_form_cache<'a, 'c>(
                                                     vsettings.num_threads = 0;
                                                     let empty_deep = HashMap::new();
                                                     let mut sub_dev = DeepPatternDevice {
-                                                        ctx: RenderContext::new_with(
+                                                        ctx: SettledContext::new(
                                                             bw as u16,
                                                             bh as u16,
                                                             vsettings,
@@ -1674,8 +1693,21 @@ pub fn has_deep_page_tree(data: &[u8], max_nodes: usize) -> bool {
 /// Budget for a page's collected contents, including /Contents arrays.
 /// The bounded reader can process larger expansions incrementally.
 const MAX_SAFE_CONTENT_STREAM_BYTES: u64 = 600 * 1024 * 1024;
+/// Minimum decompressed size (256 MiB) before the expansion-ratio guard engages
+/// against Flate bombs. Real high-density PDFs typically compress 5–60×,
+/// whereas Flate bombs expand ~500–1032×.
+const BOMB_RATIO_MIN_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SAFE_DEFLATE_RATIO: u64 = 128;
 /// Conservative upper bound on bytes produced per DEFLATE input byte.
 const FLATE_EXPANSION_BOUND: u64 = 1033;
+
+#[inline]
+pub(super) fn effective_flate_stream_limit(compressed_len: usize, max_bytes: u64) -> u64 {
+    let ratio_cap = (compressed_len as u64)
+        .saturating_mul(MAX_SAFE_DEFLATE_RATIO)
+        .max(BOMB_RATIO_MIN_BYTES);
+    max_bytes.min(ratio_cap)
+}
 
 /// Maximum pixel count allowed for an in-memory `/Image` XObject before
 /// `hayro::render` attempts to allocate a multi-GiB image buffer.
@@ -1704,12 +1736,18 @@ fn check_stream_budget(stream: &Stream<'_>, limit: u64, exact: bool) -> Result<u
     let raw = stream.raw_data();
     let raw_len = raw.len() as u64;
     let too_large = || ReaderError::Pdf("page content exceeds safe decompressed size limit".into());
+    let is_flate = stream_uses_flate(stream.dict());
+    let eff_limit = if is_flate {
+        effective_flate_stream_limit(raw.len(), limit)
+    } else {
+        limit
+    };
     // A standalone stream this small cannot exceed the limit even at
     // DEFLATE's worst expansion ratio. Arrays need the actual total.
-    if !exact && raw_len.saturating_mul(FLATE_EXPANSION_BOUND) <= limit {
+    if !exact && raw_len.saturating_mul(FLATE_EXPANSION_BOUND) <= eff_limit {
         return Ok(raw_len);
     }
-    if !stream_uses_flate(stream.dict()) {
+    if !is_flate {
         return (raw_len <= limit).then_some(raw_len).ok_or_else(too_large);
     }
     use std::io::Read;
@@ -1721,7 +1759,7 @@ fn check_stream_budget(stream: &Stream<'_>, limit: u64, exact: bool) -> Result<u
             break;
         }
         total += n as u64;
-        if total > limit {
+        if total > eff_limit {
             return Err(too_large());
         }
     }
@@ -2771,7 +2809,7 @@ fn to_peniko_blend(bm: BlendMode) -> PenikoBlendMode {
 /// tiling patterns with `f64` 4×4 supersampled LOD strictly inside each
 /// painted path's geometry and active clip region.
 struct DeepPatternDevice<'d> {
-    ctx: RenderContext,
+    ctx: SettledContext,
     width: u32,
     height: u32,
     base_transform: Affine,
@@ -2789,7 +2827,7 @@ impl<'d> DeepPatternDevice<'d> {
         base_transform: Affine,
         deep_patterns: &'d HashMap<u128, DeepTilingEntry>,
     ) -> Self {
-        let mut ctx = RenderContext::new_with(width, height, VelloSettings::default());
+        let mut ctx = SettledContext::new(width, height, VelloSettings::default());
         ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 255, 255, 255)));
         ctx.fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
         Self {
@@ -2806,7 +2844,7 @@ impl<'d> DeepPatternDevice<'d> {
     }
 
     fn from_reusable(
-        mut ctx: RenderContext,
+        mut ctx: SettledContext,
         width: u16,
         height: u16,
         base_transform: Affine,
@@ -2833,7 +2871,7 @@ impl<'d> DeepPatternDevice<'d> {
         mut res: hayro::vello_cpu::Resources,
         render: bool,
     ) -> (
-        RenderContext,
+        SettledContext,
         HashMap<u128, Rc<BezPath>>,
         hayro::vello_cpu::Resources,
         Option<Raster>,
@@ -2986,7 +3024,7 @@ impl<'d> DeepPatternDevice<'d> {
                         let cell_xform = Affine::scale_non_uniform(xs, ys)
                             * Affine::translate((-t.bbox.x0, -t.bbox.y0));
                         let mut sub = DeepPatternDevice {
-                            ctx: RenderContext::new_with(pw, ph, VelloSettings::default()),
+                            ctx: SettledContext::new(pw, ph, VelloSettings::default()),
                             width: pw as u32,
                             height: ph as u32,
                             base_transform: cell_xform,
@@ -4187,7 +4225,7 @@ fn try_render_fast_vector(
     let w_u16 = u16::try_from(width).map_err(|_| ReaderError::Other("width > u16".into()))?;
     let h_u16 = u16::try_from(height).map_err(|_| ReaderError::Other("height > u16".into()))?;
 
-    let mut ctx = RenderContext::new_with(w_u16, h_u16, VelloSettings::default());
+    let mut ctx = SettledContext::new(w_u16, h_u16, VelloSettings::default());
     // Opaque white page background (or transparent if a shading fills beneath).
     ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 255, 255, 255)));
     ctx.fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));

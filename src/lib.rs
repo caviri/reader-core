@@ -16,6 +16,8 @@ mod clip_runs;
 pub mod error;
 mod form_cache;
 mod gouraud_mesh;
+#[cfg(not(target_arch = "wasm32"))]
+mod parallel_deflate;
 pub(crate) mod pdf;
 #[allow(dead_code)]
 pub mod pdf_fast;
@@ -25,6 +27,7 @@ pub mod pdf_thumb;
 pub mod ps_vm;
 pub mod raster;
 mod round_marks;
+pub(crate) mod settled;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 mod winding;

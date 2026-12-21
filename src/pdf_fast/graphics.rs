@@ -336,11 +336,57 @@ impl<'p, 'a> Renderer<'p, 'a> {
             }
             (b"M", &[limit]) if limit >= 1. => style.miter_limit = limit,
             (b"d", &[phase]) if object.is_some_and(|a| a.starts_with(b"[")) => {
-                let mut iter = TypedIter::new(raw);
-                let TypedInstruction::DashPattern(dash) = iter.next()? else {
-                    return None;
+                let arr_bytes = object?;
+                // Fast inline numeric array parser for simple `[a b ...]` dash
+                // patterns; falls back to `TypedIter` if comments or non-simple
+                // tokens appear inside the array.
+                let pattern = if let Some(inner) =
+                    arr_bytes.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"]"))
+                {
+                    let mut fast = Vec::new();
+                    let mut pos = 0usize;
+                    let mut ok = true;
+                    while pos < inner.len() {
+                        while pos < inner.len()
+                            && matches!(inner[pos], b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0c)
+                        {
+                            pos += 1;
+                        }
+                        if pos >= inner.len() {
+                            break;
+                        }
+                        if fast.len() > 256 {
+                            ok = false;
+                            break;
+                        }
+                        let Some(v) = scan_parse_f64(inner, &mut pos) else {
+                            ok = false;
+                            break;
+                        };
+                        if pos < inner.len()
+                            && !matches!(inner[pos], b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0c)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        fast.push(v);
+                    }
+                    if ok {
+                        fast
+                    } else {
+                        let mut iter = TypedIter::new(raw);
+                        let TypedInstruction::DashPattern(dash) = iter.next()? else {
+                            return None;
+                        };
+                        dash.0.iter::<f64>().take(257).collect()
+                    }
+                } else {
+                    let mut iter = TypedIter::new(raw);
+                    let TypedInstruction::DashPattern(dash) = iter.next()? else {
+                        return None;
+                    };
+                    dash.0.iter::<f64>().take(257).collect()
                 };
-                let pattern: Vec<_> = dash.0.iter::<f64>().take(257).collect();
                 let period: f64 = pattern.iter().sum();
                 if pattern.len() > 256
                     || pattern.iter().any(|&v| v < 0.)

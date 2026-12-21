@@ -586,6 +586,7 @@ const LOW_BITS: u32 = 13;
 const LOW_BUCKETS: usize = 1 << LOW_BITS;
 
 struct Scratch {
+    row_edges: Vec<Edge>,
     crossings: Vec<u32>,
     spare: Vec<u32>,
     low: Vec<u32>,
@@ -596,6 +597,7 @@ struct Scratch {
 impl Scratch {
     fn new(peak: usize, width: usize) -> Self {
         Self {
+            row_edges: Vec::with_capacity(peak),
             crossings: Vec::with_capacity(peak),
             spare: Vec::with_capacity(peak),
             low: vec![0; LOW_BUCKETS],
@@ -703,12 +705,26 @@ impl Scratch {
     }
 
     fn sample_bands(&mut self, sweep: &Sweep, y: usize, even_odd: bool, right: u32) {
-        for band in sweep.rows[y].knots.windows(2) {
+        let knots = &sweep.rows[y].knots;
+        if knots.len() < 2 {
+            return;
+        }
+        let row_top = knots[0];
+        let row_bot = *knots.last().unwrap();
+        // Hoist the per-row edge filter once instead of re-traversing the
+        // segment tree for every sub-band in `knots.windows(2)`.
+        self.row_edges.clear();
+        for &e in sweep.candidates(y) {
+            if e.top < row_bot && e.bottom() > row_top {
+                self.row_edges.push(e);
+            }
+        }
+        for band in knots.windows(2) {
             let (lo, hi) = (band[0], band[1]);
             let mid = lo + (hi - lo) / 2;
             let sample = f64::from(lo + hi) * 0.5;
             self.crossings.clear();
-            for &e in sweep.candidates(y) {
+            for &e in &self.row_edges {
                 if e.top <= mid && mid < e.bottom() {
                     let x = (e.x(sample) + 0.5) as u32;
                     if x < right {

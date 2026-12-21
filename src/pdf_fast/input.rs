@@ -13,7 +13,10 @@ use hayro::hayro_syntax::object::dict::keys;
 use hayro::hayro_syntax::object::{Name, Object, Stream};
 use hayro::hayro_syntax::page::Page;
 
-use super::{FLATE_EXPANSION_BOUND, MASSIVE_STREAM_BYTES, MAX_SAFE_CONTENT_STREAM_BYTES};
+use super::{
+    effective_flate_stream_limit, FLATE_EXPANSION_BOUND, MASSIVE_STREAM_BYTES,
+    MAX_SAFE_CONTENT_STREAM_BYTES,
+};
 use crate::{ReaderError, Result};
 
 const WINDOW: usize = 256 * 1024;
@@ -122,9 +125,11 @@ impl<'a> Input<'a> {
         // compressed file a multi-gigabyte expansion budget.
         // This is a work allowance, never an allocation size. The sequential
         // WebAssembly decoder has the same fixed-size window as native.
-        let limit = size
-            .saturating_mul(64)
-            .clamp(MAX_SAFE_CONTENT_STREAM_BYTES, 2 << 30);
+        let limit = if parts.iter().any(|p| p.flate) {
+            effective_flate_stream_limit(size.min(usize::MAX as u64) as usize, 2 << 30)
+        } else {
+            size.max(MAX_SAFE_CONTENT_STREAM_BYTES).min(2 << 30)
+        };
         Some(Self { parts, limit })
     }
 

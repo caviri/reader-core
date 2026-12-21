@@ -49,6 +49,7 @@ use hayro::vello_cpu::{PaintType, Pixmap, RenderContext, RenderSettings as Vello
 use rayon::prelude::*;
 
 use crate::error::Result;
+use crate::settled::SettledContext;
 use crate::pdf_fast::{
     affine_from_pdf_array, cmyk_to_rgb, count_form_nodes, device_components_to_rgb,
     is_device_color_space, max_scale_factor, parse_ps_shading, render_shadings_into,
@@ -854,7 +855,7 @@ fn bake_leaf_form<'a>(
     let base = form_bbox_to_tex_affine(bbox, tw, th);
 
     let mut out = vec![[0.0f32; 4]; w * h];
-    let mut ctx = RenderContext::new_with(tw as u16, th as u16, VelloSettings::default());
+    let mut ctx = SettledContext::new(tw as u16, th as u16, VelloSettings::default());
     let mut has_vello_draws = false;
 
     #[derive(Clone)]
@@ -1149,7 +1150,7 @@ fn bake_leaf_form<'a>(
                 // Flush any prior vector draws into `out` first so Z-order is exact.
                 if has_vello_draws {
                     flush_vello_into_premul(&mut ctx, tw as u16, th as u16, &mut out);
-                    ctx = RenderContext::new_with(tw as u16, th as u16, VelloSettings::default());
+                    ctx = SettledContext::new(tw as u16, th as u16, VelloSettings::default());
                     has_vello_draws = false;
                 }
                 let mut sh_rgba: Option<Vec<u8>> = None;
@@ -1168,7 +1169,7 @@ fn bake_leaf_form<'a>(
                     // Rasterise active clip stack (if any) into an anti-aliased alpha mask.
                     let clip_alpha: Option<Vec<u8>> = if !st.clips.is_empty() {
                         let mut mctx =
-                            RenderContext::new_with(tw as u16, th as u16, VelloSettings::default());
+                            SettledContext::new(tw as u16, th as u16, VelloSettings::default());
                         for (cp, cr) in &st.clips {
                             mctx.set_transform(Affine::IDENTITY);
                             mctx.set_fill_rule(*cr);
@@ -1918,7 +1919,7 @@ fn blank_heavy_do_ops(stream: &[u8], heavy_names: &HashSet<Vec<u8>>) -> Vec<u8> 
 /// Transparent-background `hayro_interpret::Device` for rendering page text
 /// and light vector overlays on top of baked Form XObject textures.
 struct OverlayDevice {
-    ctx: RenderContext,
+    ctx: SettledContext,
     width: u16,
     height: u16,
     outline_cache: HashMap<u128, Rc<BezPath>>,
@@ -1930,7 +1931,7 @@ struct OverlayDevice {
 impl OverlayDevice {
     fn new(width: u16, height: u16) -> Self {
         Self {
-            ctx: RenderContext::new_with(width, height, VelloSettings::default()),
+            ctx: SettledContext::new(width, height, VelloSettings::default()),
             width,
             height,
             outline_cache: HashMap::new(),

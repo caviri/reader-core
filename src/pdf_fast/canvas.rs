@@ -15,13 +15,14 @@ use hayro::vello_cpu::kurbo::{
     Affine, BezPath, Cap, Circle, Join, PathEl, Point, Rect, Shape, Stroke,
 };
 use hayro::vello_cpu::peniko::Fill;
-use hayro::vello_cpu::{Mask, PaintType, Pixmap, RenderContext, RenderSettings, Resources};
+use hayro::vello_cpu::{Mask, PaintType, Pixmap, RenderSettings, Resources};
 
 use super::labels::Metric;
 use super::path::{Path, STROKE_ELEMENTS};
-use super::{max_scale_factor, paint_fill, paint_stroke, GState};
+use super::{for_each_chunk_mut, max_scale_factor, paint_fill, paint_stroke, GState};
 use crate::raster::Raster;
 use crate::round_marks::RoundMarks;
+use crate::settled::SettledContext;
 
 const BATCH_ELEMENTS: usize = 512 * 1024;
 pub(super) const CLIP_RUN: usize = 32;
@@ -33,7 +34,8 @@ struct Outline {
 }
 
 pub(super) struct Canvas {
-    ctx: RenderContext,
+    ctx: SettledContext,
+    multi_threaded: bool,
     pixels: Option<Pixmap>,
     clips: Vec<(BezPath, Fill)>,
     // Only the prefix below applied is on Vello's clip stack. The suffix
@@ -99,16 +101,32 @@ fn covers_page(path: &BezPath, ctm: Affine, bounds: Rect) -> bool {
 
 impl Canvas {
     pub(super) fn new(width: u16, height: u16) -> Self {
-        // composite_to_pixmap_at_offset is a single-dispatcher API.
-        let settings = RenderSettings {
-            num_threads: 0,
-            ..RenderSettings::default()
+        let mut settings = RenderSettings::default();
+        #[cfg(target_arch = "wasm32")]
+        let multi_threaded = {
+            settings.num_threads = 0;
+            false
         };
-        let mut ctx = RenderContext::new_with(width, height, settings);
+        #[cfg(not(target_arch = "wasm32"))]
+        let multi_threaded = {
+            let pixels = u64::from(width) * u64::from(height);
+            if pixels >= 200_000 && rayon::current_num_threads() >= 2 {
+                let avail = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1);
+                settings.num_threads = avail.saturating_sub(1).clamp(1, 12) as u16;
+                settings.num_threads > 0
+            } else {
+                settings.num_threads = 0;
+                false
+            }
+        };
+        let mut ctx = SettledContext::new(width, height, settings);
         ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 255, 255, 255)));
         ctx.fill_rect(&Rect::new(0., 0., width.into(), height.into()));
         Self {
             ctx,
+            multi_threaded,
             pixels: None,
             clips: Vec::new(),
             applied: 0,
@@ -147,8 +165,36 @@ impl Canvas {
         self.ctx.flush();
         let mut resources = Resources::new();
         if let Some(pixels) = self.pixels.as_mut() {
-            self.ctx
-                .composite_to_pixmap_at_offset(&resources, pixels, 0, 0);
+            if !self.multi_threaded {
+                self.ctx
+                    .composite_to_pixmap_at_offset(&resources, pixels, 0, 0);
+            } else {
+                let w = self.ctx.width();
+                let h = self.ctx.height();
+                let mut layer = Pixmap::new(w, h);
+                self.ctx.render_to_pixmap(&mut resources, &mut layer);
+                let src = layer.data_as_u8_slice();
+                let dst = pixels.data_as_u8_slice_mut();
+                let row_bytes = usize::from(w) * 4;
+                for_each_chunk_mut(dst, row_bytes, |y, drow| {
+                    let srow = &src[y * row_bytes..(y + 1) * row_bytes];
+                    for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                        let sa = sp[3];
+                        if sa == 0 {
+                            continue;
+                        }
+                        if sa == 255 {
+                            dp.copy_from_slice(sp);
+                        } else {
+                            let inv = 255 - u16::from(sa);
+                            dp[0] = sp[0].saturating_add(((u16::from(dp[0]) * inv + 127) / 255) as u8);
+                            dp[1] = sp[1].saturating_add(((u16::from(dp[1]) * inv + 127) / 255) as u8);
+                            dp[2] = sp[2].saturating_add(((u16::from(dp[2]) * inv + 127) / 255) as u8);
+                            dp[3] = sp[3].saturating_add(((u16::from(dp[3]) * inv + 127) / 255) as u8);
+                        }
+                    }
+                });
+            }
         } else {
             let mut pixels = Pixmap::new(self.ctx.width(), self.ctx.height());
             self.ctx.render_to_pixmap(&mut resources, &mut pixels);
