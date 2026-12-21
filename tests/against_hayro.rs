@@ -464,10 +464,133 @@ fn dense_and_short_streams_agree_on_strokes_and_graphics_state() {
         assert_near(image.at((151., 60.), SQUARE), WHITE, "clip");
         assert_near(image.at((170., 165.), SQUARE), GREEN, "restored state");
     }
-    // The cap rules are independent of the reference rasterizer's handling
-    // of degenerate paths.
-    assert_near(dense.at((70., 120.), SQUARE), RED, "round cap");
-    assert_near(dense.at((110., 120.), SQUARE), WHITE, "square cap");
+    for image in [&plain, &dense] {
+        assert_near(image.at((70., 120.), SQUARE), RED, "round cap");
+        assert_near(image.at((110., 120.), SQUARE), WHITE, "square cap");
+    }
+}
+
+#[test]
+fn only_round_caps_paint_zero_length_contours() {
+    let data = "1 0 0 RG 12 w 2 J
+        20 60 m 20 60 l 60 60 m 110 60 l 140 60 m 140 60 l S
+        1 J 20 110 m h 60 110 m 60 110 60 110 60 110 c
+        110 110 m 110 110 l 110 110 l 150 110 m S";
+    let drawn = draw(&one_page(SQUARE, "<< >>", data, vec![]), 400);
+    for p in [(20., 60.), (140., 60.), (150., 110.)] {
+        assert_near(drawn.at(p, SQUARE), WHITE, "empty contour");
+    }
+    for p in [(56., 60.), (20., 110.), (60., 110.), (110., 110.)] {
+        assert_near(drawn.at(p, SQUARE), RED, "visible cap");
+    }
+}
+
+#[test]
+fn a_clip_takes_effect_after_the_current_paint() {
+    for op in ["W S", "W* s", "W B"] {
+        let data = format!(
+            "q 0 0 1 RG 12 w 40 40 100 100 re {op}
+             1 0 0 rg 0 0 200 200 re f Q 0 .6 0 rg 165 10 20 20 re f"
+        );
+        let drawn = draw(&one_page(SQUARE, "<< >>", &data, vec![]), 200);
+        assert_near(drawn.at((38., 80.), SQUARE), BLUE, "outside half of stroke");
+        assert_near(drawn.at((45., 80.), SQUARE), RED, "inside clip");
+        assert_near(drawn.at((25., 80.), SQUARE), WHITE, "outside clip");
+        assert_near(drawn.at((175., 20.), SQUARE), GREEN, "restored clip");
+    }
+}
+
+#[test]
+fn a_state_with_a_dash_is_not_reduced_to_its_line_width() {
+    let pdf = one_page(
+        SQUARE,
+        "<< /ExtGState << /Style 5 0 R >> >>",
+        &format!(
+            "{} f /Style gs 1 0 0 RG 20 90 m 180 90 l S",
+            "1 1 2 2 re\n".repeat(10_001)
+        ),
+        vec![b"<< /Type /ExtGState /D [[20 20] 0] /LW 8 /LC 1 >>".to_vec()],
+    );
+    let drawn = draw(&pdf, 400);
+    assert_near(drawn.at((30., 90.), SQUARE), RED, "on");
+    assert_near(drawn.at((50., 90.), SQUARE), WHITE, "gap from gs");
+    assert_near(drawn.at((18., 90.), SQUARE), RED, "cap from gs");
+}
+
+#[test]
+fn fine_dashes_include_cap_coverage_in_the_gap() {
+    let ops = "8 w [.05 .05 .05] 0 d
+        0 J 10 30 m 190 30 l S 1 J 10 90 m 190 90 l S 2 J 10 150 m 190 150 l S";
+    let drawn = draw(&one_page(SQUARE, "<< >>", ops, vec![]), 400);
+    assert_near(drawn.at((90., 30.), SQUARE), [128; 3], "butt caps");
+    assert_near(drawn.at((90., 90.), SQUARE), [0; 3], "round caps");
+    assert_near(drawn.at((90., 150.), SQUARE), [0; 3], "square caps");
+}
+
+#[test]
+fn intersected_clips_reveal_earlier_fills_and_restore_the_outer_clip() {
+    use std::fmt::Write;
+    let mut content = String::from("q 10 10 150 180 re W n q 1 0 0 rg 0 0 200 200 re f\n");
+    for margin in 20..60 {
+        let size = 200 - 2 * margin;
+        let rgb = if margin < 40 { "0 0 1" } else { "0 .6 0" };
+        writeln!(
+            content,
+            "{margin} {margin} {size} {size} re W* n {rgb} rg
+             200 0 m 200 200 l 0 200 l 0 0 l h f"
+        )
+        .unwrap();
+    }
+    content.push_str("Q 1 0 0 rg 140 105 60 14 re f Q 0 .6 0 rg 178 175 10 10 re f");
+    let drawn = draw(&one_page(SQUARE, "<< >>", &content, vec![]), 200);
+    assert_eq!(drawn.path, Some(RenderPath::FastVector));
+    for (p, color) in [
+        ((15., 95.), RED),
+        ((30., 95.), BLUE),
+        ((55., 95.), GREEN),
+        ((150., 110.), RED),
+        ((170., 110.), WHITE),
+        ((180., 180.), GREEN),
+    ] {
+        assert_near(drawn.at(p, SQUARE), color, "cumulative clip");
+    }
+}
+
+#[test]
+fn subsequent_marks_use_the_surviving_clip_until_restore() {
+    let content = format!(
+        "q 15 20 165 160 re W n q {} 0 0 1 rg 0 95 200 20 re f
+         Q 1 0 0 rg 0 50 200 10 re f Q 0 .6 0 rg 182 12 10 10 re f",
+        "45 30 95 130 re 70 70 40 60 re W* n\n".repeat(64)
+    );
+    let drawn = draw(&one_page(SQUARE, "<< >>", &content, vec![]), 200);
+    for (p, color) in [
+        ((22., 100.), WHITE),
+        ((50., 100.), BLUE),
+        ((90., 100.), WHITE),
+        ((22., 55.), RED),
+        ((5., 55.), WHITE),
+        ((185., 15.), GREEN),
+    ] {
+        assert_near(drawn.at(p, SQUARE), color, "surviving clip");
+    }
+}
+
+#[test]
+fn signed_rectangles_cancel_and_count_all_four_edges() {
+    let rects = "12 20 120 8 re 132 20 -120 8 re\n".repeat(5_001);
+    let ops = format!(
+        "0 0 1 rg 0 0 200 200 re f 1 0 0 rg {rects} f
+        {} f",
+        "10 99.125 180 .25 re\n".repeat(10_001)
+    );
+    let drawn = draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200);
+    assert_near(drawn.at((50., 24.), SQUARE), BLUE, "opposite directions");
+    assert_near(
+        drawn.at((80., 99.), SQUARE),
+        [64, 0, 191],
+        "quarter coverage",
+    );
 }
 
 // ---------------------------------------------------------------------------
