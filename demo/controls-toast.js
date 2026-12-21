@@ -797,15 +797,11 @@ body:not(.on-cover) .ct-toast {
   opacity: 1;
 }
 
-.ct-mobile-canvas-wrap {
-  position: relative;
-  width: 100%;
-  height: 76px;
-}
 .ct-tilt-secret-btn {
   position: absolute;
-  right: 2px;
-  bottom: 2px;
+  right: 4px;
+  bottom: 4px;
+  z-index: 5;
   width: 34px;
   height: 34px;
   padding: 0;
@@ -872,7 +868,7 @@ body:not(.on-cover) .ct-toast {
   margin: 2px 0;
 }
 
-/* Mobile Single-Column Touch / Phone Manual (<= 720px) */
+/* Mobile Single-Column Touch / Phone Manual (<= 720px) with Animated White-Gloved Hands */
 .ct-mobile-body {
   display: none;
   position: relative;
@@ -881,12 +877,166 @@ body:not(.on-cover) .ct-toast {
   gap: 10px;
   width: 100%;
 }
-.ct-mobile-canvas {
+.ct-mobile-canvas-wrap {
+  position: relative;
   width: 100%;
-  height: 76px;
-  display: block;
-  image-rendering: pixelated;
+  height: 152px;
+  overflow: hidden;
+  border-radius: 14px 22px 12px 24px / 18px 12px 20px 14px;
+  background: color-mix(in srgb, var(--_surface) 92%, var(--_bg));
 }
+.ct-mobile-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  opacity: 0.28;
+  image-rendering: pixelated;
+  pointer-events: none;
+}
+.ct-mobile-anim-stage {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+}
+.ct-hand-scene {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transform: scale(0.96);
+  transition: opacity 260ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+.ct-hand-scene.is-active {
+  opacity: 1;
+  transform: scale(1);
+}
+.ct-mobile-anim-caption {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  z-index: 3;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--_accent);
+  pointer-events: none;
+}
+.ct-mobile-anim-dots {
+  position: absolute;
+  left: 10px;
+  top: 8px;
+  z-index: 3;
+  display: flex;
+  gap: 5px;
+  pointer-events: none;
+}
+.ct-mobile-anim-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--_muted);
+  opacity: 0.4;
+  transition: opacity 180ms ease, background 180ms ease, transform 180ms ease;
+}
+.ct-mobile-anim-dot.is-active {
+  background: var(--_accent);
+  opacity: 1;
+  transform: scale(1.28);
+}
+
+/* Hand Gesture Keyframe Animations */
+.ct-hand-scene.is-active .ct-anim-pinch-l { animation: ct-pinch-l 2.2s ease-in-out infinite; }
+.ct-hand-scene.is-active .ct-anim-pinch-r { animation: ct-pinch-r 2.2s ease-in-out infinite; }
+.ct-hand-scene.is-active .ct-anim-pinch-page { animation: ct-pinch-page 2.2s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+@keyframes ct-pinch-l {
+  0%, 100% { transform: translate(8px, 6px) rotate(-14deg); }
+  50% { transform: translate(-22px, -12px) rotate(-22deg); }
+}
+@keyframes ct-pinch-r {
+  0%, 100% { transform: translate(-8px, -6px) rotate(14deg); }
+  50% { transform: translate(22px, 12px) rotate(22deg); }
+}
+@keyframes ct-pinch-page {
+  0%, 100% { transform: scale(0.84); }
+  50% { transform: scale(1.16); }
+}
+
+.ct-hand-scene.is-active .ct-anim-swipe-hand { animation: ct-swipe-hand 2.1s cubic-bezier(0.35, 0, 0.25, 1) infinite; }
+.ct-hand-scene.is-active .ct-anim-swipe-page { animation: ct-swipe-page 2.1s cubic-bezier(0.35, 0, 0.25, 1) infinite; }
+@keyframes ct-swipe-hand {
+  0% { transform: translate(38px, 6px) rotate(-8deg); opacity: 0.2; }
+  18% { transform: translate(34px, 0px) rotate(-4deg); opacity: 1; }
+  72% { transform: translate(-44px, -2px) rotate(-16deg); opacity: 1; }
+  100% { transform: translate(-52px, 8px) rotate(-18deg); opacity: 0; }
+}
+@keyframes ct-swipe-page {
+  0%, 18% { transform: translateX(0px) rotate(0deg); opacity: 1; }
+  74% { transform: translateX(-56px) rotate(-4deg); opacity: 0.25; }
+  75% { transform: translateX(46px) rotate(3deg); opacity: 0; }
+  100% { transform: translateX(0px) rotate(0deg); opacity: 1; }
+}
+
+.ct-hand-scene.is-active .ct-anim-drag-hand { animation: ct-drag-hand 2.4s ease-in-out infinite; }
+.ct-hand-scene.is-active .ct-anim-drag-grid { animation: ct-drag-grid 2.4s ease-in-out infinite; }
+@keyframes ct-drag-hand {
+  0%, 100% { transform: translate(-18px, -8px); }
+  35% { transform: translate(20px, -10px); }
+  70% { transform: translate(12px, 12px); }
+}
+@keyframes ct-drag-grid {
+  0%, 100% { transform: translate(-10px, -5px); }
+  35% { transform: translate(12px, -6px); }
+  70% { transform: translate(7px, 7px); }
+}
+
+.ct-hand-scene.is-active .ct-anim-tap-hand { animation: ct-tap-hand 2.2s ease-in-out infinite; }
+.ct-hand-scene.is-active .ct-anim-tap-ring { animation: ct-tap-ring 2.2s ease-out infinite; transform-box: fill-box; transform-origin: center; }
+.ct-hand-scene.is-active .ct-anim-tap-sheet { animation: ct-tap-sheet 2.2s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+@keyframes ct-tap-hand {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  22% { transform: translate(-2px, 8px) scale(0.94); }
+  36% { transform: translate(0, 0) scale(1); }
+  52% { transform: translate(-2px, 8px) scale(0.94); }
+  68% { transform: translate(0, 0) scale(1); }
+}
+@keyframes ct-tap-ring {
+  0%, 16% { opacity: 0; transform: scale(0.4); }
+  24% { opacity: 1; transform: scale(0.8); }
+  44% { opacity: 0; transform: scale(1.65); }
+  48% { opacity: 0; transform: scale(0.4); }
+  54% { opacity: 1; transform: scale(0.85); }
+  78%, 100% { opacity: 0; transform: scale(1.85); }
+}
+@keyframes ct-tap-sheet {
+  0%, 24% { transform: scale(0.88); }
+  45%, 64% { transform: scale(1.12); }
+  85%, 100% { transform: scale(0.88); }
+}
+
+.ct-hand-scene.is-active .ct-anim-hold-hand { animation: ct-hold-hand 2.4s ease-in-out infinite; }
+.ct-hand-scene.is-active .ct-anim-hold-ring { animation: ct-hold-ring 2.4s ease-out infinite; }
+.ct-hand-scene.is-active .ct-anim-hold-tip { animation: ct-hold-tip 2.4s ease-in-out infinite; }
+@keyframes ct-hold-hand {
+  0%, 100% { transform: translate(0, -6px); }
+  18%, 78% { transform: translate(0, 4px) scale(0.95); }
+}
+@keyframes ct-hold-ring {
+  0%, 14% { stroke-dashoffset: 88; opacity: 0.2; }
+  72% { stroke-dashoffset: 0; opacity: 1; }
+  90%, 100% { stroke-dashoffset: 0; opacity: 0; }
+}
+@keyframes ct-hold-tip {
+  0%, 48% { opacity: 0; transform: translateY(6px); }
+  62%, 86% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(-2px); }
+}
+
 .ct-mobile-section-lbl {
   font-size: 10.5px;
   font-weight: 900;
@@ -897,7 +1047,7 @@ body:not(.on-cover) .ct-toast {
 .ct-mobile-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   width: 100%;
 }
 .ct-mobile-row {
@@ -905,9 +1055,19 @@ body:not(.on-cover) .ct-toast {
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
-  padding: 5px 2px;
+  padding: 6px 6px;
   width: 100%;
   min-width: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 180ms ease, color 180ms ease;
+}
+.ct-mobile-row.is-live-demo {
+  background: color-mix(in srgb, var(--_accent) 16%, transparent);
+}
+.ct-mobile-row.is-live-demo .ct-mobile-keys,
+.ct-mobile-row.is-live-demo .ct-mobile-act {
+  color: var(--_accent);
 }
 .ct-mobile-keys {
   font-size: 12px;
@@ -1130,6 +1290,99 @@ function mountControlsTutorialToast(opts = {}) {
       ? "KEYS: CTRL + / \u2212 / 0 \xB7 \u2190 / \u2192 / SPACE \xB7 G GRID \xB7 L LASER \xB7 S SIDEBAR"
       : "KEYS: CTRL + / \u2212 / 0 \xB7 \u2190 / \u2192 / SPACE \xB7 G GRID \xB7 P PAIRED \xB7 T TEXT \xB7 N THEME";
 
+  const mobileGlovePath = "M 12 24 L 7 19 C 5.8 17.8 6 16.2 7.2 15.6 C 8.3 15 9.6 15.5 10.6 16.7 L 12 18.4 L 11.6 5.4 C 11.5 3.8 12.6 2.8 13.9 2.8 C 15.2 2.8 16.2 3.8 16.3 5.4 L 16.7 14 C 17.4 13.2 18.5 13 19.5 13.3 C 20.5 13.6 21.1 14.2 21.4 15 C 22.1 14.4 23.1 14.3 24 14.7 C 24.9 15 25.5 15.7 25.7 16.6 C 26.6 16.3 27.6 16.5 28.2 17.2 C 29 18 29.2 19.3 28.8 20.8 L 27.2 26.4 C 26.7 28 26 29.3 25.4 30.6 L 26 34.4 L 12.4 34.4 L 12.9 29.8 C 12.4 28 12.2 26 12 24 Z";
+  const mobileGrabPath = "M 11 24.5 L 7.4 21 C 6.2 19.8 6.3 18.1 7.6 17.3 C 8.7 16.6 10.1 17 11.1 18.1 L 11 14.4 C 11 13 12.1 12 13.4 12 C 14.6 12 15.5 12.8 15.8 13.8 C 16.2 12.6 17.3 11.8 18.5 11.8 C 19.8 11.8 20.8 12.7 21.1 13.9 C 21.6 12.9 22.7 12.2 23.9 12.4 C 25.1 12.6 26 13.6 26.2 14.8 C 26.9 14.3 27.9 14.2 28.7 14.7 C 29.7 15.3 30 16.5 29.7 18 L 28 26 C 27.5 27.8 26.7 29.2 25.9 30.6 L 26.4 34.4 L 12.2 34.4 L 12.7 29.8 C 12 28.2 11.4 26.4 11 24.5 Z";
+
+  const mobileAnimScenesSvg = `
+    <!-- 1. PINCH -> ZOOM -->
+    <svg class="ct-hand-scene is-active" data-scene="pinch" viewBox="0 0 280 144" aria-hidden="true">
+      <g class="ct-anim-pinch-page">
+        <path d="${sketchKeycapOutline(104, 30, 72, 82, 101, 1.3)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.8"/>
+        <path d="${sketchWave(114, 50, 164, 1.5, 102)}" fill="none" stroke="var(--_muted)" stroke-width="1.4"/>
+        <path d="${sketchWave(114, 65, 160, 1.5, 103)}" fill="none" stroke="var(--_muted)" stroke-width="1.4"/>
+        <path d="${sketchWave(114, 80, 154, 1.5, 104)}" fill="none" stroke="var(--_muted)" stroke-width="1.4"/>
+      </g>
+      <path d="M 96 64 Q 76 48, 66 36 M 184 78 Q 204 94, 214 106" fill="none" stroke="var(--_accent)" stroke-width="1.8" stroke-dasharray="4 3" stroke-linecap="round"/>
+      <g class="ct-anim-pinch-l">
+        <g transform="translate(86, 52) scale(0.95)">
+          <path d="${mobileGlovePath}" fill="#F5F1E6" stroke="#111110" stroke-width="1.8" stroke-linejoin="round"/>
+        </g>
+      </g>
+      <g class="ct-anim-pinch-r">
+        <g transform="translate(158, 64) scale(0.95)">
+          <path d="${mobileGlovePath}" fill="#F5F1E6" stroke="#111110" stroke-width="1.8" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </svg>
+
+    <!-- 2. SWIPE <-/-> -> PREV / NEXT PAGE -->
+    <svg class="ct-hand-scene" data-scene="swipe-page" viewBox="0 0 280 144" aria-hidden="true">
+      <path d="${sketchKeycapOutline(106, 26, 68, 86, 201, 1.2)}" fill="none" stroke="var(--_muted)" stroke-width="1.3" stroke-dasharray="5 3" opacity="0.55"/>
+      <g class="ct-anim-swipe-page">
+        <path d="${sketchKeycapOutline(104, 24, 68, 86, 202, 1.3)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.9"/>
+        <path d="${sketchWave(114, 46, 160, 1.4, 203)}" fill="none" stroke="var(--_ink)" stroke-width="1.3" opacity="0.65"/>
+        <path d="${sketchWave(114, 60, 156, 1.4, 204)}" fill="none" stroke="var(--_muted)" stroke-width="1.3"/>
+        <path d="${sketchWave(114, 74, 150, 1.4, 205)}" fill="none" stroke="var(--_muted)" stroke-width="1.3"/>
+      </g>
+      <path d="M 196 76 Q 140 66, 84 76" fill="none" stroke="var(--_accent)" stroke-width="2" stroke-dasharray="5 3" stroke-linecap="round"/>
+      <path d="M 94 69 L 82 76 L 94 83" fill="none" stroke="var(--_accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <g class="ct-anim-swipe-hand">
+        <g transform="translate(128, 62) scale(1.05)">
+          <path d="${mobileGlovePath}" fill="#F5F1E6" stroke="#111110" stroke-width="1.8" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </svg>
+
+    <!-- 3. DRAG -> PAN -->
+    <svg class="ct-hand-scene" data-scene="drag" viewBox="0 0 280 144" aria-hidden="true">
+      <g class="ct-anim-drag-grid">
+        <path d="${sketchKeycapOutline(64, 24, 42, 46, 301, 1.1)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.5" opacity="0.78"/>
+        <path d="${sketchKeycapOutline(118, 22, 42, 46, 302, 1.1)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.7"/>
+        <path d="${sketchKeycapOutline(172, 24, 42, 46, 303, 1.1)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.5" opacity="0.78"/>
+        <path d="${sketchKeycapOutline(64, 78, 42, 46, 304, 1.1)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.5" opacity="0.72"/>
+        <path d="${sketchKeycapOutline(118, 76, 42, 46, 305, 1.1)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.7"/>
+        <path d="${sketchKeycapOutline(172, 78, 42, 46, 306, 1.1)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.5" opacity="0.72"/>
+      </g>
+      <path d="M 118 68 Q 146 52, 168 68 Q 152 94, 126 84" fill="none" stroke="var(--_accent)" stroke-width="1.8" stroke-dasharray="4 3" stroke-linecap="round"/>
+      <g class="ct-anim-drag-hand">
+        <g transform="translate(124, 54) scale(1.08)">
+          <path d="${mobileGrabPath}" fill="#F5F1E6" stroke="#111110" stroke-width="1.8" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </svg>
+
+    <!-- 4. TAP / DOUBLE-TAP -> OPEN · GRID -->
+    <svg class="ct-hand-scene" data-scene="tap-open" viewBox="0 0 280 144" aria-hidden="true">
+      <g class="ct-anim-tap-sheet">
+        <path d="${sketchKeycapOutline(102, 26, 76, 86, 401, 1.3)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.9"/>
+        <path d="${sketchWave(114, 48, 166, 1.5, 402)}" fill="none" stroke="var(--_muted)" stroke-width="1.3"/>
+        <path d="${sketchWave(114, 62, 162, 1.5, 403)}" fill="none" stroke="var(--_muted)" stroke-width="1.3"/>
+        <path d="${sketchWave(114, 76, 152, 1.5, 404)}" fill="none" stroke="var(--_muted)" stroke-width="1.3"/>
+      </g>
+      <circle class="ct-anim-tap-ring" cx="140" cy="66" r="16" fill="none" stroke="var(--_accent)" stroke-width="2.2"/>
+      <g class="ct-anim-tap-hand">
+        <g transform="translate(126, 62) scale(1.05)">
+          <path d="${mobileGlovePath}" fill="#F5F1E6" stroke="#111110" stroke-width="1.8" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </svg>
+
+    <!-- 5. HOLD -> HINT -->
+    <svg class="ct-hand-scene" data-scene="hold-hint" viewBox="0 0 280 144" aria-hidden="true">
+      <path d="${sketchKeycapOutline(104, 34, 72, 80, 501, 1.2)}" fill="var(--_bg)" stroke="var(--_ink)" stroke-width="1.6" opacity="0.82"/>
+      <g class="ct-anim-hold-tip">
+        <path d="${sketchKeycapOutline(86, 10, 108, 22, 502, 0.9)}" fill="var(--_accent)" stroke="var(--_bg)" stroke-width="1.2"/>
+        <text x="140" y="25" text-anchor="middle" fill="#F5F1E6" font-size="9" font-weight="900" letter-spacing="0.08em">NAV HINT</text>
+      </g>
+      <circle class="ct-anim-hold-ring" cx="140" cy="68" r="14" fill="none" stroke="var(--_accent)" stroke-width="2.4" stroke-dasharray="88" stroke-dashoffset="88" stroke-linecap="round"/>
+      <g class="ct-anim-hold-hand">
+        <g transform="translate(126, 64) scale(1.05)">
+          <path d="${mobileGlovePath}" fill="#F5F1E6" stroke="#111110" stroke-width="1.8" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </svg>
+  `;
+
   root.innerHTML = `
     <div class="ct-card">
       <svg class="ct-frame-svg" viewBox="0 0 1080 520" preserveAspectRatio="none" aria-hidden="true">
@@ -1161,6 +1414,13 @@ function mountControlsTutorialToast(opts = {}) {
       <div class="ct-mobile-body">
         <div class="ct-mobile-canvas-wrap">
           <canvas class="ct-mobile-canvas" width="220" height="76" aria-hidden="true"></canvas>
+          <div class="ct-mobile-anim-stage">
+            <div class="ct-mobile-anim-dots" aria-hidden="true">
+              ${TOUCH_GESTURES.map((g, i) => `<span class="ct-mobile-anim-dot${i === 0 ? " is-active" : ""}" data-dot="${g.id}"></span>`).join("")}
+            </div>
+            ${mobileAnimScenesSvg}
+            <div class="ct-mobile-anim-caption" data-mobile-caption>${TOUCH_GESTURES[0].keys} &rarr; ${TOUCH_GESTURES[0].action}</div>
+          </div>
           <button type="button" class="ct-tilt-secret-btn" data-action="toggle-tilt" aria-label="Toggle Phone Tilt Mode" title="Tilt Mode">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M5,20 C13,20 19,14 20,5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
@@ -1173,7 +1433,7 @@ function mountControlsTutorialToast(opts = {}) {
         <div class="ct-mobile-list">
           ${TOUCH_GESTURES.map(
             (g, idx) => `
-            <div class="ct-mobile-row${g.accent ? " is-accent" : ""}">
+            <div class="ct-mobile-row${g.accent ? " is-accent" : ""}${idx === 0 ? " is-live-demo" : ""}" data-gesture-idx="${idx}">
               <span class="ct-mobile-keys">${g.keys}</span>
               <span class="ct-mobile-act">\u2192 ${g.action}</span>
             </div>
@@ -1194,6 +1454,41 @@ function mountControlsTutorialToast(opts = {}) {
   const dismissBtn = root.querySelector('button[data-action="dismiss"]');
   const tiltWhisper = root.querySelector(".ct-tilt-whisper");
   const tiltTriggers = Array.from(root.querySelectorAll('[data-action="toggle-tilt"]'));
+  const mobileScenes = Array.from(root.querySelectorAll(".ct-hand-scene[data-scene]"));
+  const mobileDots = Array.from(root.querySelectorAll(".ct-mobile-anim-dot[data-dot]"));
+  const mobileRows = Array.from(root.querySelectorAll(".ct-mobile-row[data-gesture-idx]"));
+  const mobileCaption = root.querySelector("[data-mobile-caption]");
+  let mobileSceneIdx = 0;
+  let mobileCycleTimer = 0;
+
+  const setMobileScene = (idx) => {
+    mobileSceneIdx = ((idx % TOUCH_GESTURES.length) + TOUCH_GESTURES.length) % TOUCH_GESTURES.length;
+    const g = TOUCH_GESTURES[mobileSceneIdx];
+    for (const s of mobileScenes) {
+      s.classList.toggle("is-active", s.getAttribute("data-scene") === g.id);
+    }
+    for (const d of mobileDots) {
+      d.classList.toggle("is-active", d.getAttribute("data-dot") === g.id);
+    }
+    for (const r of mobileRows) {
+      r.classList.toggle("is-live-demo", Number(r.getAttribute("data-gesture-idx")) === mobileSceneIdx);
+    }
+    if (mobileCaption) {
+      mobileCaption.textContent = `${g.keys} \u2192 ${g.action}`;
+    }
+  };
+  const startMobileCycle = () => {
+    clearInterval(mobileCycleTimer);
+    setMobileScene(mobileSceneIdx);
+    mobileCycleTimer = window.setInterval(() => {
+      if (!isOpen || destroyed) return;
+      setMobileScene(mobileSceneIdx + 1);
+    }, 2600);
+  };
+  const stopMobileCycle = () => {
+    clearInterval(mobileCycleTimer);
+    mobileCycleTimer = 0;
+  };
 
   const keycapEls = new Map();
   root.querySelectorAll(".ct-keycap[data-key]").forEach((el) => {
@@ -1423,6 +1718,7 @@ function mountControlsTutorialToast(opts = {}) {
     paintAll();
     clearAllLiveHighlights();
     syncTiltIndicators(Boolean(opts.getTiltEnabled?.()));
+    startMobileCycle();
     root.classList.add("is-open");
     root.setAttribute("aria-hidden", "false");
     fab?.classList.add("is-hidden");
@@ -1435,6 +1731,7 @@ function mountControlsTutorialToast(opts = {}) {
     if (destroyed) return;
     isOpen = false;
     rhythmTaps = [];
+    stopMobileCycle();
     persistDismissed();
     clearAllLiveHighlights();
     root.classList.remove("is-open");
@@ -1641,6 +1938,17 @@ function mountControlsTutorialToast(opts = {}) {
   root.addEventListener("click", onBackdropClick);
   cardEl?.addEventListener("pointerdown", onCardPointerDown, { passive: true });
   cardEl?.addEventListener("click", onCardRhythmClick);
+  const onMobileRowClick = (ev) => {
+    const row = ev.currentTarget;
+    const idx = Number(row.getAttribute("data-gesture-idx"));
+    if (Number.isFinite(idx)) {
+      setMobileScene(idx);
+      if (isOpen) startMobileCycle();
+    }
+  };
+  for (const row of mobileRows) {
+    row.addEventListener("click", onMobileRowClick);
+  }
   for (const el of tiltTriggers) {
     el.addEventListener("click", onTiltTrigger);
     el.addEventListener("keydown", onTiltKeyDown);
@@ -1694,6 +2002,7 @@ function mountControlsTutorialToast(opts = {}) {
       if (destroyed) return;
       destroyed = true;
       clearAllLiveHighlights();
+      stopMobileCycle();
       clearTimeout(tiltWhisperTimer);
       clearTimeout(rhythmBeatTimer);
       clearTimeout(fabRecenterPulseTimer);
@@ -1705,6 +2014,9 @@ function mountControlsTutorialToast(opts = {}) {
       root.removeEventListener("click", onBackdropClick);
       cardEl?.removeEventListener("pointerdown", onCardPointerDown);
       cardEl?.removeEventListener("click", onCardRhythmClick);
+      for (const row of mobileRows) {
+        row.removeEventListener("click", onMobileRowClick);
+      }
       for (const el of tiltTriggers) {
         el.removeEventListener("click", onTiltTrigger);
         el.removeEventListener("keydown", onTiltKeyDown);

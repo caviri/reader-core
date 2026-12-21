@@ -493,6 +493,191 @@
       text-underline-offset: 2px;
     }
 
+    /* Secret Underground Local Cache Vault (unannounced — unlocked via strong 1.5-turn scroll on desktop or 2x swipe-up on phones) */
+    .cover-stage {
+      transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .secret-vault {
+      position: fixed;
+      inset: 0;
+      z-index: 165;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--ink);
+      transform: translate3d(0, 100%, 0);
+      opacity: 0;
+      pointer-events: none;
+      transition:
+        transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 260ms ease;
+      overflow: hidden;
+      padding:
+        max(16px, env(safe-area-inset-top))
+        max(18px, env(safe-area-inset-right))
+        max(16px, env(safe-area-inset-bottom))
+        max(18px, env(safe-area-inset-left));
+    }
+    .secret-vault.is-open {
+      transform: translate3d(0, 0, 0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .vault-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 6px 6px 16px;
+      border-bottom: 1.5px dashed color-mix(in srgb, var(--ink) 24%, transparent);
+    }
+    .vault-head-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+    .vault-title {
+      font-size: 12px;
+      font-weight: 900;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+    .vault-meta {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .vault-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .vault-scroll {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      overflow-x: hidden;
+      -webkit-overflow-scrolling: touch;
+      padding: 34px 12px 54px;
+      scrollbar-width: thin;
+      scrollbar-color: var(--muted) transparent;
+    }
+    .vault-grid {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: center;
+      gap: 38px 34px;
+      max-width: 1180px;
+      margin: 0 auto;
+    }
+    .vault-empty {
+      margin: 12vh auto 0;
+      max-width: 440px;
+      text-align: center;
+      font-size: 12px;
+      line-height: 1.7;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .vault-card {
+      position: relative;
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--ink);
+      font: inherit;
+      padding: 0;
+      width: 164px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      transform: rotate(var(--vault-tilt, -2deg));
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      text-align: center;
+    }
+    .vault-card:hover,
+    .vault-card:focus-visible {
+      transform: rotate(0deg) translateY(-7px) scale(1.03);
+      z-index: 4;
+      outline: none;
+    }
+    .vault-cover-wrap {
+      position: relative;
+      width: 152px;
+      aspect-ratio: 0.72;
+      background: var(--paper);
+      box-shadow: 0 14px 30px var(--drop);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      outline: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+    }
+    .vault-cover-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .vault-cover-placeholder {
+      padding: 14px;
+      font-size: 11px;
+      font-weight: 900;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--muted);
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .vault-card-title {
+      font-size: 11px;
+      font-weight: 900;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .vault-card:hover .vault-card-title {
+      color: var(--accent);
+    }
+    .vault-card-sub {
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-top: -5px;
+    }
+    .vault-version {
+      position: absolute;
+      right: max(16px, env(safe-area-inset-right));
+      bottom: max(12px, env(safe-area-inset-bottom));
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: lowercase;
+      color: var(--muted);
+      opacity: 0.62;
+      pointer-events: none;
+      user-select: none;
+    }
+    @media (max-width: 640px) {
+      .vault-grid { gap: 26px 18px; }
+      .vault-card { width: 136px; }
+      .vault-cover-wrap { width: 128px; }
+    }
+
     .hint-box {
       display: none;
       margin-top: 16px;
@@ -1658,6 +1843,24 @@
           </div>
         </div>
       </section>
+
+      <!-- Secret Underground Local Cache Library (unannounced) -->
+      <section id="secret-vault" class="secret-vault" aria-label="Local cached sheets" aria-hidden="true">
+        <div class="vault-head">
+          <div class="vault-head-left">
+            <button id="btn-vault-close" class="ink-btn compact" type="button">&uarr; Surface</button>
+            <span class="vault-title">Local Vault</span>
+            <span id="vault-meta" class="vault-meta"></span>
+          </div>
+          <div class="vault-head-actions">
+            <button id="btn-vault-purge" class="ink-btn compact" type="button">Purge Cache</button>
+          </div>
+        </div>
+        <div id="vault-scroll" class="vault-scroll">
+          <div id="vault-grid" class="vault-grid"></div>
+        </div>
+        <div id="vault-version" class="vault-version">reader-core v0.1.1</div>
+      </section>
     </main>
 
     <!-- Bottom Hand-Inked Progress Trail -->
@@ -1715,10 +1918,18 @@
     const SAMPLES = {
       "whole-earth": { url: "./samples/whole-earth-1971.pdf", label: "Whole Earth 1971" },
     };
+    const APP_VERSION = "v0.1.1";
 
     const fileInput = document.getElementById("file-input");
     const inkBarDither = document.getElementById("ink-bar-dither");
     const coverStage = document.getElementById("cover-stage");
+    const secretVault = document.getElementById("secret-vault");
+    const vaultScroll = document.getElementById("vault-scroll");
+    const vaultGrid = document.getElementById("vault-grid");
+    const vaultMeta = document.getElementById("vault-meta");
+    const vaultVersion = document.getElementById("vault-version");
+    const btnVaultClose = document.getElementById("btn-vault-close");
+    const btnVaultPurge = document.getElementById("btn-vault-purge");
     const ditherCanvas = document.getElementById("dither-bg");
     const cinemaVeil = document.getElementById("cinema-veil");
     const cinemaCanvas = document.getElementById("cinema-dither-canvas");
@@ -2495,7 +2706,398 @@
     const MOBILE_WARM_RADIUS = 40;
     const OVERVIEW_IDB_NAME = "readerCoreDemoOverviewsV1";
     const OVERVIEW_IDB_STORE = "thumbs";
+    const VAULT_IDB_NAME = "readerCoreDemoLibraryV1";
+    const VAULT_META_STORE = "meta";
+    const VAULT_FILES_STORE = "files";
+    const MAX_VAULT_ITEMS = 8;
+    const MAX_VAULT_BYTES = IS_MOBILE_DEVICE ? 42 * 1024 * 1024 : 96 * 1024 * 1024;
     const textCache = new Map(); // pageIdx -> Promise<Array<{text,x,y,w,h}>> | Array
+
+    let vaultDbPromise = null;
+    let vaultOpen = false;
+    let vaultCoverCapturedForDoc = -1;
+    let activeVaultObjectUrls = [];
+
+    function openVaultDb() {
+      if (vaultDbPromise) return vaultDbPromise;
+      if (typeof indexedDB === "undefined") {
+        vaultDbPromise = Promise.resolve(null);
+        return vaultDbPromise;
+      }
+      vaultDbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(VAULT_IDB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(VAULT_META_STORE)) {
+              db.createObjectStore(VAULT_META_STORE, { keyPath: "id" });
+            }
+            if (!db.objectStoreNames.contains(VAULT_FILES_STORE)) {
+              db.createObjectStore(VAULT_FILES_STORE);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      return vaultDbPromise;
+    }
+
+    async function listVaultEntries() {
+      const db = await openVaultDb();
+      if (!db) return [];
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(VAULT_META_STORE, "readonly");
+          const req = tx.objectStore(VAULT_META_STORE).getAll();
+          req.onsuccess = () => {
+            const list = Array.isArray(req.result) ? req.result : [];
+            list.sort((a, b) => (b.openedAt || 0) - (a.openedAt || 0));
+            resolve(list);
+          };
+          req.onerror = () => resolve([]);
+        } catch {
+          resolve([]);
+        }
+      });
+    }
+
+    async function savePdfToVault(id, title, sizeBytes, pageTotal, bufferCopy, sampleKey = null) {
+      if (!id) return;
+      try {
+        const db = await openVaultDb();
+        if (!db) return;
+        const existing = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(VAULT_META_STORE, "readonly");
+            const req = tx.objectStore(VAULT_META_STORE).get(id);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+          } catch {
+            resolve(null);
+          }
+        });
+        const meta = {
+          id,
+          title,
+          sizeBytes,
+          pageCount: pageTotal,
+          openedAt: Date.now(),
+          coverBlob: existing?.coverBlob || null,
+          hasBytes: Boolean(bufferCopy || existing?.hasBytes),
+          sampleKey: sampleKey || existing?.sampleKey || null,
+        };
+        const tx = db.transaction([VAULT_META_STORE, VAULT_FILES_STORE], "readwrite");
+        tx.objectStore(VAULT_META_STORE).put(meta);
+        if (bufferCopy) {
+          tx.objectStore(VAULT_FILES_STORE).put(bufferCopy, id);
+        }
+        await new Promise((res) => {
+          tx.oncomplete = () => res();
+          tx.onerror = () => res();
+        });
+        // Prune oldest entries past MAX_VAULT_ITEMS so local storage stays bounded
+        const all = await listVaultEntries();
+        if (all.length > MAX_VAULT_ITEMS) {
+          const toDrop = all.slice(MAX_VAULT_ITEMS);
+          const ptx = db.transaction([VAULT_META_STORE, VAULT_FILES_STORE], "readwrite");
+          for (const item of toDrop) {
+            ptx.objectStore(VAULT_META_STORE).delete(item.id);
+            ptx.objectStore(VAULT_FILES_STORE).delete(item.id);
+          }
+        }
+      } catch {
+        // Quota / private browsing fallback — non-fatal
+      }
+    }
+
+    async function saveVaultCoverThumb(id, bitmap) {
+      if (!id || !bitmap) return;
+      try {
+        const db = await openVaultDb();
+        if (!db) return;
+        const longest = Math.max(bitmap.width, bitmap.height);
+        if (longest <= 0) return;
+        const scale = Math.min(1, 240 / longest);
+        const w = Math.max(1, Math.round(bitmap.width * scale));
+        const h = Math.max(1, Math.round(bitmap.height * scale));
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext("2d", { alpha: false });
+        if (!ctx) return;
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        const blob = await new Promise((res) =>
+          c.toBlob((b) => res(b), "image/webp", 0.78),
+        ) || await new Promise((res) => c.toBlob((b) => res(b), "image/jpeg", 0.78));
+        c.width = 0;
+        c.height = 0;
+        if (!blob) return;
+        const existing = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(VAULT_META_STORE, "readonly");
+            const req = tx.objectStore(VAULT_META_STORE).get(id);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+          } catch {
+            resolve(null);
+          }
+        });
+        if (!existing) return;
+        existing.coverBlob = blob;
+        const wtx = db.transaction(VAULT_META_STORE, "readwrite");
+        wtx.objectStore(VAULT_META_STORE).put(existing);
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    async function readVaultPdfBytes(id) {
+      const db = await openVaultDb();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(VAULT_FILES_STORE, "readonly");
+          const req = tx.objectStore(VAULT_FILES_STORE).get(id);
+          req.onsuccess = () => resolve(req.result instanceof ArrayBuffer ? req.result : null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+
+    async function purgeAllLocalCaches() {
+      try {
+        const vdb = await openVaultDb();
+        if (vdb) {
+          const tx = vdb.transaction([VAULT_META_STORE, VAULT_FILES_STORE], "readwrite");
+          tx.objectStore(VAULT_META_STORE).clear();
+          tx.objectStore(VAULT_FILES_STORE).clear();
+          await new Promise((r) => { tx.oncomplete = r; tx.onerror = r; });
+        }
+      } catch {}
+      try {
+        const odb = await openOverviewDb();
+        if (odb) {
+          const tx = odb.transaction(OVERVIEW_IDB_STORE, "readwrite");
+          tx.objectStore(OVERVIEW_IDB_STORE).clear();
+          await new Promise((r) => { tx.oncomplete = r; tx.onerror = r; });
+        }
+      } catch {}
+      pushLog("CACHE", "purged all local cached PDFs & thumbnails");
+      if (vaultOpen) await renderSecretVault();
+    }
+
+    function revokeVaultUrls() {
+      for (const u of activeVaultObjectUrls) {
+        try { URL.revokeObjectURL(u); } catch {}
+      }
+      activeVaultObjectUrls = [];
+    }
+
+    async function renderSecretVault() {
+      if (vaultVersion) vaultVersion.textContent = `reader-core ${APP_VERSION}`;
+      revokeVaultUrls();
+      const items = await listVaultEntries();
+      const totalMb = items.reduce((sum, it) => sum + (it.hasBytes ? (it.sizeBytes || 0) : 0), 0) / 1048576;
+      vaultMeta.textContent = items.length
+        ? `${items.length} ${items.length === 1 ? "SHEET" : "SHEETS"} · ${totalMb.toFixed(1)} MB`
+        : "EMPTY";
+      vaultGrid.innerHTML = "";
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "vault-empty";
+        empty.textContent = "No cached editions yet. Open or drop any PDF and its cover will rest here locally.";
+        vaultGrid.appendChild(empty);
+        return;
+      }
+      const tilts = [-4.1, 2.8, -2.2, 3.9, -3.3, 1.9, -4.6, 3.1];
+      const frag = document.createDocumentFragment();
+      items.forEach((item, idx) => {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "vault-card";
+        card.style.setProperty("--vault-tilt", `${tilts[idx % tilts.length]}deg`);
+        const wrap = document.createElement("div");
+        wrap.className = "vault-cover-wrap";
+        if (item.coverBlob instanceof Blob) {
+          const url = URL.createObjectURL(item.coverBlob);
+          activeVaultObjectUrls.push(url);
+          const img = document.createElement("img");
+          img.src = url;
+          img.alt = item.title || "Cached PDF cover";
+          wrap.appendChild(img);
+        } else {
+          const ph = document.createElement("div");
+          ph.className = "vault-cover-placeholder";
+          ph.textContent = item.title || "PDF";
+          wrap.appendChild(ph);
+        }
+        const titleEl = document.createElement("div");
+        titleEl.className = "vault-card-title";
+        titleEl.textContent = item.title || "Untitled";
+        const subEl = document.createElement("div");
+        subEl.className = "vault-card-sub";
+        const mbStr = `${((item.sizeBytes || 0) / 1048576).toFixed(1)} MB`;
+        subEl.textContent = `${item.pageCount || "?"}P · ${mbStr}`;
+        card.appendChild(wrap);
+        card.appendChild(titleEl);
+        card.appendChild(subEl);
+        card.addEventListener("click", async () => {
+          primePageRiffleSound();
+          const buf = await readVaultPdfBytes(item.id);
+          if (buf) {
+            closeSecretVault();
+            showCinemaLoading(`OPENING ${(item.title || "PDF").toUpperCase()}…`, null, null);
+            await openPdfBytes(buf, item.title || "Cached.pdf", item.sampleKey || null);
+          } else if (item.sampleKey && SAMPLES[item.sampleKey]) {
+            closeSecretVault();
+            await loadSample(item.sampleKey, null);
+          } else {
+            showBayerFloatingHint("vault", {
+              className: "desk-hint",
+              position: "top-center",
+              holdMs: 2200,
+              html: `<span>FILE NOT IN BYTE CACHE &middot; DROP PDF AGAIN TO OPEN</span>`,
+            });
+          }
+        });
+        frag.appendChild(card);
+      });
+      vaultGrid.appendChild(frag);
+    }
+
+    function openSecretVault() {
+      if (vaultOpen || !document.body.classList.contains("on-cover")) return;
+      vaultOpen = true;
+      coverStage.style.transform = "";
+      secretVault.classList.add("is-open");
+      secretVault.setAttribute("aria-hidden", "false");
+      vaultScroll.scrollTop = 0;
+      playSlideSound(1);
+      try { navigator.vibrate?.(18); } catch {}
+      void renderSecretVault();
+    }
+
+    function closeSecretVault() {
+      if (!vaultOpen) return;
+      vaultOpen = false;
+      secretVault.classList.remove("is-open");
+      secretVault.setAttribute("aria-hidden", "true");
+      revokeVaultUrls();
+    }
+
+    btnVaultClose?.addEventListener("click", closeSecretVault);
+    btnVaultPurge?.addEventListener("click", async () => {
+      await purgeAllLocalCaches();
+      showBayerFloatingHint("vault", {
+        className: "desk-hint",
+        position: "top-center",
+        holdMs: 1800,
+        html: `<span>LOCAL CACHE CLEARED</span>`,
+      });
+    });
+
+    // Secret unannounced cover gestures:
+    //   Desktop: strong downward scroll (~1.5 wheel turns = >= 920 px accumulated); small touches ignored!
+    //   Mobile:  two deliberate upward swipes on the cover within 1.8 s!
+    let coverWheelAccum = 0;
+    let coverWheelDecayTimer = 0;
+    let coverSwipeStart = null;
+    let lastCoverSwipeUpAt = 0;
+    let vaultSwipeDownStart = null;
+
+    coverStage.addEventListener("wheel", (e) => {
+      if (!document.body.classList.contains("on-cover") || vaultOpen) return;
+      if (e.deltaY <= 0) {
+        coverWheelAccum = Math.max(0, coverWheelAccum + e.deltaY * 1.5);
+        if (coverWheelAccum < 360) coverStage.style.transform = "";
+        return;
+      }
+      e.preventDefault();
+      const step = Math.min(260, e.deltaY);
+      coverWheelAccum += step;
+      clearTimeout(coverWheelDecayTimer);
+      coverWheelDecayTimer = setTimeout(() => {
+        coverWheelAccum = 0;
+        coverStage.style.transform = "";
+      }, 650);
+
+      // Ignore light casual touches (< 360 px); gently resist between 360..920 px; open at ~1.5 turns!
+      if (coverWheelAccum >= 920) {
+        coverWheelAccum = 0;
+        clearTimeout(coverWheelDecayTimer);
+        openSecretVault();
+      } else if (coverWheelAccum > 360) {
+        const pull = Math.min(18, ((coverWheelAccum - 360) / 560) * 18);
+        coverStage.style.transform = `translate3d(0, ${(-pull).toFixed(1)}px, 0)`;
+      }
+    }, { passive: false });
+
+    coverStage.addEventListener("touchstart", (e) => {
+      if (!document.body.classList.contains("on-cover") || vaultOpen || e.touches.length !== 1) {
+        coverSwipeStart = null;
+        return;
+      }
+      const t = e.touches[0];
+      coverSwipeStart = { x: t.clientX, y: t.clientY, t: performance.now() };
+    }, { passive: true });
+
+    coverStage.addEventListener("touchend", (e) => {
+      if (!coverSwipeStart || !document.body.classList.contains("on-cover") || vaultOpen) {
+        coverSwipeStart = null;
+        return;
+      }
+      const t = e.changedTouches[0];
+      const start = coverSwipeStart;
+      coverSwipeStart = null;
+      if (!t) return;
+      const dx = t.clientX - start.x;
+      const dy = t.clientY - start.y;
+      const dt = performance.now() - start.t;
+      if (dy <= -62 && Math.abs(dy) > Math.abs(dx) * 1.25 && dt <= 750) {
+        const now = performance.now();
+        if (lastCoverSwipeUpAt && now - lastCoverSwipeUpAt <= 1800) {
+          lastCoverSwipeUpAt = 0;
+          openSecretVault();
+        } else {
+          lastCoverSwipeUpAt = now;
+        }
+      }
+    }, { passive: true });
+
+    secretVault.addEventListener("wheel", (e) => {
+      if (!vaultOpen) return;
+      if (vaultScroll.scrollTop <= 0 && e.deltaY < -140) {
+        closeSecretVault();
+      }
+    }, { passive: true });
+
+    secretVault.addEventListener("touchstart", (e) => {
+      if (!vaultOpen || e.touches.length !== 1 || vaultScroll.scrollTop > 2) {
+        vaultSwipeDownStart = null;
+        return;
+      }
+      const t = e.touches[0];
+      vaultSwipeDownStart = { x: t.clientX, y: t.clientY, t: performance.now() };
+    }, { passive: true });
+
+    secretVault.addEventListener("touchend", (e) => {
+      if (!vaultSwipeDownStart || !vaultOpen) return;
+      const t = e.changedTouches[0];
+      const start = vaultSwipeDownStart;
+      vaultSwipeDownStart = null;
+      if (!t) return;
+      const dx = t.clientX - start.x;
+      const dy = t.clientY - start.y;
+      const dt = performance.now() - start.t;
+      if (vaultScroll.scrollTop <= 2 && dy >= 75 && Math.abs(dy) > Math.abs(dx) * 1.25 && dt <= 750) {
+        closeSecretVault();
+      }
+    }, { passive: true });
 
     // Tier 0: Low-res overview cache (144-160 px edge; bounded LRU on mobile to prevent GPU OOM!)
     const overviewCache = new Map();
@@ -3068,6 +3670,10 @@
               fp,
               job.doc,
             );
+            if (job.page === 0 && stored.bitmap && vaultCoverCapturedForDoc !== job.doc) {
+              vaultCoverCapturedForDoc = job.doc;
+              void saveVaultCoverThumb(fp, stored.bitmap);
+            }
             if (mode === "strip" || mode === "grid") {
               const curLeaf = stripLeaves.get(job.page);
               if (curLeaf && stored.edge > curLeaf.drawnEdge) {
@@ -3392,6 +3998,7 @@
         startPanY: panY,
         dx: 0,
         dy: 0,
+        safeCenterY: 0,
         onDone,
       };
 
@@ -3404,8 +4011,10 @@
         stripTrack.style.willChange = "transform";
       } else {
         const sr = pageStage.getBoundingClientRect();
+        const safe = getPageSafeArea(sr);
+        gs.safeCenterY = safe.centerOffsetY;
         gs.dx = clientX - (sr.left + sr.width * 0.5);
-        gs.dy = clientY - (sr.top + sr.height * 0.5);
+        gs.dy = clientY - (sr.top + sr.height * 0.5 + safe.centerOffsetY);
       }
 
       zoomGlideState = gs;
@@ -3425,7 +4034,7 @@
           const curPanX = gs.dx - (gs.dx - gs.startPanX) * relScale;
           const curPanY = gs.dy - (gs.dy - gs.startPanY) * relScale;
           pageHolder.style.transform =
-            `translate3d(calc(-50% + ${curPanX.toFixed(2)}px), calc(-50% + ${curPanY.toFixed(2)}px), 0) scale3d(${relScale.toFixed(5)}, ${relScale.toFixed(5)}, 1)`;
+            `translate3d(calc(-50% + ${curPanX.toFixed(2)}px), calc(-50% + ${(gs.safeCenterY + curPanY).toFixed(2)}px), 0) scale3d(${relScale.toFixed(5)}, ${relScale.toFixed(5)}, 1)`;
         }
 
         if (u < 1) {
@@ -3726,9 +4335,24 @@
       wheelGlideRaf = requestAnimationFrame(stepWheelGlide);
     }
 
+    let viewportUpgradeTimer = 0;
+    let lastLiveScrollUpgradeAt = 0;
+
+    function scheduleViewportUpgrade(delayMs = 65) {
+      if ((mode !== "strip" && mode !== "grid") || pageCount === 0) return;
+      clearTimeout(viewportUpgradeTimer);
+      viewportUpgradeTimer = setTimeout(() => {
+        viewportUpgradeTimer = 0;
+        if (!isZooming && (mode === "strip" || mode === "grid") && pageCount > 0) {
+          upgradeVisibleStripPages();
+        }
+      }, delayMs);
+    }
+
     function stepFlickInertia() {
       if (Math.hypot(flickVx, flickVy) < 0.35) {
         flickRaf = 0;
+        if (mode === "strip" || mode === "grid") scheduleViewportUpgrade(16);
         return;
       }
       if (mode === "page") {
@@ -3746,7 +4370,18 @@
       flickRaf = requestAnimationFrame(stepFlickInertia);
     }
 
-    stripStage.addEventListener("scroll", syncTrail, { passive: true });
+    stripStage.addEventListener("scroll", () => {
+      syncTrail();
+      if (isZooming || (mode !== "strip" && mode !== "grid") || pageCount === 0) return;
+      const now = performance.now();
+      // While scrolling continuously, refresh Priority-1 viewport queue every ~160 ms
+      // AND run a fast final settle pass 65 ms after scroll stops — never leaves pages blurry!
+      if (now - lastLiveScrollUpgradeAt >= 160) {
+        lastLiveScrollUpgradeAt = now;
+        upgradeVisibleStripPages();
+      }
+      scheduleViewportUpgrade(65);
+    }, { passive: true });
 
     function updateUi() {
       const hasDoc = pageCount > 0;
@@ -3946,7 +4581,7 @@
             : spNow[1] === pageIdx && pagePaintStateRight.page === pageIdx
               ? pagePaintStateRight.drawnEdge
               : 0;
-      if (currentDrawn > 0 && bucket < currentDrawn * 1.35) {
+      if (currentDrawn > docOverviewEdge && bucket < currentDrawn * 1.35) {
         return;
       }
 
@@ -4066,34 +4701,48 @@
       isZooming = false;
       if ((mode !== "strip" && mode !== "grid") || pageCount === 0) return;
       const myGen = bumpRenderGen();
-      // Strict Reading-First Priority: rank visible pages strictly by distance to viewport center!
+      // Strict Priority-1 Viewport First: EVERYTHING currently visible in the viewport goes to Lane 0
+      // (sorted center-outward), outer margin preload goes to Lane 1, off-screen gets reclaimed!
       const sr = stripStage.getBoundingClientRect();
       const vcx = sr.left + sr.width * 0.5;
       const vcy = sr.top + sr.height * 0.5;
       const margin = middlePeekState?.held ? 40 : (IS_MOBILE_DEVICE ? 140 : 280);
-      const ranked = [];
+      const onScreen = [];
+      const nearMargin = [];
       for (const [idx, leaf] of stripLeaves) {
         const r = leaf.leafEl.getBoundingClientRect();
+        const inStrictView =
+          r.right >= sr.left &&
+          r.left <= sr.right &&
+          r.bottom >= sr.top &&
+          r.top <= sr.bottom;
         const inView =
-          r.right >= sr.left - margin &&
-          r.left <= sr.right + margin &&
-          r.bottom >= sr.top - margin &&
-          r.top <= sr.bottom + margin;
+          inStrictView ||
+          (r.right >= sr.left - margin &&
+            r.left <= sr.right + margin &&
+            r.bottom >= sr.top - margin &&
+            r.top <= sr.bottom + margin);
         if (inView) {
           visibleStripPages.add(idx);
           const dist = Math.hypot((r.left + r.right) * 0.5 - vcx, (r.top + r.bottom) * 0.5 - vcy);
-          ranked.push({ idx, dist, leaf });
+          if (inStrictView) onScreen.push({ idx, dist, leaf });
+          else nearMargin.push({ idx, dist, leaf });
         } else {
           visibleStripPages.delete(idx);
           reclaimOffscreenCanvas(idx);
         }
       }
-      ranked.sort((a, b) => a.dist - b.dist);
-      if (ranked.length > 0) currentPage = ranked[0].idx;
-      for (let i = 0; i < ranked.length; i += 1) {
-        const { idx, leaf } = ranked[i];
-        // Lane 0 (READING CENTER): nearest 4 pages to viewport center; Lane 1 (VISIBLE): rest center-outward
-        ensurePageRendered(idx, desiredEdgeForLeaf(leaf), myGen, i < 4 ? 0 : 1);
+      onScreen.sort((a, b) => a.dist - b.dist);
+      nearMargin.sort((a, b) => a.dist - b.dist);
+      if (onScreen.length > 0) currentPage = onScreen[0].idx;
+      else if (nearMargin.length > 0) currentPage = nearMargin[0].idx;
+      for (let i = 0; i < onScreen.length; i += 1) {
+        const { idx, leaf } = onScreen[i];
+        ensurePageRendered(idx, desiredEdgeForLeaf(leaf), myGen, 0);
+      }
+      for (let i = 0; i < nearMargin.length; i += 1) {
+        const { idx, leaf } = nearMargin[i];
+        ensurePageRendered(idx, desiredEdgeForLeaf(leaf), myGen, 1);
       }
       if (textSelectMode) hydrateVisibleTextLayers();
       scheduleOverviewWarm(IS_MOBILE_DEVICE ? 80 : 16);
@@ -4215,7 +4864,7 @@
               visibleStripPages.add(idx);
               if (!isZooming) {
                 const leaf = stripLeaves.get(idx);
-                if (leaf) ensurePageRendered(idx, desiredEdgeForLeaf(leaf), renderGen);
+                if (leaf) ensurePageRendered(idx, desiredEdgeForLeaf(leaf), renderGen, 0);
               }
             } else {
               visibleStripPages.delete(idx);
@@ -4408,7 +5057,12 @@
       }
       pageHolder.style.width = `${cssWL + cssWR}px`;
       pageHolder.style.height = `${cssH}px`;
-      pageHolder.style.transform = `translate3d(calc(-50% + ${panX}px), calc(-50% + ${safe.centerOffsetY + panY}px), 0)`;
+      if (middlePeekState && middlePeekState.mode === "page") {
+        // Keep active middle-mouse optical 3.5x loupe transform intact during in-place hi-res upgrade!
+        applyMiddlePeekTransform(middlePeekState);
+      } else {
+        pageHolder.style.transform = `translate3d(calc(-50% + ${panX}px), calc(-50% + ${safe.centerOffsetY + panY}px), 0)`;
+      }
       return { sp, cssWL, cssWR, cssH };
     }
 
@@ -4545,10 +5199,12 @@
       else renderSinglePage(true);
     }
 
-    async function openPdfBytes(buffer, title) {
+    async function openPdfBytes(buffer, title, sampleKey = null) {
       wasmHint.classList.remove("visible");
       docWhisper.textContent = "— OPENING...";
       const docBytes = buffer.byteLength;
+      // Preserve a background copy for the secret local vault before transferring `buffer` to WASM workers
+      const vaultCopy = docBytes <= MAX_VAULT_BYTES ? buffer.slice(0) : null;
       const poolSize = computePoolSize(docBytes);
       ensurePoolSize(poolSize);
       for (const rec of workerPool) rec.ready = false;
@@ -4611,6 +5267,8 @@
         pageSizes = res.sizes;
         docFingerprint = `${docName}:${docBytes}`;
         docOverviewEdge = pageCount <= 120 ? 160 : 144;
+        vaultCoverCapturedForDoc = -1;
+        void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultCopy, sampleKey);
         pushLog("OPEN", `${docName} (${pageCount}p, ${(docBytes / 1048576).toFixed(1)} MB) · ${workerPool.length} workers`);
         currentPage = 0;
         stripZoom = 1.0;
@@ -4695,7 +5353,7 @@
         docWhisper.textContent = `— OPENING ${upperLabel}...`;
         showCinemaLoading(`OPENING ${upperLabel}…`, `OPENING…`);
         pushLog("DL", `downloaded ${(buf.byteLength / 1048576).toFixed(1)} MB`);
-        await openPdfBytes(buf, spec.label);
+        await openPdfBytes(buf, spec.label, key);
       } catch (err) {
         hideLoadingWheel();
         const msg = err instanceof Error ? err.message : String(err);
@@ -5371,6 +6029,8 @@
         flickVx = Math.max(-45, Math.min(45, d.vx));
         flickVy = Math.max(-45, Math.min(45, d.vy));
         flickRaf = requestAnimationFrame(stepFlickInertia);
+      } else if (d.moved) {
+        scheduleViewportUpgrade(20);
       }
     };
     stripStage.addEventListener("pointerup", endStripDrag);
@@ -5629,6 +6289,8 @@
         flickVx = Math.max(-45, Math.min(45, d.vx));
         flickVy = Math.max(-45, Math.min(45, d.vy));
         flickRaf = requestAnimationFrame(stepFlickInertia);
+      } else if (d.moved) {
+        scheduleViewportUpgrade(20);
       }
     };
     pageStage.addEventListener("pointerup", endPageDrag);
@@ -5775,6 +6437,10 @@
       if (mod && (e.key === "0" || e.code === "Numpad0")) {
         e.preventDefault();
         resetZoom();
+        return;
+      }
+      if (e.key === "Escape" && vaultOpen) {
+        closeSecretVault();
         return;
       }
       if (pageCount === 0) return;
@@ -6133,6 +6799,30 @@
     let tiltSmoothedY = 0;
     let tiltRaf = 0;
     let tiltLastTs = 0;
+    const tiltGammaHistory = []; // { t, g }
+    let lastTiltFlickAt = 0;
+
+    function triggerTiltFlickTurn(dir) {
+      if (pageCount === 0) return;
+      try { navigator.vibrate?.(18); } catch {}
+      if (mode === "page") {
+        stepPageSpread(dir, true);
+        return;
+      }
+      const curSp = getSpreadForPage(currentPage);
+      const targetSp = dir > 0 ? getNextSpread(curSp) : getPrevSpread(curSp);
+      if (targetSp.length === 0) return;
+      currentPage = targetSp[0];
+      playSlideSound(dir);
+      const leaf = stripLeaves.get(currentPage);
+      if (leaf) {
+        const sr = stripStage.getBoundingClientRect();
+        const lr = leaf.leafEl.getBoundingClientRect();
+        const destL = stripStage.scrollLeft + (lr.left + lr.width * 0.5) - (sr.left + sr.width * 0.5);
+        const destT = stripStage.scrollTop + (lr.top + lr.height * 0.5) - (sr.top + sr.height * 0.5);
+        smoothGlideTo(destL, destT, 320);
+      }
+    }
 
     function onDeviceOrientationTilt(e) {
       if (!tiltModeEnabled) return;
@@ -6142,9 +6832,37 @@
       if (tiltBaseBeta === null || tiltBaseGamma === null) {
         tiltBaseBeta = e.beta;
         tiltBaseGamma = e.gamma;
+        tiltGammaHistory.length = 0;
       }
-      tiltCurBeta = Math.max(-40, Math.min(40, e.beta - tiltBaseBeta));
-      tiltCurGamma = Math.max(-40, Math.min(40, e.gamma - tiltBaseGamma));
+      const relBeta = Math.max(-40, Math.min(40, e.beta - tiltBaseBeta));
+      const relGamma = Math.max(-45, Math.min(45, e.gamma - tiltBaseGamma));
+      tiltCurBeta = relBeta;
+      tiltCurGamma = relGamma;
+
+      // Mobile fast wrist-tilt flick Left / Right -> Previous / Next page!
+      // Only fires on a rapid outward flick away from neutral (never on the rebound back to center).
+      const now = performance.now();
+      tiltGammaHistory.push({ t: now, g: relGamma });
+      while (tiltGammaHistory.length > 0 && now - tiltGammaHistory[0].t > 240) {
+        tiltGammaHistory.shift();
+      }
+      if (pageCount > 0 && now - lastTiltFlickAt >= 680 && Math.abs(relGamma) >= 15) {
+        for (let i = 0; i < tiltGammaHistory.length - 1; i += 1) {
+          const old = tiltGammaHistory[i];
+          const dtMs = now - old.t;
+          if (dtMs < 55 || dtMs > 230) continue;
+          const dg = relGamma - old.g;
+          const vel = (dg * 1000) / dtMs; // deg / sec
+          const outward = Math.abs(relGamma) > Math.abs(old.g) + 12;
+          if (outward && Math.abs(dg) >= 17 && Math.abs(vel) >= 115) {
+            lastTiltFlickAt = now;
+            tiltGammaHistory.length = 0;
+            tiltSmoothedX = 0;
+            triggerTiltFlickTurn(dg > 0 ? 1 : -1);
+            break;
+          }
+        }
+      }
     }
 
     function recenterPhoneTilt() {
@@ -6301,6 +7019,9 @@
       controlsToast,
       togglePhoneTiltMode,
       recenterPhoneTilt,
+      openSecretVault,
+      closeSecretVault,
+      purgeAllLocalCaches,
       getGloveState: () => gloveCursor.getState(),
       toggleLogsModal,
       getLogsSnapshot,
