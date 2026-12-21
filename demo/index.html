@@ -2236,7 +2236,7 @@
                     fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round" />
             </svg>
             <div class="cover-actions">
-              <button id="btn-download-wec" class="ink-btn" data-download-sample="whole-earth" title="Download Whole Earth Catalog 1968 · HiRes OCR (287 MB)">Download Whole Earth &middot; 287 MB</button>
+              <button id="btn-download-wec" class="ink-btn" data-sample="whole-earth-hires" title="Open Whole Earth Catalog 1968 · HiRes OCR (287 MB) inside reader-core">Open Whole Earth &middot; 287 MB</button>
               <div class="cover-add-wrap">
                 <button id="btn-cover-add" class="ink-btn accent-btn cover-add-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Open local PDF or paste URL to stream">+</button>
                 <div id="cover-add-menu" class="cover-add-menu" role="menu">
@@ -2371,6 +2371,15 @@
     } from "./session-recorder.js";
 
     const SAMPLES = {
+      "whole-earth-hires": {
+        url: "https://huggingface.co/buckets/katospiegel/reader-core-samples/resolve/samples/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
+        releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
+        downloadName: "Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
+        downloadMb: 287,
+        label: "Whole Earth 1968",
+        approxMb: 287,
+        fileSize: 300573867,
+      },
       "whole-earth": {
         url: "https://katospiegel.s3.hf.co/reader-library/samples/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=HFAKFyiDancQxdVHpeVh0AOQ7kWpT8K%2F20261221%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261221T163253Z&X-Amz-Expires=2592000&X-Amz-SignedHeaders=host&X-Amz-Signature=ab6637257d4ca61b161fb78ca7f65e69079c2f196e6088f66fa8a5301a0a499d",
         releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_HiRes_OCR.pdf",
@@ -3279,15 +3288,18 @@
     // -----------------------------------------------------------------------
     const IS_MOBILE_DEVICE =
       /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
-      Boolean(window.matchMedia?.("(pointer: coarse)")?.matches && Math.min(window.screen?.width || 999, window.screen?.height || 999) <= 920);
-    const BUCKETS = IS_MOBILE_DEVICE ? [160, 480, 960, 1600, 2400] : [160, 480, 960, 1600, 2400, 3200, 4800, 6400];
+      (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1) ||
+      Boolean(window.matchMedia?.("(pointer: coarse)")?.matches && Math.min(window.screen?.width || 999, window.screen?.height || 999) <= 920) ||
+      window.innerWidth <= 480;
+    const BUCKETS = IS_MOBILE_DEVICE ? [160, 480, 960, 1440, 1800] : [160, 480, 960, 1600, 2400, 3200, 4800, 6400];
     const MAX_ZOOM_GRID = 64.0;
     const MAX_ZOOM_STRIP = 64.0;
     const MAX_ZOOM_PAGE = 80.0;
     const MIDDLE_PEEK_FACTOR = 6.5;
-    const MAX_HIRES_BITMAPS = IS_MOBILE_DEVICE ? 8 : 64;
-    const MAX_OVERVIEW_BITMAPS = IS_MOBILE_DEVICE ? 110 : 1600;
-    const MOBILE_WARM_RADIUS = 40;
+    const MAX_HIRES_BITMAPS = IS_MOBILE_DEVICE ? 4 : 64;
+    const MAX_OVERVIEW_BITMAPS = IS_MOBILE_DEVICE ? 80 : 1600;
+    const MOBILE_WARM_RADIUS = 24;
+    const MOBILE_CANVAS_BUDGET_BYTES = 36 * 1024 * 1024;
     const OVERVIEW_IDB_NAME = "readerCoreDemoOverviewsV1";
     const OVERVIEW_IDB_STORE = "thumbs";
     const VAULT_IDB_NAME = "readerCoreDemoLibraryV1";
@@ -4100,6 +4112,75 @@
       }
     }
 
+    function measureLiveCanvasBytes() {
+      let bytes = 0;
+      let count = 0;
+      for (const leaf of stripLeaves.values()) {
+        const w = leaf.canvas.width;
+        const h = leaf.canvas.height;
+        if (w > 0 && h > 0) {
+          bytes += w * h * 4;
+          count += 1;
+        }
+      }
+      if (pageCanvas.width > 0 && pageCanvas.height > 0) {
+        bytes += pageCanvas.width * pageCanvas.height * 4;
+        count += 1;
+      }
+      if (pageCanvasRight.width > 0 && pageCanvasRight.height > 0) {
+        bytes += pageCanvasRight.width * pageCanvasRight.height * 4;
+        count += 1;
+      }
+      return { bytes, count };
+    }
+
+    /**
+     * Strict iOS/mobile GPU `<canvas>` surface budget (<= 36 MB).
+     * Prevents WebKit Jetsam / OOM crashes when scrolling or zooming across 60–400+ pages!
+     */
+    function enforceMobileCanvasBudget() {
+      if (!IS_MOBILE_DEVICE || middlePeekState) return;
+      let total = 0;
+      const offscreen = [];
+      const onscreenHi = [];
+      for (const [idx, leaf] of stripLeaves) {
+        const w = leaf.canvas.width;
+        const h = leaf.canvas.height;
+        if (w <= 0 || h <= 0) continue;
+        const sz = w * h * 4;
+        total += sz;
+        if (!visibleStripPages.has(idx)) {
+          offscreen.push({ idx, leaf, sz, dist: Math.abs(idx - currentPage) });
+        } else if (leaf.drawnEdge > docOverviewEdge) {
+          onscreenHi.push({ idx, leaf, sz, dist: Math.abs(idx - currentPage) });
+        }
+      }
+      if (total <= MOBILE_CANVAS_BUDGET_BYTES) return;
+      // Pass 1: release off-screen canvases furthest from currentPage first
+      offscreen.sort((a, b) => b.dist - a.dist);
+      for (const item of offscreen) {
+        if (total <= MOBILE_CANVAS_BUDGET_BYTES) return;
+        item.leaf.canvas.width = 0;
+        item.leaf.canvas.height = 0;
+        item.leaf.drawnEdge = 0;
+        item.leaf.paintedEntry = null;
+        total -= item.sz;
+      }
+      // Pass 2: if still over budget, downscale peripheral on-screen hi-res canvases to overview thumb
+      onscreenHi.sort((a, b) => b.dist - a.dist);
+      for (const item of onscreenHi) {
+        if (total <= MOBILE_CANVAS_BUDGET_BYTES) return;
+        const ov = overviewCache.get(item.idx);
+        if (ov && ov.bitmap) {
+          const newSz = ov.bitmap.width * ov.bitmap.height * 4;
+          if (newSz < item.sz) {
+            paintEntryAtomically(item.leaf.canvas, ov, item.leaf);
+            total -= (item.sz - newSz);
+          }
+        }
+      }
+    }
+
     /**
      * Reclaim heavy off-screen `<canvas>` GPU backing buffers!
      * Downscales off-screen hi-res canvases (e.g. 1600/3200 px = 14-56 MB each!)
@@ -4110,7 +4191,7 @@
       if (visibleStripPages.has(idx) || middlePeekState) return;
       const leaf = stripLeaves.get(idx);
       if (!leaf || leaf.drawnEdge === 0) return;
-      if (IS_MOBILE_DEVICE && Math.abs(idx - currentPage) > MOBILE_WARM_RADIUS + 20) {
+      if (IS_MOBILE_DEVICE && Math.abs(idx - currentPage) > MOBILE_WARM_RADIUS + 8) {
         leaf.canvas.width = 0;
         leaf.canvas.height = 0;
         leaf.drawnEdge = 0;
@@ -5943,6 +6024,7 @@
         ensurePageRendered(idx, desired, myGen, 1);
       }
       if (textSelectMode) hydrateVisibleTextLayers();
+      enforceMobileCanvasBudget();
       scheduleOverviewWarm(IS_MOBILE_DEVICE ? 80 : 16);
     }
 
@@ -6392,6 +6474,31 @@
       pendingPinAnchor = null;
       stripStage.classList.toggle("active", mode === "strip" || mode === "grid");
       pageStage.classList.toggle("active", mode === "page");
+      if (IS_MOBILE_DEVICE) {
+        if (mode === "page") {
+          // Release all hidden broadsheet `<canvas>` GPU buffers while inspecting a single page on mobile
+          for (const leaf of stripLeaves.values()) {
+            if (leaf.canvas.width > 0 || leaf.canvas.height > 0) {
+              leaf.canvas.width = 0;
+              leaf.canvas.height = 0;
+              leaf.drawnEdge = 0;
+              leaf.paintedEntry = null;
+            }
+          }
+        } else {
+          // Release hidden single-page hi-res `<canvas>` GPU buffers when returning to Grid/Strip on mobile
+          pageCanvas.width = 0;
+          pageCanvas.height = 0;
+          pageCanvasRight.width = 0;
+          pageCanvasRight.height = 0;
+          pagePaintState.page = -1;
+          pagePaintState.drawnEdge = 0;
+          pagePaintState.paintedEntry = null;
+          pagePaintStateRight.page = -1;
+          pagePaintStateRight.drawnEdge = 0;
+          pagePaintStateRight.paintedEntry = null;
+        }
+      }
       updateUi();
       if (mode === "strip" || mode === "grid") buildBroadsheetDom(returnAnchor);
       else renderSinglePage(true);
@@ -6407,17 +6514,17 @@
     /**
      * Universal Pure-PDF Viewport-First, Zoom-Adaptive HTTP Range Streaming (ZERO sidecars!):
      * Streams ONLY the exact page(s) currently visible in the viewport directly from the remote PDF:
-     *   - <= 512 px   : already painted from PDF `/Thumb` (0 ms!)
-     *   - 513..1650px : streams PDF `/Alternates` 1/3-scale proxies via HTTP 206 Range!
-     *   - > 1650 px   : streams full-res 1024x1024 tiles or full JPEG XObject via HTTP 206 Range!
+     *   - <= docOverviewEdge : already painted from PDF `/Thumb` (0 ms!)
+     *   - mid zoom           : streams PDF `/Alternates` 1/3-scale proxies or scaled JPEG via HTTP 206 Range!
+     *   - deep zoom          : streams full-res 1024x1024 tiles or full JPEG XObject via HTTP 206 Range!
      */
     function streamViewportPageViaRange(pageIdx, desiredEdge, myDoc) {
       const rpdf = activeRangePdf;
       if (!rpdf || myDoc !== docGen) return;
-      if (desiredEdge <= 512 && overviewCache.has(pageIdx)) return;
+      if (desiredEdge <= docOverviewEdge && overviewCache.has(pageIdx)) return;
       const wantHi = desiredEdge > 1650;
-      const maxEdge = IS_MOBILE_DEVICE ? 2400 : 4800;
-      const targetEdge = wantHi ? maxEdge : Math.min(1650, Math.max(800, Math.round(desiredEdge)));
+      const maxEdge = IS_MOBILE_DEVICE ? 1800 : 4800;
+      const targetEdge = wantHi ? maxEdge : Math.min(IS_MOBILE_DEVICE ? 1440 : 1650, Math.max(640, Math.round(desiredEdge)));
       const cached = lruGet(pageIdx);
       if (cached && cached.edge >= targetEdge * 0.88) return;
       const active = streamPageInFlight.get(pageIdx);
@@ -6443,6 +6550,7 @@
           const leaf = stripLeaves.get(pageIdx);
           if (leaf && (mode === "strip" || mode === "grid")) {
             paintEntryAtomically(leaf.canvas, stored, leaf);
+            enforceMobileCanvasBudget();
           }
           if (mode === "page") {
             const sp = getSpreadForPage(currentPage);
@@ -6956,6 +7064,9 @@
         const t0 = performance.now();
         const rpdf = new RemoteRangePdf(url, {
           knownFileSize,
+          maxBlocks: IS_MOBILE_DEVICE ? 384 : 1536,
+          maxObjCache: IS_MOBILE_DEVICE ? 1800 : 6000,
+          maxObjStmCache: IS_MOBILE_DEVICE ? 20 : 48,
           onLog: (tag, msg) => pushLog(tag, msg),
         });
         const info = await rpdf.open(tx.controller.signal);
@@ -6977,6 +7088,7 @@
           );
           decodedThumbs = await rpdf.streamAllThumbnails({
             signal: tx.controller.signal,
+            maxThumbEdge: IS_MOBILE_DEVICE ? 256 : 0,
             onProgress: (gotBytes, totalBytes, doneCount, totalCount) => {
               const pct = Math.min(99, Math.round((doneCount / Math.max(1, totalCount)) * 100));
               const gotMb = (gotBytes / 1048576).toFixed(1);
@@ -7033,7 +7145,7 @@
         docStreamingPending = true;
         activeRangePdf = rpdf;
         docFingerprint = `${docName}:${info.fileSize}`;
-        docOverviewEdge = 512;
+        docOverviewEdge = IS_MOBILE_DEVICE ? 256 : 512;
         vaultCoverCapturedForDoc = -1;
         if (sampleKey || url) {
           void savePdfToVault(docFingerprint, docName, info.fileSize, pageCount, null, sampleKey, url);
@@ -9555,6 +9667,14 @@
         isSpreadView: pageHolder.classList.contains("is-spread"),
         overviewCount: overviewCache.size,
         hiResCount: hiResLru.size,
+        ...(() => {
+          const m = measureLiveCanvasBytes();
+          return { canvasBytes: m.bytes, canvasCount: m.count };
+        })(),
+        rangeCache: activeRangePdf ? activeRangePdf.getCacheStats() : null,
+        jsHeapBytes: performance.memory?.usedJSHeapSize || null,
+        isMobile: IS_MOBILE_DEVICE,
+        docStreamingPending,
         workerRenderCalls,
         minZoom: computeMinZoom(),
         maxZoom: mode === "page" ? MAX_ZOOM_PAGE : mode === "grid" ? MAX_ZOOM_GRID : MAX_ZOOM_STRIP,

@@ -207,7 +207,10 @@ const KW_ENDSTREAM = new Uint8Array([101, 110, 100, 115, 116, 114, 101, 97, 109]
  * CORS + `Accept-Ranges: bytes` server with ZERO sidecar files!
  */
 export class RemoteRangePdf {
-  constructor(url, { fetchFn = null, onLog = null, knownFileSize = 0 } = {}) {
+  constructor(
+    url,
+    { fetchFn = null, onLog = null, knownFileSize = 0, maxBlocks = 1536, maxObjCache = 6000, maxObjStmCache = 48 } = {},
+  ) {
     this.url = url;
     // Wrap globalThis.fetch so calling it never triggers browser `TypeError: Illegal invocation`!
     this.fetchFn = fetchFn || ((u, init) => globalThis.fetch(u, init));
@@ -218,6 +221,9 @@ export class RemoteRangePdf {
     this.trailer = null;
     this.objCache = new Map();
     this.objStmCache = new Map();
+    this.maxBlocks = Math.max(64, maxBlocks);
+    this.maxObjCache = Math.max(256, maxObjCache);
+    this.maxObjStmCache = Math.max(8, maxObjStmCache);
     this.pages = []; // [{ pageRef, width, height, rotate, thumbRef, xobjects: Map, contentsRef }]
     this.rangeRequests = 0;
     this.bytesFetched = 0;
@@ -226,6 +232,28 @@ export class RemoteRangePdf {
     this.blockSize = 16384;
     this.blocks = new Map();
     this.blockInFlight = new Map(); // blockIdx -> Promise<void> (dedupes concurrent reads of same block!)
+  }
+
+  getCacheStats() {
+    let blockBytes = 0;
+    for (const blk of this.blocks.values()) blockBytes += blk.byteLength;
+    return {
+      blockCount: this.blocks.size,
+      blockBytes,
+      objCacheSize: this.objCache.size,
+      objStmCacheSize: this.objStmCache.size,
+      bytesFetched: this.bytesFetched,
+      rangeRequests: this.rangeRequests,
+    };
+  }
+
+  _putObjCache(objNum, val) {
+    if (this.objCache.has(objNum)) this.objCache.delete(objNum);
+    this.objCache.set(objNum, val);
+    while (this.objCache.size > this.maxObjCache) {
+      const oldest = this.objCache.keys().next().value;
+      this.objCache.delete(oldest);
+    }
   }
 
   async fetchRange(start, end, signal) {
@@ -261,7 +289,13 @@ export class RemoteRangePdf {
     const missing = [];
     const waitPromises = [];
     for (let b = firstBlk; b <= lastBlk; b += 1) {
-      if (this.blocks.has(b)) continue;
+      if (this.blocks.has(b)) {
+        // Refresh LRU recency
+        const hit = this.blocks.get(b);
+        this.blocks.delete(b);
+        this.blocks.set(b, hit);
+        continue;
+      }
       if (this.blockInFlight.has(b)) {
         waitPromises.push(this.blockInFlight.get(b));
       } else {
@@ -280,11 +314,13 @@ export class RemoteRangePdf {
             const lo = (b - b0) * this.blockSize;
             const hi = Math.min(raw.length, lo + this.blockSize);
             if (hi > lo) {
-              this.blocks.set(b, raw.subarray(lo, hi));
+              // Copy each 16 KiB slice so one retained block never pins an entire 1 MiB span buffer!
+              if (this.blocks.has(b)) this.blocks.delete(b);
+              this.blocks.set(b, raw.slice(lo, hi));
             }
           }
-          // Keep block cache bounded (~24 MiB)
-          while (this.blocks.size > 1536) {
+          // Keep block cache strictly bounded (e.g. 6 MiB on mobile, 24 MiB on desktop)
+          while (this.blocks.size > this.maxBlocks) {
             const oldest = this.blocks.keys().next().value;
             this.blocks.delete(oldest);
           }
@@ -503,7 +539,7 @@ export class RemoteRangePdf {
       // Compressed object inside an /ObjStm
       const stmMap = await this.loadObjStm(loc.stmObj, signal);
       const val = stmMap.get(objNum) ?? null;
-      this.objCache.set(objNum, val);
+      this._putObjCache(objNum, val);
       return val;
     }
 
@@ -531,16 +567,21 @@ export class RemoteRangePdf {
         dataOffset: loc.offset + dataStart,
         length: typeof length === "number" ? length : 0,
       };
-      this.objCache.set(objNum, streamObj);
+      this._putObjCache(objNum, streamObj);
       return streamObj;
     }
 
-    this.objCache.set(objNum, val);
+    this._putObjCache(objNum, val);
     return val;
   }
 
   async loadObjStm(stmObjNum, signal) {
-    if (this.objStmCache.has(stmObjNum)) return this.objStmCache.get(stmObjNum);
+    if (this.objStmCache.has(stmObjNum)) {
+      const hit = this.objStmCache.get(stmObjNum);
+      this.objStmCache.delete(stmObjNum);
+      this.objStmCache.set(stmObjNum, hit);
+      return hit;
+    }
     const stm = await this.getObject({ ref: stmObjNum }, signal);
     if (!stm || !stm.__stream) return new Map();
     const raw = await this.readSlice(stm.dataOffset, stm.length, signal);
@@ -566,6 +607,10 @@ export class RemoteRangePdf {
       map.set(num, val);
     }
     this.objStmCache.set(stmObjNum, map);
+    while (this.objStmCache.size > this.maxObjStmCache) {
+      const oldest = this.objStmCache.keys().next().value;
+      this.objStmCache.delete(oldest);
+    }
     return map;
   }
 
@@ -651,7 +696,7 @@ export class RemoteRangePdf {
    * Stream ALL `/Thumb` JPEG images directly from the remote PDF via coalesced HTTP Range
    * requests (sorted by file offset -> typically 1–4 Range requests total!) and decode via createImageBitmap.
    */
-  async streamAllThumbnails({ signal, onProgress = null } = {}) {
+  async streamAllThumbnails({ signal, onProgress = null, maxThumbEdge = 0 } = {}) {
     // 1) Resolve every page's `/Thumb` stream metadata in parallel (16-way HTTP/2 multiplexed!)
     await this.prefetchObjects(this.pages.map((p) => p.thumbRef), signal, 16);
     const entries = [];
@@ -660,7 +705,13 @@ export class RemoteRangePdf {
       if (!tref) continue;
       const stm = await this.getObject(tref, signal);
       if (stm?.__stream && stm.length > 0 && (stm.dict["/Filter"] === "/DCTDecode" || (Array.isArray(stm.dict["/Filter"]) && stm.dict["/Filter"][0] === "/DCTDecode"))) {
-        entries.push({ page: i, offset: stm.dataOffset, length: stm.length });
+        entries.push({
+          page: i,
+          offset: stm.dataOffset,
+          length: stm.length,
+          pxW: Number(stm.dict["/Width"] || 0),
+          pxH: Number(stm.dict["/Height"] || 0),
+        });
       }
     }
     if (entries.length === 0) return [];
@@ -694,7 +745,20 @@ export class RemoteRangePdf {
           g.items.map(async (item) => {
             const rel = item.offset - g.start;
             const jpeg = buf.subarray(rel, rel + item.length);
-            const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
+            const blob = new Blob([jpeg], { type: "image/jpeg" });
+            let opts;
+            if (maxThumbEdge > 0 && item.pxW > 0 && item.pxH > 0) {
+              const longest = Math.max(item.pxW, item.pxH);
+              if (longest > maxThumbEdge) {
+                const sc = maxThumbEdge / longest;
+                opts = {
+                  resizeWidth: Math.max(1, Math.round(item.pxW * sc)),
+                  resizeHeight: Math.max(1, Math.round(item.pxH * sc)),
+                  resizeQuality: "medium",
+                };
+              }
+            }
+            const bitmap = opts ? await createImageBitmap(blob, opts) : await createImageBitmap(blob);
             results.push({ page: item.page, bitmap });
           }),
         );
