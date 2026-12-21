@@ -539,7 +539,15 @@ fn mixed_content_streams_carry_operands_paths_and_cancellation() {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::none());
     encoder.write_all(&data).unwrap();
     let compressed = encoder.finish().unwrap();
-    for with_image in [false, true] {
+    for (filter, with_image) in [
+        ("/Filter [/FlateDecode]", false),
+        ("/Filter [/FlateDecode] /DecodeParms [null]", false),
+        (
+            "/Filter /FlateDecode /DecodeParms << /Predictor 1 >>",
+            false,
+        ),
+        ("/Filter /FlateDecode /DecodeParms << >>", true),
+    ] {
         let mut last = String::from("h f Q 0 .6 0 rg 155 115 20 20 re f");
         if with_image {
             last.push_str(" q 20 0 0 20 155 50 cm /Im Do Q");
@@ -553,12 +561,16 @@ fn mixed_content_streams_carry_operands_paths_and_cancellation() {
                 .to_vec(),
             stream("", b"q 0 0"),
             stream("", b"1 rg 40 40 m"),
-            stream("/Filter [/FlateDecode]", &compressed),
+            stream(filter, &compressed),
             stream("", last.as_bytes()),
             red_image(),
         ]);
         let drawn = draw(&pdf, 400);
-        assert_eq!(drawn.path == Some(RenderPath::MassiveFlate), !with_image);
+        assert_eq!(
+            drawn.path == Some(RenderPath::MassiveFlate),
+            !with_image,
+            "{filter}"
+        );
         assert_near(drawn.at((70., 110.), SQUARE), BLUE, "open contour");
         assert_near(drawn.at((160., 120.), SQUARE), GREEN, "restored fill");
         assert_near(
@@ -613,6 +625,33 @@ fn a_state_with_a_dash_is_not_reduced_to_its_line_width() {
     assert_near(drawn.at((30., 90.), SQUARE), RED, "on");
     assert_near(drawn.at((50., 90.), SQUARE), WHITE, "gap from gs");
     assert_near(drawn.at((18., 90.), SQUARE), RED, "cap from gs");
+}
+
+#[test]
+fn a_positive_width_keeps_its_coverage_after_scaling() {
+    // A quarter-pixel stroke through a pixel centre is one quarter ink.
+    // Setting the width before a transform or restoring the default cap
+    // must not turn it into a zero-width device hairline.
+    for program in [
+        ".25 w 20 50.5 m 180 50.5 l S",
+        "1 J 0 J .25 w 20 50.5 m 180 50.5 l S",
+        "1 w .25 0 0 .25 0 0 cm 80 202 m 720 202 l S",
+        ".25 0 0 .25 0 0 cm 80 202 m 720 202 l S",
+        ".25 w q 3 w Q 20 50.5 m 180 50.5 l S",
+    ] {
+        let drawn = draw(&one_page(SQUARE, "<< >>", program, vec![]), 200);
+        assert_near(drawn.at((90., 50.), SQUARE), [191; 3], program);
+    }
+}
+
+#[test]
+fn dash_visibility_depends_on_the_transform_at_stroke_time() {
+    for style in ["[1 1] 0 d", "[1 1] 0 % offset\n d", "[1 1] 0 d q [] 0 d Q"] {
+        let ops = format!("{style} .1 0 0 .1 0 0 cm 20 w 100 300 m 1800 300 l S");
+        let drawn = draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200);
+        assert_eq!(drawn.path, Some(RenderPath::FastVector), "{style}");
+        assert_near(drawn.at((90., 30.), SQUARE), [128; 3], "half ink");
+    }
 }
 
 #[test]

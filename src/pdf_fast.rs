@@ -1522,19 +1522,26 @@ fn try_render_page_fast_with_session(
         }
     }
 
+    if dense {
+        return Ok(None);
+    }
     // Fast-Path 3: Sub-pixel dash duty-cycle OR giant path (>40k segments)
     // OR deep recursive Form XObject LOD culling.
     let maybe_fast_vector = max_form_nodes > 20_000
         || page.page_stream().is_some_and(|s| {
+            // A streamed refusal already considered every supported graphics
+            // operator. Only the separate form-tree interpreter can still help.
+            if streamed {
+                return s.windows(2).any(|op| op == b"Do");
+            }
             // A rectangle can describe four edges with as little as ten
-            // bytes. Check caps and pending clips even on very small pages.
-            s.len() >= 2 * GIANT_PATH_SEGMENTS
-                || has_dash_operator_bytes(s)
-                || s.windows(2)
-                    .any(|p| p[0] <= b' ' && matches!(p[1], b'J' | b'W' | b'w' | b'v'))
+            // bytes. Check short pages for strokes, clips and implicit curves.
+            s.len() >= 2 * GIANT_PATH_SEGMENTS || has_vector_operator(s)
         });
-    if maybe_fast_vector && !dense {
-        if let Some(raster) = try_render_fast_vector(page, base_transform, width, height)? {
+    if maybe_fast_vector {
+        if let Some(raster) =
+            try_render_fast_vector(page, base_transform, width, height, !streamed)?
+        {
             return Ok(Some((raster, RenderPath::FastVector)));
         }
     }
@@ -1542,34 +1549,15 @@ fn try_render_page_fast_with_session(
     Ok(None)
 }
 
-/// Fast O(N) byte check for whether a PDF content stream can possibly contain
-/// a `d` (setdash) operator (`[dashArray] dashPhase d`). Avoids false positives
-/// on text words like `" de"` while matching every valid PDF dash invocation.
-fn has_dash_operator_bytes(s: &[u8]) -> bool {
-    let n = s.len();
-    for i in 1..n {
-        if s[i] == b'd'
-            && s[i - 1] <= b' '
-            && (i + 1 == n
-                || s[i + 1] <= b' '
-                || matches!(s[i + 1], b'/' | b'[' | b'(' | b'<' | b'%'))
-        {
-            let mut j = i - 1;
-            while j > 0 && s[j] <= b' ' {
-                j -= 1;
-            }
-            while j > 0 && (s[j].is_ascii_digit() || matches!(s[j], b'.' | b'-' | b'+')) {
-                j -= 1;
-            }
-            while j > 0 && s[j] <= b' ' {
-                j -= 1;
-            }
-            if s[j] == b']' {
-                return true;
-            }
-        }
-    }
-    false
+/// Filter only. Text and comments can produce false positives. Inspect
+/// paint operators, since even a default pen may be scaled below a pixel.
+fn has_vector_operator(s: &[u8]) -> bool {
+    s.windows(2).enumerate().any(|(i, pair)| {
+        pair[0] <= b' '
+            && matches!(pair[1], b'S' | b's' | b'B' | b'b' | b'v' | b'W')
+            && s.get(i + 2)
+                .is_none_or(|&b| b <= b' ' || matches!(b, b'*' | b'/' | b'[' | b'(' | b'<' | b'%'))
+    })
 }
 
 /// Convenience entry point for `PdfDoc::render(index, scale)`.
@@ -4019,6 +4007,7 @@ fn try_render_fast_vector(
     base_transform: Affine,
     width: u32,
     height: u32,
+    try_graphics: bool,
 ) -> Result<Option<Raster>> {
     let mut has_subpixel_dash = false;
     let mut has_giant_path = false;
@@ -4029,7 +4018,9 @@ fn try_render_fast_vector(
     let mut has_unsupported = false;
     let mut cur_path_ops = 0usize;
     let mut ctm = base_transform;
-    let mut stack = vec![ctm];
+    let mut width_user = 1.;
+    let mut dash_period = 0.;
+    let mut stack = Vec::new();
     let mut form_names: Vec<Vec<u8>> = Vec::new();
 
     let mut iter = page.typed_operations();
@@ -4040,16 +4031,16 @@ fn try_render_fast_vector(
         }
         match op {
             TypedInstruction::LineCap(c) => needs_geometry |= c.0.as_f64() != 0.,
-            TypedInstruction::LineWidth(w) => needs_geometry |= w.0.as_f64() == 0.,
+            TypedInstruction::LineWidth(w) => width_user = w.0.as_f64(),
             TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
                 clip_count += 1;
                 pending_clip = true;
                 has_unsupported = true;
             }
-            TypedInstruction::SaveState(_) => stack.push(ctm),
+            TypedInstruction::SaveState(_) => stack.push((ctm, width_user, dash_period)),
             TypedInstruction::RestoreState(_) => {
                 if let Some(prev) = stack.pop() {
-                    ctm = prev;
+                    (ctm, width_user, dash_period) = prev;
                 }
             }
             TypedInstruction::Transform(t) => {
@@ -4063,10 +4054,7 @@ fn try_render_fast_vector(
                 ]);
             }
             TypedInstruction::DashPattern(d) => {
-                let sum: f64 = d.0.iter::<f64>().sum();
-                if sum > 0.0 && sum * max_scale_factor(ctm) < SUBPIXEL_DASH_PX {
-                    has_subpixel_dash = true;
-                }
+                dash_period = d.0.iter::<f64>().sum::<f64>();
             }
             TypedInstruction::MoveTo(_)
             | TypedInstruction::LineTo(_)
@@ -4089,13 +4077,18 @@ fn try_render_fast_vector(
             TypedInstruction::FillPathNonZero(_)
             | TypedInstruction::FillPathNonZeroCompatibility(_)
             | TypedInstruction::FillPathEvenOdd(_)
-            | TypedInstruction::StrokePath(_)
+            | TypedInstruction::EndPath(_) => cur_path_ops = 0,
+            TypedInstruction::StrokePath(_)
             | TypedInstruction::CloseAndStrokePath(_)
             | TypedInstruction::FillAndStrokeNonZero(_)
             | TypedInstruction::FillAndStrokeEvenOdd(_)
             | TypedInstruction::CloseFillAndStrokeNonZero(_)
-            | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
-            | TypedInstruction::EndPath(_) => {
+            | TypedInstruction::CloseFillAndStrokeEvenOdd(_) => {
+                // The pen and dash lengths are in user space. A transform
+                // between w/d and the stroke changes both device lengths.
+                let scale = max_scale_factor(ctm);
+                needs_geometry |= width_user * scale < 1.;
+                has_subpixel_dash |= dash_period > 0. && dash_period * scale < SUBPIXEL_DASH_PX;
                 cur_path_ops = 0;
             }
             TypedInstruction::XObject(x) => {
@@ -4115,11 +4108,12 @@ fn try_render_fast_vector(
 
     // Use one path model for compact and streamed geometry. A form or
     // extended graphics state can still require the interpreter below.
-    if needs_geometry
-        || paint_and_clip
-        || clip_count >= canvas::CLIP_RUN
-        || has_giant_path
-        || has_subpixel_dash
+    if try_graphics
+        && (needs_geometry
+            || paint_and_clip
+            || clip_count >= canvas::CLIP_RUN
+            || has_giant_path
+            || has_subpixel_dash)
     {
         if let Some(raster) = graphics::render(page, base_transform, width, height, None)? {
             return Ok(Some(raster));

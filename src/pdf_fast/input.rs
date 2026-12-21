@@ -27,9 +27,7 @@ struct Part<'a> {
 impl<'a> Part<'a> {
     fn new(stream: Stream<'a>) -> Option<Self> {
         let dict = stream.dict();
-        if dict.get::<Object<'_>>(keys::DECODE_PARMS).is_some()
-            || dict.get::<Object<'_>>(b"F").is_some()
-        {
+        if dict.get::<Object<'_>>(b"F").is_some() {
             return None;
         }
         let is_flate = |name: &Name<'_>| matches!(name.as_ref(), b"FlateDecode" | b"Fl");
@@ -47,6 +45,29 @@ impl<'a> Part<'a> {
             }
             _ => return None,
         };
+        // A single filter can have a parallel, one-element parameter
+        // array. With the default predictor the inflated bytes are the
+        // page program itself, regardless of Columns or Colors.
+        let params = match dict.get::<Object<'_>>(keys::DECODE_PARMS) {
+            Some(Object::Array(a)) if flate => {
+                let mut items = a.iter::<Object<'_>>();
+                let first = items.next()?;
+                if items.next().is_some() {
+                    return None;
+                }
+                Some(first)
+            }
+            other => other,
+        };
+        match params {
+            None | Some(Object::Null(_)) => {}
+            Some(Object::Dict(d)) if flate => match d.get::<Object<'_>>(b"Predictor") {
+                None | Some(Object::Null(_)) => {}
+                Some(Object::Number(n)) if n.as_f64() == 1. => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
         Some(Self {
             data: stream.raw_data(),
             flate,
@@ -194,6 +215,35 @@ mod tests {
         Part {
             data: Cow::Owned(encoder.finish().unwrap()),
             flate: true,
+        }
+    }
+
+    #[test]
+    fn predictors_and_filter_chains_stay_with_the_general_decoder() {
+        use hayro::hayro_syntax::Pdf;
+        for spec in [
+            "/Filter /FlateDecode /DecodeParms << /Predictor 2 >>",
+            "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 12 >>]",
+            "/Filter [/ASCII85Decode /FlateDecode] /DecodeParms [null null]",
+        ] {
+            let bytes = format!(
+                "%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R >> endobj
+4 0 obj << {spec} /Length 3 >> stream
+abc
+endstream
+endobj
+trailer << /Root 1 0 R /Size 5 >>
+%%EOF"
+            );
+            let pdf = Pdf::new(std::sync::Arc::new(bytes.into_bytes())).unwrap();
+            let stream = pdf.pages()[0]
+                .raw()
+                .get::<Stream<'_>>(keys::CONTENTS)
+                .unwrap();
+            assert!(Part::new(stream).is_none(), "{spec}");
         }
     }
 

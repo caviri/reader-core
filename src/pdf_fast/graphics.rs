@@ -365,9 +365,10 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 };
             }
             (b"CS" | b"cs", []) => {
-                let rgb = match object? {
-                    b"/DeviceRGB" => true,
-                    b"/DeviceGray" => false,
+                let name = Name::new(object?.strip_prefix(b"/")?)?;
+                let rgb = match name.as_ref() {
+                    b"DeviceRGB" => true,
+                    b"DeviceGray" => false,
                     _ => return None,
                 };
                 if op == b"CS" {
@@ -598,7 +599,8 @@ trailer << /Root 1 0 R /Size 5 >>
         let pdf = document();
         let page = pdf.pages().first().unwrap();
         let ops = br"q 0 0 35 35 re W* n
-.12 .24 .56 rg 2 4 19 7 re f
+/D#65viceRGB cs .12 .24 .56 sc 2 4 19 7 re f
+/DeviceGr#61y CS 0 G
 [3 % ] 999
 2 1] -2 d 1 0 0 RG 1.25 w 3 17 m 21 27 24.75 14 v 31 21 36 15 y S
 BT /Text 6 Tf 1 26 Td (A\(B\) (ET)%\134) Tj ET
