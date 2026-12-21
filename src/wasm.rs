@@ -13,8 +13,8 @@ use wasm_bindgen::prelude::*;
 
 use crate::pdf_fast::{FastPdf, FastPersistentState};
 
-const MAX_RENDER_EDGE: u32 = 3600;
-const MAX_RENDER_PIXELS: f64 = 16_000_000.0;
+const MAX_RENDER_EDGE: u32 = 6400;
+const MAX_RENDER_PIXELS: f64 = 32_000_000.0;
 const UNITS_PER_EM: f64 = 1000.0;
 const LINE_BREAK_EM: f32 = 0.5;
 const WORD_GAP_EM: f32 = 0.7;

@@ -5,6 +5,5 @@
 !docs/*.png
 !demo/og-image.png
 *.pdf
-!demo/samples/*.pdf
 .DS_Store
 Thumbs.db
