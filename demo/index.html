@@ -1776,6 +1776,15 @@
     let riffleAudioBuf = null;
     let riffleFetchPromise = null;
     let riffleFallbackAudio = null;
+    const RIFFLE_SFX_URL = (() => {
+      try {
+        const probe = document.createElement("audio");
+        if (probe.canPlayType && probe.canPlayType('audio/webm; codecs="opus"') !== "") {
+          return "./sfx/page-riffle.webm";
+        }
+      } catch {}
+      return "./sfx/page-riffle.m4a";
+    })();
 
     function primePageRiffleSound() {
       if (!sfxEnabled) return;
@@ -1785,9 +1794,12 @@
           if (!audioCtx) audioCtx = new Ctx();
           if (audioCtx.state === "suspended") void audioCtx.resume();
           if (!riffleAudioBuf && !riffleFetchPromise) {
-            riffleFetchPromise = fetch("./sfx/page-riffle.mp3")
-              .then((r) => (r.ok ? r.arrayBuffer() : null))
-              .then((ab) => (ab && audioCtx ? audioCtx.decodeAudioData(ab.slice(0)) : null))
+            const tryDecode = (url) =>
+              fetch(url)
+                .then((r) => (r.ok ? r.arrayBuffer() : null))
+                .then((ab) => (ab && audioCtx ? audioCtx.decodeAudioData(ab.slice(0)) : null));
+            riffleFetchPromise = tryDecode(RIFFLE_SFX_URL)
+              .catch(() => (RIFFLE_SFX_URL.endsWith(".webm") ? tryDecode("./sfx/page-riffle.m4a") : null))
               .then((decoded) => {
                 if (decoded) riffleAudioBuf = decoded;
               })
@@ -1795,7 +1807,7 @@
           }
         }
         if (!riffleFallbackAudio) {
-          riffleFallbackAudio = new Audio("./sfx/page-riffle.mp3");
+          riffleFallbackAudio = new Audio(RIFFLE_SFX_URL);
           riffleFallbackAudio.preload = "auto";
           riffleFallbackAudio.volume = 0.62;
         }
@@ -1820,7 +1832,7 @@
           return;
         }
         if (!riffleFallbackAudio) {
-          riffleFallbackAudio = new Audio("./sfx/page-riffle.mp3");
+          riffleFallbackAudio = new Audio(RIFFLE_SFX_URL);
           riffleFallbackAudio.volume = 0.62;
         }
         riffleFallbackAudio.currentTime = 0;
