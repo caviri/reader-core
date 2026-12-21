@@ -526,6 +526,78 @@ fn an_invisible_layer_stays_invisible_after_a_long_path() {
     assert_near(drawn.at((160., 90.), SQUARE), BLUE, "after the layer");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_extracted(data: &[u8], name: &str) -> Raster {
+    let path = std::env::temp_dir().join(format!("reader-{name}-{}.pdf", std::process::id()));
+    std::fs::write(&path, data).unwrap();
+    let mut stream = reader_core::StreamingPdf::open(&path).unwrap();
+    let result = stream.render_fit(0, 400);
+    drop(stream);
+    std::fs::remove_file(path).unwrap();
+    result.unwrap()
+}
+
+#[test]
+fn inherited_layer_definitions_apply_at_every_scale() {
+    let pdf = document(vec![
+        b"<< /Type /Catalog /Pages 3 0 R /OCProperties
+             << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>"
+            .to_vec(),
+        stream(
+            "",
+            b"/OC /Note BDC 1 0 0 rg 0 0 150 200 re f EMC
+                     0 0 1 rg 150 0 50 200 re f",
+        ),
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 200 200]
+             /Resources << /Properties << /Note 5 0 R >> >> >>"
+            .to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /Contents 2 0 R >>".to_vec(),
+        b"<< /Type /OCG /Name (Annotations) >>".to_vec(),
+    ]);
+    for side in [100, 400, 800] {
+        let drawn = draw(&pdf, side);
+        assert_near(drawn.at((80., 90.), SQUARE), WHITE, "hidden correction");
+        assert_near(drawn.at((180., 90.), SQUARE), BLUE, "page contents");
+        #[cfg(not(target_arch = "wasm32"))]
+        if side == 400 {
+            assert!(draw_extracted(&pdf, "inherited").rgba == drawn.raster.rgba);
+        }
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn extracting_one_page_preserves_the_catalogs_layer_defaults() {
+    // Source object 2 is an ordinary resource. Only the newly assembled
+    // document uses that number for the page tree.
+    let pdf = document(vec![
+        b"<< /Type /Catalog /Pages 3 0 R /OCPr#6Fperties 7 0 R >>".to_vec(),
+        b"<< /Type /OCG /Name (Labels) >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 200 200] >>".to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /Contents 5 0 R
+             /Resources << /Properties << /Labels 2 0 R /Notes 6 0 R /Both 10 0 R >> >> >>"
+            .to_vec(),
+        stream(
+            "",
+            b"/OC /Labels BDC 0 0 1 rg 10 20 40 160 re f EMC
+                     /OC /Notes BDC 1 0 0 rg 80 20 40 160 re f EMC
+                     /OC /Both BDC 0 1 0 rg 150 20 40 160 re f EMC",
+        ),
+        b"<< /Type /OCG /Name (Notes) >>".to_vec(),
+        b"<< /OCGs [2 0 R 6 0 R 11 0 R] /D 8 0 R >>".to_vec(),
+        b"<< /BaseState 12 0 R /ON 9 0 R >>".to_vec(),
+        b"[2 0 R]".to_vec(),
+        b"<< /Type /OCMD /OCGs [2 0 R 6 0 R] /P /AllOn >>".to_vec(),
+        b"<< /Type /OCG /Name (Unused on this page) >>".to_vec(),
+        b"/O#46F".to_vec(),
+    ]);
+    let expected = draw(&pdf, 400);
+    assert_near(expected.at((30., 80.), SQUARE), BLUE, "visible labels");
+    assert_near(expected.at((100., 80.), SQUARE), WHITE, "hidden notes");
+    assert_near(expected.at((170., 80.), SQUARE), WHITE, "membership policy");
+    assert!(draw_extracted(&pdf, "layers").rgba == expected.raster.rgba);
+}
+
 #[test]
 fn mixed_content_streams_carry_operands_paths_and_cancellation() {
     use flate2::{write::ZlibEncoder, Compression};

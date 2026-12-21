@@ -447,7 +447,8 @@ impl FastPdf {
         let min_vello_pixels: u64 = 12_000;
         #[cfg(not(target_arch = "wasm32"))]
         let min_vello_pixels: u64 = 200_000;
-        if (width as u64) * (height as u64) >= min_vello_pixels
+        let layer_resources = inherited_layer_resources(page);
+        if ((width as u64) * (height as u64) >= min_vello_pixels || layer_resources.is_some())
             && !session.persistent.device_declined.contains(&index)
             && !page_needs_general_renderer(page, &mut session.persistent.general_res)
         {
@@ -500,16 +501,25 @@ impl FastPdf {
                 );
                 let pushed_crop =
                     push_crop_clip_if_needed(page, base_transform, width, height, &mut device);
-                interpret_page_with_form_cache(
-                    page,
-                    self.pdf.xref(),
-                    base_transform,
-                    width,
-                    height,
-                    &mut session.persistent.form_raster_cache,
-                    &mut ictx,
-                    &mut device,
-                );
+                if let Some(resources) = layer_resources {
+                    hayro::hayro_interpret::interpret(
+                        page.typed_operations(),
+                        resources,
+                        &mut ictx,
+                        &mut device,
+                    );
+                } else {
+                    interpret_page_with_form_cache(
+                        page,
+                        self.pdf.xref(),
+                        base_transform,
+                        width,
+                        height,
+                        &mut session.persistent.form_raster_cache,
+                        &mut ictx,
+                        &mut device,
+                    );
+                }
                 if pushed_crop {
                     device.pop_clip_path();
                 }
@@ -562,6 +572,26 @@ impl FastPdf {
         session.persistent.last_path = Some(RenderPath::Hayro);
         Ok(Raster::from_rgba(pw, ph, rgba))
     }
+}
+
+/// Marked content looks up Properties on the supplied dictionary directly.
+/// If the page inherits its Resources, supply that ancestor's dictionary.
+/// A leaf Resources entry replaces the whole dictionary. Annotation
+/// appearances still need the page-level interpreter.
+fn inherited_layer_resources<'p, 'a>(page: &'p Page<'a>) -> Option<&'p Resources<'a>> {
+    if page.raw().contains_key(keys::RESOURCES) || page.raw().contains_key(keys::ANNOTS) {
+        return None;
+    }
+    let mut dict = page.raw().clone();
+    let mut resources = page.resources();
+    while !dict.contains_key(keys::RESOURCES) {
+        resources = resources.parent()?;
+        // The parent is already on the page parser's recursion stack.
+        // Resolve its reference independently, bounded by the resource chain.
+        let id = dict.get_ref(keys::PARENT)?;
+        dict = page.xref().get::<Dict<'_>>(id.into())?;
+    }
+    (!resources.properties.is_empty()).then_some(resources)
 }
 
 /// Whether a page uses something the session device does not draw: a soft
