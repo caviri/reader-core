@@ -37,7 +37,21 @@ const MAX_BANDS: i32 = 8;
 
 /// Bands are halved, down to one a row, until all of them together are
 /// crossed by no more edges than this.
+///
+/// Measured on a path of a million edges, each crossing four hundred rows,
+/// against the union of its pieces worked out by brute force: eight bands
+/// are within 0.61 of a level in 255 on average, four within 0.68, and one
+/// within 2.6, a little dark, because with one band to a row the pieces of
+/// an edge that runs along the row are added where they should be united.
+/// Summing areas, which this replaces, was 21 levels out.
+///
+/// Natively the strips are filled on every core, and that path takes about
+/// a second at four bands. A browser tab has one core, where it took eleven
+/// seconds; the budget there is what brings it down to one band.
+#[cfg(not(target_arch = "wasm32"))]
 const STEP_BUDGET: f64 = 1.2e9;
+#[cfg(target_arch = "wasm32")]
+const STEP_BUDGET: f64 = 5.0e7;
 
 /// A band's height in the units edge ends are rounded to. A step in the
 /// winding number is counted in the same units, so a whole crossing is
