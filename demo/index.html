@@ -149,6 +149,13 @@
       display: none;
     }
 
+    body.is-pinching header.ink-bar,
+    body.is-pinching header.ink-bar .brand,
+    body.is-pinching header.ink-bar .controls,
+    body.is-pinching .page-float-nav {
+      pointer-events: none !important;
+    }
+
     header.ink-bar {
       position: fixed;
       top: calc(26px + env(safe-area-inset-top, 0px));
@@ -5565,12 +5572,16 @@
     function ensurePageRendered(pageIdx, desiredPx, myGen, lane = 1) {
       const myDoc = docGen;
       const bucket = quantizeBucket(desiredPx);
-      const cached = lruGet(pageIdx);
+      const ovEntry = overviewCache.get(pageIdx) || null;
+      const cached =
+        (mode === "strip" || mode === "grid") && bucket <= docOverviewEdge && ovEntry
+          ? ovEntry
+          : lruGet(pageIdx);
       const leaf = stripLeaves.get(pageIdx);
 
       if (cached && cached.edge >= bucket) {
         if ((mode === "strip" || mode === "grid") && leaf) {
-          if (leaf.drawnEdge < cached.edge) {
+          if (leaf.drawnEdge < cached.edge || (cached === ovEntry && leaf.drawnEdge > docOverviewEdge)) {
             paintEntryAtomically(leaf.canvas, cached, leaf);
           }
         } else if (mode === "page") {
@@ -5811,13 +5822,28 @@
       nearMargin.sort((a, b) => a.dist - b.dist);
       if (onScreen.length > 0) currentPage = onScreen[0].idx;
       else if (nearMargin.length > 0) currentPage = nearMargin[0].idx;
+      const mobileBirdseyeCap = IS_MOBILE_DEVICE && onScreen.length > 20 ? docOverviewEdge : Infinity;
+      const maybeDownscaleBloatedLeaf = (idx, leaf, desired) => {
+        if (!leaf || leaf.drawnEdge <= docOverviewEdge) return;
+        const targetBucket = quantizeBucket(desired);
+        const shouldShrink =
+          targetBucket <= docOverviewEdge ||
+          (IS_MOBILE_DEVICE && leaf.drawnEdge > 480 && leaf.drawnEdge > targetBucket * 2);
+        if (!shouldShrink) return;
+        const ov = overviewCache.get(idx);
+        if (ov) paintEntryAtomically(leaf.canvas, ov, leaf);
+      };
       for (let i = 0; i < onScreen.length; i += 1) {
         const { idx, leaf } = onScreen[i];
-        ensurePageRendered(idx, desiredEdgeForLeaf(leaf), myGen, 0);
+        const desired = Math.min(desiredEdgeForLeaf(leaf), mobileBirdseyeCap);
+        maybeDownscaleBloatedLeaf(idx, leaf, desired);
+        ensurePageRendered(idx, desired, myGen, 0);
       }
       for (let i = 0; i < nearMargin.length; i += 1) {
         const { idx, leaf } = nearMargin[i];
-        ensurePageRendered(idx, desiredEdgeForLeaf(leaf), myGen, 1);
+        const desired = Math.min(desiredEdgeForLeaf(leaf), mobileBirdseyeCap);
+        maybeDownscaleBloatedLeaf(idx, leaf, desired);
+        ensurePageRendered(idx, desired, myGen, 1);
       }
       if (textSelectMode) hydrateVisibleTextLayers();
       scheduleOverviewWarm(IS_MOBILE_DEVICE ? 80 : 16);
@@ -7780,17 +7806,21 @@
       pushLog("INPUT", "Trackpad gesture mode active (2-finger pan, pinch zoom, swipe turn)");
     }
 
-    // Safari macOS native 2-finger pinch-to-zoom (`gesturestart`/`gesturechange`)
+    // Safari native 2-finger pinch-to-zoom (`gesturestart`/`gesturechange`):
+    // Always preventDefault() while reading so Safari never triggers native page zoom / Tab Overview,
+    // but only drive zoomBy() on desktop trackpads (touchscreen pinch is handled once by pointer `pinchState`).
     let safariGestureLastScale = 1;
     window.addEventListener("gesturestart", (e) => {
       if (pageCount === 0) return;
       e.preventDefault();
+      if (IS_MOBILE_DEVICE || pinchState || activeTouches.size > 0) return;
       markTrackpadActive();
       safariGestureLastScale = e.scale || 1;
     }, { passive: false });
     window.addEventListener("gesturechange", (e) => {
       if (pageCount === 0) return;
       e.preventDefault();
+      if (IS_MOBILE_DEVICE || pinchState || activeTouches.size > 0) return;
       const s = e.scale || 1;
       const factor = s / Math.max(0.01, safariGestureLastScale);
       safariGestureLastScale = s;
@@ -7803,6 +7833,19 @@
       e.preventDefault();
       safariGestureLastScale = 1;
     }, { passive: false });
+
+    // Block iOS Safari native pull-to-refresh / browser pinch reload while reading a PDF
+    window.addEventListener(
+      "touchmove",
+      (e) => {
+        if (pageCount === 0 || document.body.classList.contains("on-cover") || vaultOpen) return;
+        if (e.target instanceof Element && e.target.closest("#more-menu, #logs-modal, .ct-toast, #cover-add-menu")) {
+          return;
+        }
+        if (e.cancelable) e.preventDefault();
+      },
+      { passive: false },
+    );
 
     // Safari macOS Force Touch trackpad -> hold firmer to trigger 6.5x Archivist Loupe Peek!
     let forceTouchPeekActive = false;
@@ -7927,6 +7970,23 @@
     const activeTouches = new Map(); // pointerId -> { x, y }
     let pinchState = null; // { stage, dist, midX, midY }
     let lastPageTap = { t: 0, x: 0, y: 0 };
+    let lastPinchOrZoomTs = 0;
+    let pinchUiReleaseTimer = 0;
+
+    function setPinchingUi(active) {
+      clearTimeout(pinchUiReleaseTimer);
+      pinchUiReleaseTimer = 0;
+      if (active) {
+        document.body.classList.add("is-pinching");
+      } else {
+        pinchUiReleaseTimer = setTimeout(() => {
+          pinchUiReleaseTimer = 0;
+          if (!pinchState && activeTouches.size === 0) {
+            document.body.classList.remove("is-pinching");
+          }
+        }, 280);
+      }
+    }
 
     const cancelStripHold = () => {
       if (stripDrag?.holdTimer) {
@@ -7945,6 +8005,7 @@
       cancelPageHold();
       activeTouches.clear();
       pinchState = null;
+      document.body.classList.remove("is-pinching");
     });
 
     function startPinchIfTwo(stageName) {
@@ -7968,12 +8029,15 @@
         midX: (pts[0].x + pts[1].x) * 0.5,
         midY: (pts[0].y + pts[1].y) * 0.5,
       };
+      lastPinchOrZoomTs = performance.now();
+      setPinchingUi(true);
       stopMotion();
       return true;
     }
 
     function updatePinchMove() {
       if (!pinchState || activeTouches.size !== 2) return false;
+      lastPinchOrZoomTs = performance.now();
       const pts = Array.from(activeTouches.values());
       const dist = Math.max(12, Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y));
       const midX = (pts[0].x + pts[1].x) * 0.5;
@@ -8083,6 +8147,10 @@
         activeTouches.delete(e.pointerId);
         if (pinchState && activeTouches.size < 2) {
           pinchState = null;
+          const nowTs = performance.now();
+          lastPinchOrZoomTs = nowTs;
+          suppressNextClickUntil = Math.max(suppressNextClickUntil, nowTs + 450);
+          setPinchingUi(false);
           clearTimeout(zoomSettleTimer);
           zoomSettleTimer = setTimeout(upgradeVisibleStripPages, 120);
         }
@@ -8228,6 +8296,7 @@
         panY = 0;
       }
       try { navigator.vibrate?.(12); } catch {}
+      lastPinchOrZoomTs = performance.now();
       return startZoomGlideTo(nextZ, clientX, clientY, 260);
     }
 
@@ -8350,6 +8419,10 @@
         activeTouches.delete(e.pointerId);
         if (pinchState && activeTouches.size < 2) {
           pinchState = null;
+          const nowTs = performance.now();
+          lastPinchOrZoomTs = nowTs;
+          suppressNextClickUntil = Math.max(suppressNextClickUntil, nowTs + 450);
+          setPinchingUi(false);
           clearTimeout(zoomSettleTimer);
           zoomSettleTimer = setTimeout(() => renderSinglePage(true), 120);
         }
@@ -8508,6 +8581,16 @@
     });
 
     btnHome.addEventListener("click", () => {
+      // Ignore stray taps/clicks during or immediately after pinch-zoom or touch drags
+      const nowTs = performance.now();
+      if (
+        pinchState ||
+        activeTouches.size > 0 ||
+        nowTs < suppressNextClickUntil ||
+        nowTs - lastPinchOrZoomTs < 550
+      ) {
+        return;
+      }
       closeMoreMenu();
       stopMotion();
       if (activeBgStreamAbort) {
