@@ -1381,9 +1381,65 @@
       padding: 2px 6px;
       cursor: pointer;
     }
-    .logs-mini-btn:hover {
+    .logs-mini-btn:hover:not(:disabled) {
       background: var(--ink);
       color: var(--bg);
+    }
+    .logs-mini-btn:disabled {
+      opacity: 0.36;
+      cursor: not-allowed;
+    }
+    .logs-mini-btn.is-rec {
+      border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 22%, transparent);
+      color: var(--accent);
+      animation: logs-rec-pulse 1.2s ease-in-out infinite;
+    }
+    @keyframes logs-rec-pulse {
+      0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 38%, transparent); }
+      50% { box-shadow: 0 0 0 4px transparent; }
+    }
+    .logs-recbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 5px 11px;
+      border-bottom: 1px dotted color-mix(in srgb, var(--ink) 24%, transparent);
+    }
+    .logs-rec-status {
+      margin-left: auto;
+      font-size: 9.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 150px;
+    }
+    .logs-rec-status.is-rec {
+      color: var(--accent);
+      font-weight: 800;
+    }
+    .logs-rec-pill {
+      position: fixed;
+      left: max(12px, env(safe-area-inset-left, 0px));
+      bottom: calc(40px + env(safe-area-inset-bottom, 0px));
+      z-index: 139;
+      appearance: none;
+      border: 1.5px solid var(--accent);
+      background: color-mix(in srgb, var(--paper) 95%, transparent);
+      color: var(--accent);
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      padding: 4px 9px;
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+      animation: logs-rec-pulse 1.2s ease-in-out infinite;
+    }
+    .logs-rec-pill[hidden] {
+      display: none !important;
     }
     .logs-counters {
       display: flex;
@@ -2053,14 +2109,23 @@
     <div class="logs-head">
       <span class="logs-title">Live Engine Logs</span>
       <div class="logs-actions">
+        <button id="btn-logs-rec" class="logs-mini-btn" type="button" title="Record zoom, pan, modes, checkpoints &amp; logs">● Rec</button>
         <button id="btn-logs-clear" class="logs-mini-btn" type="button">Clear</button>
         <button id="btn-logs-close" class="logs-mini-btn" type="button" aria-label="Close logs">&times;</button>
       </div>
+    </div>
+    <div class="logs-recbar">
+      <button id="btn-logs-mark" class="logs-mini-btn" type="button" disabled title="Drop a named checkpoint at the current view">Mark</button>
+      <button id="btn-logs-save" class="logs-mini-btn" type="button" disabled title="Save recorded session as gzipped JSON (.rtrace.json.gz)">Save .gz</button>
+      <button id="btn-logs-replay" class="logs-mini-btn" type="button" title="Load &amp; replay a .rtrace.json.gz trace">Replay</button>
+      <span id="logs-rec-status" class="logs-rec-status">idle</span>
+      <input id="logs-trace-file" type="file" accept=".gz,.json,.rtrace.json,.rtrace.json.gz" hidden />
     </div>
     <div id="logs-counters" class="logs-counters"></div>
     <div id="logs-missing" class="logs-missing"></div>
     <div id="logs-body" class="logs-body"></div>
   </aside>
+  <button id="logs-rec-pill" class="logs-rec-pill" type="button" hidden title="Recording active — click to open Live Logs">● REC 00:00</button>
 
   <div id="cinema-veil" class="cinema-veil" aria-hidden="true">
     <canvas id="cinema-dither-canvas"></canvas>
@@ -2078,6 +2143,12 @@
 
   <script type="module">
     import { mountControlsTutorialToast } from "./controls-toast.js";
+    import {
+      DemoSessionRecorder,
+      compressTraceGzip,
+      decompressTraceBytes,
+      traceFileName,
+    } from "./session-recorder.js";
 
     const SAMPLES = {
       "whole-earth": {
@@ -2145,6 +2216,13 @@
     const logsBodyEl = document.getElementById("logs-body");
     const btnLogsClear = document.getElementById("btn-logs-clear");
     const btnLogsClose = document.getElementById("btn-logs-close");
+    const btnLogsRec = document.getElementById("btn-logs-rec");
+    const btnLogsMark = document.getElementById("btn-logs-mark");
+    const btnLogsSave = document.getElementById("btn-logs-save");
+    const btnLogsReplay = document.getElementById("btn-logs-replay");
+    const logsRecStatusEl = document.getElementById("logs-rec-status");
+    const logsTraceFileInput = document.getElementById("logs-trace-file");
+    const logsRecPill = document.getElementById("logs-rec-pill");
 
     // -----------------------------------------------------------------------
     // 0. Procedural TWO-EVENT 5-Variant 35mm Kodak Carousel Slide Projector SFX
@@ -3791,6 +3869,9 @@
       const ts = `${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
       logRing.push({ ts, tag, text });
       if (logRing.length > LOG_CAP) logRing.shift();
+      if (typeof sessionRecorder !== "undefined" && sessionRecorder) {
+        sessionRecorder.captureLog(tag, text);
+      }
       scheduleLogsRender();
     }
 
@@ -3848,7 +3929,221 @@
       logsModal.classList.toggle("open", open);
       btnLogs.classList.toggle("active", open);
       if (open) renderLogsModalNow();
+      syncRecorderControls();
     }
+
+    // --- Session Flight-Recorder (zoom, pan, modes, checkpoints & logs -> .rtrace.json.gz) ---
+    let recTicker = 0;
+    let recBusy = false;
+    let recCustomStatus = null;
+
+    function fmtRecElapsed(ms) {
+      const sec = Math.floor(ms / 1000);
+      return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+    }
+
+    function syncRecorderControls() {
+      if (!sessionRecorder) return;
+      const st = sessionRecorder.getLiveStats();
+      btnLogsRec.classList.toggle("is-rec", st.recording);
+      btnLogsRec.textContent = st.recording ? "■ Stop" : "● Rec";
+      btnLogsMark.disabled = !st.recording || recBusy;
+      btnLogsSave.disabled = (!st.recording && !st.hasTrace) || recBusy;
+      btnLogsReplay.disabled = st.recording || recBusy;
+
+      if (recCustomStatus) {
+        logsRecStatusEl.textContent = recCustomStatus;
+        logsRecStatusEl.classList.toggle("is-rec", st.recording);
+      } else if (st.recording) {
+        logsRecStatusEl.textContent = `REC ${fmtRecElapsed(st.elapsedMs)} · ${st.frames}f`;
+        logsRecStatusEl.classList.add("is-rec");
+      } else if (st.hasTrace) {
+        logsRecStatusEl.textContent = `ready · ${st.frames}f · ${st.events}ev`;
+        logsRecStatusEl.classList.remove("is-rec");
+      } else {
+        logsRecStatusEl.textContent = "idle";
+        logsRecStatusEl.classList.remove("is-rec");
+      }
+
+      const showPill = st.recording && !logsModal.classList.contains("open");
+      logsRecPill.hidden = !showPill;
+      if (showPill) {
+        logsRecPill.textContent = `● REC ${fmtRecElapsed(st.elapsedMs)} · ${st.frames}f`;
+      }
+    }
+
+    function setRecTicker(active) {
+      if (active && !recTicker) {
+        recTicker = setInterval(syncRecorderControls, 400);
+      } else if (!active && recTicker) {
+        clearInterval(recTicker);
+        recTicker = 0;
+      }
+    }
+
+    const sessionRecorder = new DemoSessionRecorder({
+      getSnapshot: () => ({
+        docName,
+        pageCount,
+        mode,
+        paired,
+        theme: document.body.classList.contains("paper-mode") ? "paper" : "darkroom",
+        textSelectMode,
+        tiltModeEnabled,
+        page: currentPage,
+        zoom: middlePeekState
+          ? middlePeekState.baseZoom * middlePeekState.curScale
+          : (zoomGlideState ? zoomGlideState.curZ : (mode === "page" ? pageZoom : mode === "grid" ? gridZoom : stripZoom)),
+        x: mode === "page" ? panX : stripStage.scrollLeft,
+        y: mode === "page" ? panY : stripStage.scrollTop,
+        visibleCount: visibleStripPages.size,
+        paintedPages: Array.from(stripLeaves.values()).filter((l) => l.drawnEdge > 0).length,
+        inFlight: fgInFlightCount + bgInFlightCount,
+        hiResCount: hiResLru.size,
+        overviewCount: overviewCache.size,
+        workerRenderCalls,
+      }),
+      applyState: (st) => {
+        if (typeof st.theme === "string") {
+          const wantPaper = st.theme === "paper";
+          const isPaper = document.body.classList.contains("paper-mode");
+          if (wantPaper !== isPaper) btnTheme.click();
+        }
+        if (typeof st.paired === "boolean" && st.paired !== paired) {
+          paired = st.paired;
+          if ((mode === "strip" || mode === "grid") && pageCount > 0) buildBroadsheetDom();
+          updateUi();
+        }
+        if (typeof st.textSelectMode === "boolean" && st.textSelectMode !== textSelectMode) {
+          textSelectMode = st.textSelectMode;
+          updateUi();
+          if (textSelectMode) hydrateVisibleTextLayers();
+        }
+        if (typeof st.page === "number" && pageCount > 0) {
+          currentPage = Math.max(0, Math.min(pageCount - 1, Math.round(st.page)));
+        }
+        if (typeof st.mode === "string" && st.mode !== mode && pageCount > 0) {
+          setMode(st.mode);
+        }
+      },
+      applyPose: (pose) => {
+        if (pageCount === 0) return;
+        stopMotion();
+        if (pose.mode === "page" || mode === "page") {
+          const targetPage = Math.max(0, Math.min(pageCount - 1, Math.round(pose.page || 0)));
+          const pageChanged = targetPage !== currentPage;
+          currentPage = targetPage;
+          pageZoom = Math.max(0.35, Math.min(MAX_ZOOM_PAGE, pose.zoom || 1));
+          panX = pose.x || 0;
+          panY = pose.y || 0;
+          if (pageChanged) renderSinglePage(true);
+          else applyPageVisualInstant();
+        } else {
+          const minZ = computeMinZoom();
+          const maxZ = mode === "grid" ? MAX_ZOOM_GRID : MAX_ZOOM_STRIP;
+          const nextZ = Math.max(minZ, Math.min(maxZ, pose.zoom || 1));
+          const changedZ = Math.abs(nextZ - (mode === "grid" ? gridZoom : stripZoom)) > 0.001;
+          if (mode === "grid") gridZoom = nextZ;
+          else stripZoom = nextZ;
+          if (changedZ) applyBroadsheetScaleInstant();
+          stripStage.scrollLeft = Math.max(0, pose.x || 0);
+          stripStage.scrollTop = Math.max(0, pose.y || 0);
+          clearTimeout(zoomSettleTimer);
+          zoomSettleTimer = setTimeout(upgradeVisibleStripPages, 120);
+        }
+      },
+      pushLog,
+      onStateChange: syncRecorderControls,
+    });
+
+    btnLogsRec.addEventListener("click", () => {
+      recCustomStatus = null;
+      if (sessionRecorder.isRecording()) {
+        sessionRecorder.stop();
+        setRecTicker(false);
+      } else {
+        sessionRecorder.start();
+        setRecTicker(true);
+      }
+      syncRecorderControls();
+    });
+
+    btnLogsMark.addEventListener("click", () => {
+      sessionRecorder.addCheckpoint();
+      syncRecorderControls();
+    });
+
+    btnLogsSave.addEventListener("click", async () => {
+      const trace = sessionRecorder.isRecording() ? sessionRecorder.stop() : sessionRecorder.getLastTrace();
+      setRecTicker(false);
+      if (!trace) return;
+      recBusy = true;
+      recCustomStatus = "gzipping…";
+      syncRecorderControls();
+      try {
+        const { bytes, compressed, rawBytes } = await compressTraceGzip(trace);
+        const filename = traceFileName(trace, compressed);
+        const blob = new Blob([bytes], {
+          type: compressed ? "application/gzip" : "application/json",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        const rawKb = (rawBytes / 1024).toFixed(1);
+        const outKb = (bytes.byteLength / 1024).toFixed(1);
+        recCustomStatus = `${outKb}KB${compressed ? " gz" : ""}`;
+        pushLog("REC", `saved ${filename} (${rawKb}KB -> ${outKb}KB${compressed ? " gzip" : ""})`);
+      } catch (err) {
+        recCustomStatus = "save err";
+        pushLog("ABORT", `trace save failed: ${err?.message || err}`);
+      } finally {
+        recBusy = false;
+        syncRecorderControls();
+      }
+    });
+
+    btnLogsReplay.addEventListener("click", () => {
+      logsTraceFileInput.value = "";
+      logsTraceFileInput.click();
+    });
+
+    logsTraceFileInput.addEventListener("change", async () => {
+      const file = logsTraceFileInput.files?.[0];
+      if (!file) return;
+      recBusy = true;
+      recCustomStatus = "loading…";
+      syncRecorderControls();
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const trace = await decompressTraceBytes(buf);
+        pushLog("REPLAY", `${file.name} (${trace.frames.length}f · ${(trace.summary?.durationMs || 0)}ms)`);
+        const res = await sessionRecorder.replay(trace, {
+          speed: 1.5,
+          onProgress: (i, n) => {
+            recCustomStatus = `replay ${i}/${n}`;
+            syncRecorderControls();
+          },
+        });
+        recCustomStatus = `p95 ${res.frameP95Ms}ms`;
+        pushLog("REPLAY", `done (${res.framesApplied}f · p95 ${res.frameP95Ms}ms · drops>33ms: ${res.droppedFrames33ms})`);
+      } catch (err) {
+        recCustomStatus = "replay err";
+        pushLog("ABORT", `replay failed: ${err?.message || err}`);
+      } finally {
+        recBusy = false;
+        syncRecorderControls();
+      }
+    });
+
+    logsRecPill.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleLogsModal(true);
+    });
 
     btnLogs.addEventListener("click", () => {
       closeMoreMenu();
@@ -7763,6 +8058,7 @@
       getGloveState: () => gloveCursor.getState(),
       toggleLogsModal,
       getLogsSnapshot,
+      recorder: sessionRecorder,
       setPaired: (v) => {
         paired = Boolean(v);
         if ((mode === "strip" || mode === "grid") && pageCount > 0) buildBroadsheetDom();
