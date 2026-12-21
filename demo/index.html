@@ -2002,6 +2002,7 @@
       </div>
 
       <div class="controls">
+        <button id="btn-stream-status" class="ink-btn is-downloading hidden" type="button" title="Streaming full 350 DPI PDF in background — click to stop">Stream 0%</button>
         <label class="ink-btn accent-btn" for="file-input">Open</label>
         <input id="file-input" type="file" accept="application/pdf,.pdf" class="hidden" />
         <button id="btn-mode" class="ink-btn active" disabled title="Cycle view mode: Grid -> Strip -> Page">Mode: Grid</button>
@@ -2173,6 +2174,7 @@
     const SAMPLES = {
       "whole-earth": {
         url: "./samples/whole-earth-1968-ultimate.pdf",
+        rangesUrl: "./samples/whole-earth-1968-ultimate.ranges.json",
         releaseUrl: "https://github.com/caviri/reader-core/releases/download/samples-v1/Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
         downloadName: "Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
         label: "Whole Earth 1968",
@@ -2216,6 +2218,7 @@
     const pageCounter = document.getElementById("page-counter");
 
     const btnHome = document.getElementById("btn-home");
+    const btnStreamStatus = document.getElementById("btn-stream-status");
     const btnMode = document.getElementById("btn-mode");
     const btnPaired = document.getElementById("btn-paired");
     const btnTextMode = document.getElementById("btn-text-mode");
@@ -3501,6 +3504,8 @@
     let docFingerprint = "";
     let docOverviewEdge = 160;
     let docHasEmbeddedThumbs = false;
+    let docStreamingPending = false;
+    let activeBgStreamAbort = null;
     let embedThumbHydrating = false;
     let warmIdleHandle = 0;
     let warmInFlight = false;
@@ -4336,8 +4341,9 @@
     }
 
     function pumpPool() {
-      // While the ~150ms embedded `/Thumb` batch hydration is populating the whole Grid,
-      // keep the single worker free so a heavy full-res decode never stalls overview pop-in.
+      // While streaming preview thumbnails before full WASM bytes arrive, or while initial `/Thumb`
+      // hydration is populating the whole Grid, skip dispatching WASM worker renders.
+      if (docStreamingPending) return;
       if (embedThumbHydrating && workerPool.length === 1) return;
       for (let i = 0; i < workerPool.length; i += 1) {
         const rec = workerPool[i];
@@ -6038,6 +6044,12 @@
     }
 
     async function openPdfBytes(buffer, title, sampleKey = null) {
+      if (activeBgStreamAbort) {
+        activeBgStreamAbort.abort();
+        activeBgStreamAbort = null;
+      }
+      docStreamingPending = false;
+      btnStreamStatus?.classList.add("hidden");
       wasmHint.classList.remove("visible");
       docWhisper.textContent = "— OPENING...";
       const docBytes = buffer.byteLength;
@@ -6319,6 +6331,299 @@
       return buf;
     }
 
+    // Live topbar background-stream pill: hover shows "Stop", click cancels cleanly
+    let bgStreamHover = false;
+    let bgStreamLiveText = "Stream 0%";
+    function updateBgStreamPill(text, visible = true) {
+      if (!btnStreamStatus) return;
+      bgStreamLiveText = text;
+      btnStreamStatus.classList.toggle("hidden", !visible);
+      if (visible) {
+        btnStreamStatus.textContent = bgStreamHover ? "Stop" : bgStreamLiveText;
+      }
+    }
+    btnStreamStatus?.addEventListener("pointerenter", () => {
+      bgStreamHover = true;
+      if (!btnStreamStatus.classList.contains("hidden")) btnStreamStatus.textContent = "Stop";
+    });
+    btnStreamStatus?.addEventListener("pointerleave", () => {
+      bgStreamHover = false;
+      if (!btnStreamStatus.classList.contains("hidden")) btnStreamStatus.textContent = bgStreamLiveText;
+    });
+    btnStreamStatus?.addEventListener("click", () => {
+      if (activeBgStreamAbort) {
+        activeBgStreamAbort.abort();
+        activeBgStreamAbort = null;
+        pushLog("ABORT", "background HiRes stream stopped by user (512px preview stays active)");
+      }
+      updateBgStreamPill("", false);
+    });
+
+    /**
+     * Hot-swap a fully streamed PDF into the WASM worker WITHOUT resetting the user's
+     * current mode, page, zoom, scroll position, or already-painted 512px overview thumbnails!
+     */
+    async function hotSwapStreamedPdfToWasm(buffer, myDocGen, spec, sampleKey) {
+      if (myDocGen !== docGen) return;
+      const docBytes = buffer.byteLength;
+      const vaultCopy = docBytes <= MAX_VAULT_BYTES ? buffer.slice(0) : null;
+      const poolSize = computePoolSize(docBytes);
+      ensurePoolSize(poolSize);
+      for (const rec of workerPool) rec.ready = false;
+      const firstBuf = workerPool.length > 1 ? buffer.slice(0) : buffer;
+      const res = await callSpecificWorker(workerPool[0], { op: "open", buffer: firstBuf }, [firstBuf]);
+      if (myDocGen !== docGen) return;
+      workerPool[0].ready = true;
+      if (workerPool.length > 1) {
+        let remainingBuf = buffer;
+        void (async () => {
+          for (let wi = 1; wi < workerPool.length; wi += 1) {
+            if (myDocGen !== docGen) return;
+            const rec = workerPool[wi];
+            const isLast = wi === workerPool.length - 1;
+            const chunkBuf = isLast ? remainingBuf : remainingBuf.slice(0);
+            if (isLast) remainingBuf = null;
+            try {
+              await callSpecificWorker(rec, { op: "open", buffer: chunkBuf }, [chunkBuf]);
+              if (myDocGen === docGen) {
+                rec.ready = true;
+                pumpPool();
+              }
+            } catch {
+              // Non-fatal
+            }
+          }
+        })();
+      }
+      docHasEmbeddedThumbs = Boolean(res.hasEmbeddedThumbs);
+      docStreamingPending = false;
+      updateBgStreamPill("", false);
+      void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultCopy, sampleKey);
+      pushLog("STREAM", `full 350 DPI + OCR + 64x zoom active (${(docBytes / 1048576).toFixed(1)} MB)`);
+      if (mode === "page") {
+        renderSinglePage(true);
+      } else {
+        upgradeVisibleStripPages();
+      }
+      if (textSelectMode) hydrateVisibleTextLayers();
+    }
+
+    /**
+     * TRUE instant HTTP Range streaming:
+     *   1) Fetch tiny ~2.3 KB `.ranges.json` index -> IMMEDIATELY open the 68-page Grid reader (<100 ms!).
+     *   2) Stream the contiguous 2.95 MiB `/Thumb` slice via real HTTP `Range: bytes=...` (`206 Partial Content`)
+     *      in 4 parallel slices -> paint ALL 68 pages at crisp 512px in <1 second!
+     *   3) Stream the remaining full 431 MB PDF in the background via parallel HTTP Range chunks (reusing the
+     *      already-fetched `/Thumb` bytes!) with a cancelable topbar pill (`Stop` on hover) and hot-swap WASM in-place!
+     */
+    async function streamSampleLive(key, spec, originEl = null) {
+      if (activeBgStreamAbort) {
+        activeBgStreamAbort.abort();
+        activeBgStreamAbort = null;
+      }
+      const rangeResp = await fetch(spec.rangesUrl);
+      if (!rangeResp.ok) return false;
+      const meta = await rangeResp.json();
+      if (!meta || !Array.isArray(meta.sizes) || !Array.isArray(meta.thumbs) || meta.thumbs.length === 0) {
+        return false;
+      }
+
+      // 1) Immediately reset reader state and enter the live Grid view!
+      docGen += 1;
+      const myDocGen = docGen;
+      laneQueues[0].length = 0;
+      laneQueues[1].length = 0;
+      laneQueues[2].length = 0;
+      lruClear();
+      for (const leaf of stripLeaves.values()) {
+        leaf.canvas.width = 0;
+        leaf.canvas.height = 0;
+      }
+      stripLeaves.clear();
+      visibleStripPages.clear();
+      stripTrack.innerHTML = "";
+      textCache.clear();
+      pageEdgeColors.clear();
+      inFlightBucket.clear();
+      failedRenderBucket.clear();
+      pageTextLayer.innerHTML = "";
+      pageTextLayerRight.innerHTML = "";
+      delete pageTextLayer.dataset.populatedFor;
+      delete pageTextLayerRight.dataset.populatedFor;
+      pagePaintState.page = -1;
+      pagePaintState.drawnEdge = 0;
+      pagePaintState.paintedEntry = null;
+      pagePaintStateRight.page = -1;
+      pagePaintStateRight.drawnEdge = 0;
+      pagePaintStateRight.paintedEntry = null;
+
+      docName = spec.label;
+      pageCount = meta.pageCount;
+      pageSizes = meta.sizes;
+      docHasEmbeddedThumbs = true;
+      docStreamingPending = true;
+      docFingerprint = `${docName}:${meta.pdfSize}`;
+      docOverviewEdge = IS_MOBILE_DEVICE ? 256 : 512;
+      vaultCoverCapturedForDoc = -1;
+      currentPage = 0;
+      stripZoom = 1.0;
+      gridZoom = 0.58;
+      pageZoom = 1.0;
+      panX = 0;
+      panY = 0;
+      targetScrollLeft = 0;
+      stripStage.scrollLeft = 0;
+      stripStage.scrollTop = 0;
+      stopDitherCover();
+      coverStage.classList.add("hidden");
+      document.body.classList.remove("on-cover");
+      playPageRiffleSound();
+      setMode("grid");
+      hideLoadingWheel();
+      controlsToast.showOnce?.();
+
+      const totalBytes = meta.pdfSize;
+      const totalMb = Math.max(1, Math.round(totalBytes / 1048576));
+      const bgController = new AbortController();
+      activeBgStreamAbort = bgController;
+      const signal = bgController.signal;
+      updateBgStreamPill(`Stream /Thumb…`, true);
+      pushLog("STREAM", `entered live Grid (${pageCount}p) · fetching 2.95 MB /Thumb slice via HTTP Range`);
+
+      // 2) Fetch the contiguous `/Thumb` slice in 4 parallel HTTP Range requests -> paint all 68 pages in <1s!
+      const thumbStart = Math.min(...meta.thumbs.map((t) => t[0]));
+      const thumbEnd = Math.max(...meta.thumbs.map((t) => t[0] + t[1]));
+      const thumbSpan = thumbEnd - thumbStart;
+      const thumbBuf = new Uint8Array(thumbSpan);
+      const tThumb0 = performance.now();
+
+      const GROUPS = 4;
+      const perGroup = Math.ceil(meta.thumbs.length / GROUPS);
+      let thumbRangeSupported = true;
+      await Promise.all(
+        Array.from({ length: GROUPS }, async (_, g) => {
+          const i0 = g * perGroup;
+          const i1 = Math.min(meta.thumbs.length, i0 + perGroup);
+          if (i0 >= i1) return;
+          const rStart = meta.thumbs[i0][0];
+          const rEnd = meta.thumbs[i1 - 1][0] + meta.thumbs[i1 - 1][1] - 1;
+          const resp = await fetch(spec.url, { headers: { Range: `bytes=${rStart}-${rEnd}` }, signal });
+          if (resp.status !== 206) {
+            thumbRangeSupported = false;
+            return;
+          }
+          const sliceBytes = new Uint8Array(await resp.arrayBuffer());
+          if (myDocGen !== docGen || signal.aborted) return;
+          thumbBuf.set(sliceBytes, rStart - thumbStart);
+          await Promise.all(
+            Array.from({ length: i1 - i0 }, async (_, k) => {
+              const pIdx = i0 + k;
+              const [off, len] = meta.thumbs[pIdx];
+              const localOff = off - rStart;
+              const jpeg = sliceBytes.subarray(localOff, localOff + len);
+              try {
+                const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
+                if (myDocGen !== docGen) {
+                  bitmap.close();
+                  return;
+                }
+                const entry = { edge: Math.max(bitmap.width, bitmap.height), bitmap };
+                overviewCache.set(pIdx, entry);
+                const leaf = stripLeaves.get(pIdx);
+                if (leaf && leaf.drawnEdge === 0) {
+                  paintEntryAtomically(leaf.canvas, entry, leaf);
+                }
+                if (mode === "page") {
+                  const sp = getSpreadForPage(currentPage);
+                  if (sp[0] === pIdx && pagePaintState.drawnEdge === 0) {
+                    pagePaintState.page = pIdx;
+                    paintEntryAtomically(pageCanvas, entry, pagePaintState);
+                  } else if (sp.length === 2 && sp[1] === pIdx && pagePaintStateRight.drawnEdge === 0) {
+                    pagePaintStateRight.page = pIdx;
+                    paintEntryAtomically(pageCanvasRight, entry, pagePaintStateRight);
+                  }
+                }
+              } catch {
+                // ignore corrupt thumb
+              }
+            }),
+          );
+        }),
+      );
+
+      if (myDocGen !== docGen || signal.aborted) return true;
+      if (thumbRangeSupported) {
+        const ms = Math.round(performance.now() - tThumb0);
+        pushLog("RANGE", `206 Partial Content · painted ${overviewCache.size}/${pageCount} /Thumb pages in ${ms} ms`);
+      }
+
+      // 3) Stream the full 431 MB PDF silently in the background via parallel HTTP Range chunks
+      //    (reusing the already-fetched 2.95 MiB `/Thumb` slice!) and hot-swap WASM in-place when done.
+      void (async () => {
+        try {
+          const out = new Uint8Array(totalBytes);
+          let received = 0;
+          if (thumbRangeSupported) {
+            out.set(thumbBuf, thumbStart);
+            received = thumbBuf.byteLength;
+          }
+          const tStart = performance.now();
+          const CHUNK = 4 * 1024 * 1024;
+          const ranges = [];
+          if (thumbRangeSupported) {
+            for (let pos = 0; pos < thumbStart; pos += CHUNK) {
+              ranges.push([pos, Math.min(thumbStart - 1, pos + CHUNK - 1)]);
+            }
+            for (let pos = thumbEnd; pos < totalBytes; pos += CHUNK) {
+              ranges.push([pos, Math.min(totalBytes - 1, pos + CHUNK - 1)]);
+            }
+          } else {
+            for (let pos = 0; pos < totalBytes; pos += CHUNK) {
+              ranges.push([pos, Math.min(totalBytes - 1, pos + CHUNK - 1)]);
+            }
+          }
+
+          let nextIdx = 0;
+          const CONCURRENCY = IS_MOBILE_DEVICE ? 2 : 4;
+          const worker = async () => {
+            while (nextIdx < ranges.length) {
+              if (signal.aborted || myDocGen !== docGen) throw new DOMException("Aborted", "AbortError");
+              const [start, end] = ranges[nextIdx++];
+              const r = await fetch(spec.url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+              if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status} on Range ${start}-${end}`);
+              const part = new Uint8Array(await r.arrayBuffer());
+              if (r.status === 200) {
+                out.set(part.subarray(0, totalBytes), 0);
+                received = totalBytes;
+                nextIdx = ranges.length;
+                return;
+              }
+              out.set(part.subarray(0, Math.min(part.byteLength, totalBytes - start)), start);
+              received += part.byteLength;
+              const pct = Math.min(99, Math.round((received / totalBytes) * 100));
+              const recvMb = Math.round(received / 1048576);
+              const mbps = (received / 1048576 / Math.max(0.2, (performance.now() - tStart) / 1000)).toFixed(1);
+              updateBgStreamPill(`Stream ${pct}% · ${recvMb}/${totalMb} MB · ${mbps} MB/s`, true);
+            }
+          };
+
+          await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, worker));
+          if (myDocGen !== docGen || signal.aborted) return;
+          activeBgStreamAbort = null;
+          updateBgStreamPill("Upgrading 350 DPI…", true);
+          await hotSwapStreamedPdfToWasm(out.buffer, myDocGen, spec, key);
+        } catch (err) {
+          if (myDocGen !== docGen) return;
+          activeBgStreamAbort = null;
+          updateBgStreamPill("", false);
+          if (err?.name !== "AbortError") {
+            pushLog("STREAM", `background stream stopped: ${err?.message || err}`);
+          }
+        }
+      })();
+      return true;
+    }
+
     async function loadSample(key, originEl = null) {
       const spec = SAMPLES[key];
       if (!spec) return;
@@ -6328,6 +6633,15 @@
         return;
       }
       primePageRiffleSound();
+      if (spec.rangesUrl) {
+        try {
+          const started = await streamSampleLive(key, spec, originEl);
+          if (started) return;
+        } catch (err) {
+          if (err?.name === "AbortError") return;
+          pushLog("STREAM", `live stream fallback (${err?.message || err})`);
+        }
+      }
       const tx = beginButtonTransfer(originEl, `Streaming 0%`);
       try {
         const buf = await fetchPdfWithProgress(spec.url, spec.label, spec.approxMb || 0, originEl, {
@@ -6920,6 +7234,74 @@
       }
     });
 
+    // Trackpad heuristic detection + macOS 2-finger pinch / pan / swipe-to-turn + Safari Force Touch loupe
+    let detectedTrackpad = false;
+    let trackpadSwipeAccumX = 0;
+    let trackpadSwipeLastTs = 0;
+    let trackpadSwipeCooldownUntil = 0;
+    let lastPointerX = window.innerWidth * 0.5;
+    let lastPointerY = window.innerHeight * 0.5;
+    window.addEventListener("pointermove", (e) => {
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
+    }, { passive: true });
+
+    function isTrackpadWheelEvent(e) {
+      if (e.deltaMode !== 0) return false;
+      const adx = Math.abs(e.deltaX);
+      const ady = Math.abs(e.deltaY);
+      if (adx > 0 && adx < 60) return true;
+      if (!Number.isInteger(e.deltaY) || !Number.isInteger(e.deltaX)) return true;
+      if (ady > 0 && ady < 48 && ady % 100 !== 0 && ady % 120 !== 0) return true;
+      return false;
+    }
+
+    function markTrackpadActive() {
+      if (detectedTrackpad) return;
+      detectedTrackpad = true;
+      const tr = document.getElementById("trail-right");
+      if (tr) tr.textContent = "2-FINGER PAN · PINCH ZOOM · SWIPE TO TURN";
+      pushLog("INPUT", "Trackpad gesture mode active (2-finger pan, pinch zoom, swipe turn)");
+    }
+
+    // Safari macOS native 2-finger pinch-to-zoom (`gesturestart`/`gesturechange`)
+    let safariGestureLastScale = 1;
+    window.addEventListener("gesturestart", (e) => {
+      if (pageCount === 0) return;
+      e.preventDefault();
+      markTrackpadActive();
+      safariGestureLastScale = e.scale || 1;
+    }, { passive: false });
+    window.addEventListener("gesturechange", (e) => {
+      if (pageCount === 0) return;
+      e.preventDefault();
+      const s = e.scale || 1;
+      const factor = s / Math.max(0.01, safariGestureLastScale);
+      safariGestureLastScale = s;
+      if (Math.abs(factor - 1) > 0.002) {
+        zoomBy(factor, e.clientX || lastPointerX, e.clientY || lastPointerY);
+      }
+    }, { passive: false });
+    window.addEventListener("gestureend", (e) => {
+      if (pageCount === 0) return;
+      e.preventDefault();
+      safariGestureLastScale = 1;
+    }, { passive: false });
+
+    // Safari macOS Force Touch trackpad -> hold firmer to trigger 6.5x Archivist Loupe Peek!
+    let forceTouchPeekActive = false;
+    window.addEventListener("webkitmouseforcedown", (e) => {
+      if (pageCount === 0 || !coverStage.classList.contains("hidden")) return;
+      markTrackpadActive();
+      forceTouchPeekActive = true;
+      startMiddlePeek(e.clientX || lastPointerX, e.clientY || lastPointerY);
+    });
+    window.addEventListener("webkitmouseforceup", () => {
+      if (!forceTouchPeekActive) return;
+      forceTouchPeekActive = false;
+      endMiddlePeek();
+    });
+
     window.addEventListener(
       "wheel",
       (e) => {
@@ -6941,6 +7323,9 @@
           return;
         }
         if (pageCount === 0) return;
+        const trackpadNow = isTrackpadWheelEvent(e);
+        if (trackpadNow) markTrackpadActive();
+
         const rightHold = rightBtnDown || (e.buttons & 2) !== 0;
         if (e.ctrlKey || e.metaKey || rightHold) {
           e.preventDefault();
@@ -6948,11 +7333,29 @@
             rightBtnZoomed = true;
             if (rmbTapDown) rmbTapDown.zoomed = true;
           }
-          const step = Math.exp(-Math.max(-120, Math.min(120, e.deltaY)) * 0.0072);
+          const isPinch = e.ctrlKey && !e.metaKey && !rightHold && (trackpadNow || Math.abs(e.deltaY) < 40);
+          const step = isPinch
+            ? Math.exp(-Math.max(-60, Math.min(60, e.deltaY)) * 0.0115)
+            : Math.exp(-Math.max(-120, Math.min(120, e.deltaY)) * 0.0072);
           zoomBy(step, e.clientX, e.clientY);
           return;
         }
         if (mode === "strip") {
+          if (trackpadNow || detectedTrackpad) {
+            const dx = Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+            if (Math.abs(dx) < 0.25 && Math.abs(e.deltaY) < 0.25) return;
+            e.preventDefault();
+            stopMotion();
+            const maxL = Math.max(0, stripStage.scrollWidth - stripStage.clientWidth);
+            const maxT = Math.max(0, stripStage.scrollHeight - stripStage.clientHeight);
+            stripStage.scrollLeft = Math.max(0, Math.min(maxL, stripStage.scrollLeft + dx));
+            if (Math.abs(e.deltaX) >= Math.abs(e.deltaY) && maxT > 0) {
+              stripStage.scrollTop = Math.max(0, Math.min(maxT, stripStage.scrollTop + e.deltaY));
+            }
+            targetScrollLeft = stripStage.scrollLeft;
+            syncTrail();
+            return;
+          }
           const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
           if (Math.abs(delta) < 0.5) return;
           e.preventDefault();
@@ -6975,11 +7378,29 @@
           syncTrail();
         } else if (mode === "page") {
           e.preventDefault();
-          panX -= e.deltaX;
-          panY -= e.deltaY;
+          const now = performance.now();
+          if (pageZoom <= 1.01 && (trackpadNow || detectedTrackpad) && Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.35) {
+            if (now < trackpadSwipeCooldownUntil) return;
+            if (now - trackpadSwipeLastTs > 220) trackpadSwipeAccumX = 0;
+            trackpadSwipeLastTs = now;
+            trackpadSwipeAccumX += e.deltaX;
+            if (Math.abs(trackpadSwipeAccumX) >= 52) {
+              const dir = trackpadSwipeAccumX > 0 ? 1 : -1;
+              trackpadSwipeAccumX = 0;
+              trackpadSwipeCooldownUntil = now + 520;
+              stepPageSpread(dir, true);
+            }
+            return;
+          }
+          const sr = pageStage.getBoundingClientRect();
+          const hr = pageHolder.getBoundingClientRect();
+          const limX = Math.max(0, (hr.width - sr.width) * 0.5 + 48);
+          const limY = Math.max(0, (hr.height - sr.height) * 0.5 + 48);
+          panX = Math.max(-limX, Math.min(limX, panX - e.deltaX));
+          panY = Math.max(-limY, Math.min(limY, panY - e.deltaY));
           applyPageVisualInstant();
         }
-        // In GRID mode, standard wheel scrolls naturally vertically & horizontally!
+        // In GRID mode, standard wheel / 2-finger trackpad scrolls naturally in 2D!
       },
       { passive: false },
     );
@@ -7573,6 +7994,12 @@
     btnHome.addEventListener("click", () => {
       closeMoreMenu();
       stopMotion();
+      if (activeBgStreamAbort) {
+        activeBgStreamAbort.abort();
+        activeBgStreamAbort = null;
+      }
+      docStreamingPending = false;
+      updateBgStreamPill("", false);
       if (tiltModeEnabled) {
         void togglePhoneTiltMode(false);
         controlsToast.syncTiltIndicators(false);
