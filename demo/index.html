@@ -995,6 +995,31 @@
     .ink-btn.is-loading {
       gap: 8px;
     }
+    /* Opaque floating loading button mirror positioned strictly ABOVE .cinema-veil (z-index: 190) */
+    .cinema-load-anchor {
+      position: fixed;
+      z-index: 215;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      padding: 10px 18px;
+      background: var(--bg);
+      color: var(--ink);
+      border: 2px solid var(--accent);
+      border-radius: 220px 16px 235px 18px / 18px 225px 16px 215px;
+      font: 800 12px/1.15 "Courier New", Courier, ui-monospace, monospace;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      opacity: 1;
+      pointer-events: none;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.72), 0 0 0 3px var(--bg);
+      transform: translate(-50%, -50%);
+    }
+    .cinema-load-anchor.visible {
+      display: inline-flex;
+    }
     .btn-dither-spin {
       display: inline-block;
       width: 12px;
@@ -1665,6 +1690,7 @@
     <canvas id="cinema-dither-canvas"></canvas>
     <div id="cinema-whisper" class="cinema-whisper"></div>
   </div>
+  <div id="cinema-load-anchor" class="cinema-load-anchor" role="status" aria-live="polite"></div>
 
   <div class="drag-veil">
     <svg class="drag-veil-svg" viewBox="0 0 1000 600" preserveAspectRatio="none" aria-hidden="true">
@@ -1688,6 +1714,7 @@
     const cinemaVeil = document.getElementById("cinema-veil");
     const cinemaCanvas = document.getElementById("cinema-dither-canvas");
     const cinemaWhisper = document.getElementById("cinema-whisper");
+    const cinemaLoadAnchor = document.getElementById("cinema-load-anchor");
     const wasmHint = document.getElementById("wasm-hint");
     const stripStage = document.getElementById("strip-stage");
     const stripTrack = document.getElementById("strip-track");
@@ -1746,6 +1773,62 @@
     let audioCtx = null;
     let noiseBuf = null;
     let lastSlideVariant = -1;
+    let riffleAudioBuf = null;
+    let riffleFetchPromise = null;
+    let riffleFallbackAudio = null;
+
+    function primePageRiffleSound() {
+      if (!sfxEnabled) return;
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (Ctx) {
+          if (!audioCtx) audioCtx = new Ctx();
+          if (audioCtx.state === "suspended") void audioCtx.resume();
+          if (!riffleAudioBuf && !riffleFetchPromise) {
+            riffleFetchPromise = fetch("./sfx/page-riffle.mp3")
+              .then((r) => (r.ok ? r.arrayBuffer() : null))
+              .then((ab) => (ab && audioCtx ? audioCtx.decodeAudioData(ab.slice(0)) : null))
+              .then((decoded) => {
+                if (decoded) riffleAudioBuf = decoded;
+              })
+              .catch(() => {});
+          }
+        }
+        if (!riffleFallbackAudio) {
+          riffleFallbackAudio = new Audio("./sfx/page-riffle.mp3");
+          riffleFallbackAudio.preload = "auto";
+          riffleFallbackAudio.volume = 0.62;
+        }
+      } catch {
+        // Silent fallback
+      }
+    }
+
+    function playPageRiffleSound() {
+      if (!sfxEnabled) return;
+      try {
+        if (audioCtx && riffleAudioBuf) {
+          if (audioCtx.state === "suspended") void audioCtx.resume();
+          const src = audioCtx.createBufferSource();
+          src.buffer = riffleAudioBuf;
+          // Tiny organic pitch variance so consecutive opens feel alive
+          src.playbackRate.setValueAtTime(0.97 + Math.random() * 0.06, audioCtx.currentTime);
+          const gain = audioCtx.createGain();
+          gain.gain.setValueAtTime(0.62, audioCtx.currentTime);
+          src.connect(gain).connect(audioCtx.destination);
+          src.start(0);
+          return;
+        }
+        if (!riffleFallbackAudio) {
+          riffleFallbackAudio = new Audio("./sfx/page-riffle.mp3");
+          riffleFallbackAudio.volume = 0.62;
+        }
+        riffleFallbackAudio.currentTime = 0;
+        void riffleFallbackAudio.play().catch(() => {});
+      } catch {
+        // Silent fallback
+      }
+    }
 
     // 5 distinct mechanical projector voices (non-repeating cycle)
     const SLIDE_VARIANTS = [
@@ -2249,14 +2332,44 @@
       cinemaAnimRaf = requestAnimationFrame(renderCinemaGrainFrame);
     }
 
+    function positionCinemaLoadAnchor() {
+      if (!cinemaLoadAnchor) return;
+      let cx = Math.round(window.innerWidth * 0.5);
+      let cy = Math.round(window.innerHeight * 0.52);
+      if (activeLoadBtn) {
+        const r = activeLoadBtn.getBoundingClientRect();
+        if (r.width > 4 && r.height > 4) {
+          cx = Math.round(Math.max(120, Math.min(window.innerWidth - 120, r.left + r.width * 0.5)));
+          cy = Math.round(Math.max(44, Math.min(window.innerHeight - 44, r.top + r.height * 0.5)));
+        }
+      }
+      cinemaLoadAnchor.style.left = `${cx}px`;
+      cinemaLoadAnchor.style.top = `${cy}px`;
+      cinemaVeil.style.setProperty("--vx", `${cx}px`);
+      cinemaVeil.style.setProperty("--vy", `${cy}px`);
+    }
+
     function setActiveButtonProgress(shortText) {
-      if (!activeLoadBtn) return;
-      activeLoadBtn.classList.add("is-loading");
-      activeLoadBtn.innerHTML = `<span class="btn-dither-spin" aria-hidden="true"></span><span>${shortText.replace(/</g, "&lt;")}</span>`;
+      const html = `<span class="btn-dither-spin" aria-hidden="true"></span><span>${shortText.replace(/</g, "&lt;")}</span>`;
+      if (activeLoadBtn) {
+        activeLoadBtn.classList.add("is-loading");
+        activeLoadBtn.innerHTML = html;
+        activeLoadBtn.style.visibility = "hidden";
+      }
+      if (cinemaLoadAnchor) {
+        cinemaLoadAnchor.innerHTML = html;
+        positionCinemaLoadAnchor();
+        cinemaLoadAnchor.classList.add("visible");
+      }
     }
 
     function restoreActiveButton() {
+      if (cinemaLoadAnchor) {
+        cinemaLoadAnchor.classList.remove("visible");
+        cinemaLoadAnchor.innerHTML = "";
+      }
       if (!activeLoadBtn) return;
+      activeLoadBtn.style.visibility = "";
       activeLoadBtn.classList.remove("is-loading");
       activeLoadBtn.innerHTML = activeLoadBtnOrigHtml;
       activeLoadBtn = null;
@@ -2271,14 +2384,9 @@
         activeLoadBtnOrigHtml = originEl.innerHTML;
       }
       if (originEl) {
-        const r = originEl.getBoundingClientRect();
-        const cx = r.width > 0 ? Math.round(r.left + r.width * 0.5) : Math.round(window.innerWidth * 0.5);
-        const cy = r.height > 0 ? Math.round(r.top + r.height * 0.5) : Math.round(window.innerHeight * 0.5);
-        cinemaVeil.style.setProperty("--vx", `${cx}px`);
-        cinemaVeil.style.setProperty("--vy", `${cy}px`);
+        positionCinemaLoadAnchor();
       } else if (!cinemaVeil.classList.contains("expanding")) {
-        cinemaVeil.style.setProperty("--vx", `${Math.round(window.innerWidth * 0.5)}px`);
-        cinemaVeil.style.setProperty("--vy", `${Math.round(window.innerHeight * 0.5)}px`);
+        positionCinemaLoadAnchor();
       }
       cinemaWhisper.textContent = text;
       if (shortBtnText) setActiveButtonProgress(shortBtnText);
@@ -2353,7 +2461,11 @@
     // 2. Worker Bridge + Two-Tier Cache (Tier 0 Permanent Overviews + Tier 1 Hi-Res LRU)
     //    + IndexedDB Overview Persistence & Idle Background Warmer (ZERO white pages!)
     // -----------------------------------------------------------------------
-    const BUCKETS = [160, 480, 960, 1600, 2400, 3200];
+    const BUCKETS = [160, 480, 960, 1600, 2400, 3200, 4096];
+    const MAX_ZOOM_GRID = 8.0;
+    const MAX_ZOOM_STRIP = 8.0;
+    const MAX_ZOOM_PAGE = 14.0;
+    const MIDDLE_PEEK_FACTOR = 3.5;
     const MAX_HIRES_BITMAPS = 28;
     const OVERVIEW_IDB_NAME = "readerCoreDemoOverviewsV1";
     const OVERVIEW_IDB_STORE = "thumbs";
@@ -3014,7 +3126,7 @@
     let wheelGlideRaf = 0;
     let cameraGlideRaf = 0;
     let zoomGlideState = null; // { raf, mode, startZ, endZ, curZ, t0, dur, clientX, clientY, pinAnchor, startPanX, startPanY, dx, dy, onDone }
-    let middlePeekState = null; // { held, mode, baseZoom, targetZoom, clientX, clientY }
+    let middlePeekState = null; // { raf, held, mode, baseZoom, targetScale, curScale, originX, originY, dx, dy, safeCenterY, startPanX, startPanY, clientX, clientY, upgraded }
     let flickVx = 0;
     let flickVy = 0;
     let flickRaf = 0;
@@ -3097,7 +3209,7 @@
       const activeMode = mode;
       const startZ = activeMode === "page" ? pageZoom : activeMode === "grid" ? gridZoom : stripZoom;
       const minZ = activeMode === "page" ? 0.35 : computeMinZoom();
-      const maxZ = activeMode === "page" ? 6.0 : activeMode === "grid" ? 3.0 : 3.5;
+      const maxZ = activeMode === "page" ? MAX_ZOOM_PAGE : activeMode === "grid" ? MAX_ZOOM_GRID : MAX_ZOOM_STRIP;
       const endZ = Math.max(minZ, Math.min(maxZ, targetZ));
       if (Math.abs(endZ - startZ) / Math.max(0.0001, startZ) < 0.008) {
         if (typeof onDone === "function") onDone();
@@ -3171,7 +3283,7 @@
     /** Persistent double right-click gentle zoom-in (1.55x over 380 ms, stays zoomed in!). */
     function startSmoothRmbZoomGlide(clientX, clientY, factor = 1.55, durationMs = 380) {
       if (pageCount === 0) return false;
-      middlePeekState = null;
+      clearMiddlePeekInstant();
       const prevEndZ = zoomGlideState && zoomGlideState.mode === mode ? zoomGlideState.endZ : 0;
       const startZ = zoomGlideState && zoomGlideState.mode === mode
         ? zoomGlideState.curZ
@@ -3180,43 +3292,161 @@
       return startZoomGlideTo(baseTarget * factor, clientX, clientY, durationMs);
     }
 
-    /** Video-game ADS Hold-to-Zoom middle-mouse peek: glide IN (~1.65x, 300ms) while held, glide OUT to baseZoom (280ms) on release! */
+    function getPeekScaleMultiplier() {
+      if (!middlePeekState || middlePeekState.mode !== mode) return 1;
+      return Math.max(1, middlePeekState.curScale || 1);
+    }
+
+    function applyMiddlePeekTransform(peek) {
+      const s = peek.curScale;
+      if (peek.mode === "grid" || peek.mode === "strip") {
+        stripTrack.style.transform = `scale3d(${s.toFixed(5)}, ${s.toFixed(5)}, 1)`;
+      } else {
+        const curPanX = peek.dx - (peek.dx - peek.startPanX) * s;
+        const curPanY = peek.dy - (peek.dy - peek.startPanY) * s;
+        pageHolder.style.transform =
+          `translate3d(calc(-50% + ${curPanX.toFixed(2)}px), calc(-50% + ${(peek.safeCenterY + curPanY).toFixed(2)}px), 0) scale3d(${s.toFixed(5)}, ${s.toFixed(5)}, 1)`;
+      }
+    }
+
+    function clearMiddlePeekInstant() {
+      if (!middlePeekState) return;
+      const peek = middlePeekState;
+      if (peek.raf) cancelAnimationFrame(peek.raf);
+      middlePeekState = null;
+      if (peek.mode === "grid" || peek.mode === "strip") {
+        stripTrack.style.transform = "";
+        stripTrack.style.transformOrigin = "";
+        stripTrack.style.willChange = "";
+      } else if (mode === "page" && pageCount > 0) {
+        applyPageVisualInstant();
+      }
+      isZooming = false;
+    }
+
+    /**
+     * Pure Optical GPU Loupe for Middle-Mouse Hold Peek (>= 2x stronger: 3.5x!):
+     * Scales the broadsheet/page optically around the exact cursor anchor using pure `scale3d`
+     * with ZERO DOM reflow while held (so gaps & neighboring pages NEVER drift or pull inward!),
+     * upgrades visible pages to hi-res in place once settled, and glides back to the EXACT
+     * same saved anchor on release with 0.0 px drift!
+     */
+    function animateMiddlePeek(peek, fromScale, toScale, durationMs, onDone = null) {
+      if (peek.raf) cancelAnimationFrame(peek.raf);
+      const t0 = performance.now();
+      const tick = (now) => {
+        if (middlePeekState !== peek) return;
+        const u = Math.min(1, Math.max(0, (now - t0) / Math.max(1, durationMs)));
+        const ease = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+        peek.curScale = fromScale * Math.pow(toScale / Math.max(0.0001, fromScale), ease);
+        applyMiddlePeekTransform(peek);
+        if (u < 1) {
+          peek.raf = requestAnimationFrame(tick);
+        } else {
+          peek.raf = 0;
+          peek.curScale = toScale;
+          applyMiddlePeekTransform(peek);
+          if (typeof onDone === "function") onDone();
+        }
+      };
+      peek.raf = requestAnimationFrame(tick);
+    }
+
     function startMiddlePeekZoom(clientX, clientY) {
       if (pageCount === 0) return false;
       const activeMode = mode;
-      // If re-pressing mid-return from a prior peek in the same mode, preserve original baseZoom so zoom never drifts!
-      const baseZoom =
-        middlePeekState && middlePeekState.mode === activeMode
-          ? middlePeekState.baseZoom
-          : (zoomGlideState && zoomGlideState.mode === activeMode
-              ? zoomGlideState.curZ
-              : (activeMode === "page" ? pageZoom : activeMode === "grid" ? gridZoom : stripZoom));
-      const minZ = activeMode === "page" ? 0.35 : computeMinZoom();
-      const maxZ = activeMode === "page" ? 6.0 : activeMode === "grid" ? 3.0 : 3.5;
-      const targetZoom = Math.max(minZ, Math.min(maxZ, baseZoom * 1.65));
-      if (targetZoom / Math.max(0.0001, baseZoom) < 1.02) return false;
 
-      middlePeekState = { held: true, mode: activeMode, baseZoom, targetZoom, clientX, clientY };
-      return startZoomGlideTo(targetZoom, clientX, clientY, 300);
+      // If re-pressing while smoothly returning from a previous peek in the same mode, reverse seamlessly!
+      if (middlePeekState && middlePeekState.mode === activeMode) {
+        const peek = middlePeekState;
+        peek.held = true;
+        peek.clientX = clientX;
+        peek.clientY = clientY;
+        isZooming = true;
+        animateMiddlePeek(peek, peek.curScale, peek.targetScale, 240, () => {
+          if (middlePeekState !== peek || !peek.held) return;
+          isZooming = false;
+          if (!peek.upgraded) {
+            peek.upgraded = true;
+            if (activeMode === "page") renderSinglePage(true);
+            else upgradeVisibleStripPages();
+          }
+        });
+        return true;
+      }
+
+      stopMotion();
+
+      const baseZoom = activeMode === "page" ? pageZoom : activeMode === "grid" ? gridZoom : stripZoom;
+      const maxZ = activeMode === "page" ? MAX_ZOOM_PAGE : activeMode === "grid" ? MAX_ZOOM_GRID : MAX_ZOOM_STRIP;
+      const maxAllowedScale = Math.max(1, maxZ / Math.max(0.001, baseZoom));
+      const targetScale = Math.min(MIDDLE_PEEK_FACTOR, maxAllowedScale);
+      if (targetScale < 1.04) return false;
+
+      const peek = {
+        raf: 0,
+        held: true,
+        mode: activeMode,
+        baseZoom,
+        targetScale,
+        curScale: 1,
+        originX: 0,
+        originY: 0,
+        dx: 0,
+        dy: 0,
+        safeCenterY: 0,
+        startPanX: panX,
+        startPanY: panY,
+        clientX,
+        clientY,
+        upgraded: false,
+      };
+
+      if (activeMode === "grid" || activeMode === "strip") {
+        const tr = stripTrack.getBoundingClientRect();
+        peek.originX = clientX - tr.left;
+        peek.originY = clientY - tr.top;
+        stripTrack.style.transformOrigin = `${peek.originX.toFixed(2)}px ${peek.originY.toFixed(2)}px`;
+        stripTrack.style.willChange = "transform";
+      } else {
+        const sr = pageStage.getBoundingClientRect();
+        const safe = getPageSafeArea(sr);
+        peek.safeCenterY = safe.centerOffsetY;
+        peek.dx = clientX - (sr.left + sr.width * 0.5);
+        peek.dy = clientY - (sr.top + sr.height * 0.5 + safe.centerOffsetY);
+      }
+
+      isZooming = true;
+      middlePeekState = peek;
+      animateMiddlePeek(peek, 1, targetScale, 280, () => {
+        if (middlePeekState !== peek || !peek.held) return;
+        isZooming = false;
+        peek.upgraded = true;
+        if (activeMode === "page") renderSinglePage(true);
+        else upgradeVisibleStripPages();
+      });
+      return true;
     }
 
-    function releaseMiddlePeekZoom(clientX, clientY) {
+    function releaseMiddlePeekZoom() {
       if (!middlePeekState || !middlePeekState.held) return;
       const peek = middlePeekState;
       peek.held = false;
       if (peek.mode !== mode || pageCount === 0) {
-        middlePeekState = null;
+        clearMiddlePeekInstant();
         return;
       }
-      const ax = typeof clientX === "number" ? clientX : peek.clientX;
-      const ay = typeof clientY === "number" ? clientY : peek.clientY;
-      startZoomGlideTo(peek.baseZoom, ax, ay, 280, () => {
-        if (middlePeekState === peek && !peek.held) middlePeekState = null;
+      isZooming = true;
+      animateMiddlePeek(peek, peek.curScale, 1, 240, () => {
+        if (middlePeekState === peek && !peek.held) {
+          clearMiddlePeekInstant();
+        }
       });
     }
 
     function stopMotion() {
       cancelZoomGlide(false);
+      clearMiddlePeekInstant();
       if (wheelGlideRaf) {
         cancelAnimationFrame(wheelGlideRaf);
         wheelGlideRaf = 0;
@@ -3514,7 +3744,7 @@
     function desiredEdgeForLeaf(leaf) {
       const h = parseFloat(leaf.leafEl.style.height) || 260;
       const w = parseFloat(leaf.leafEl.style.width) || 190;
-      return Math.round(Math.max(w, h) * getEffectiveDpr());
+      return Math.round(Math.max(w, h) * getEffectiveDpr() * getPeekScaleMultiplier());
     }
 
     async function fetchPageTextLines(pageIdx) {
@@ -3975,8 +4205,9 @@
       if (immediateUpgrade) {
         cancelOverviewWarm();
         const myGen = bumpRenderGen();
-        const desiredL = Math.round(Math.max(cssWL, cssH) * getEffectiveDpr());
-        const desiredR = pR >= 0 ? Math.round(Math.max(cssWR, cssH) * getEffectiveDpr()) : desiredL;
+        const peekMul = getPeekScaleMultiplier();
+        const desiredL = Math.round(Math.max(cssWL, cssH) * getEffectiveDpr() * peekMul);
+        const desiredR = pR >= 0 ? Math.round(Math.max(cssWR, cssH) * getEffectiveDpr() * peekMul) : desiredL;
         pushLog("JUMP", sp.length === 2 ? `spread ${pL + 1}–${pR + 1} (3-stage priority)` : `page ${pL + 1} (3-stage priority)`);
 
         // Stage 1 (Lane 0): Active spread pages FIRST!
@@ -4009,11 +4240,11 @@
         const minZ = computeMinZoom();
         if (mode === "strip") {
           const prev = stripZoom;
-          stripZoom = Math.max(minZ, Math.min(3.5, stripZoom * factor));
+          stripZoom = Math.max(minZ, Math.min(MAX_ZOOM_STRIP, stripZoom * factor));
           if (Math.abs(stripZoom - prev) < 0.0005) return;
         } else {
           const prev = gridZoom;
-          gridZoom = Math.max(minZ, Math.min(3.0, gridZoom * factor));
+          gridZoom = Math.max(minZ, Math.min(MAX_ZOOM_GRID, gridZoom * factor));
           if (Math.abs(gridZoom - prev) < 0.0005) return;
         }
         if (!zoomLayoutRaf) {
@@ -4026,7 +4257,7 @@
         zoomSettleTimer = setTimeout(upgradeVisibleStripPages, 140);
       } else {
         const prev = pageZoom;
-        pageZoom = Math.max(0.35, Math.min(6.0, pageZoom * factor));
+        pageZoom = Math.max(0.35, Math.min(MAX_ZOOM_PAGE, pageZoom * factor));
         if (Math.abs(pageZoom - prev) < 0.001) return;
         const ratio = pageZoom / prev;
         if (typeof anchorClientX === "number" && typeof anchorClientY === "number") {
@@ -4151,6 +4382,7 @@
         stopDitherCover();
         coverStage.classList.add("hidden");
         document.body.classList.remove("on-cover");
+        playPageRiffleSound();
         setMode("grid");
         hideLoadingWheel();
         void hydrateOverviewsFromIdb(docFingerprint, docGen).then(() => {
@@ -4170,6 +4402,7 @@
 
     async function openFile(file) {
       if (!file) return;
+      primePageRiffleSound();
       const shortName = file.name.replace(/\.pdf$/i, "").toUpperCase();
       showCinemaLoading(`OPENING ${shortName}…`, null, null);
       const buf = await file.arrayBuffer();
@@ -4179,6 +4412,7 @@
     async function loadSample(key, originEl = null) {
       const spec = SAMPLES[key];
       if (!spec) return;
+      primePageRiffleSound();
       const upperLabel = spec.label.toUpperCase();
       docWhisper.textContent = `— LOADING ${upperLabel}...`;
       showCinemaLoading(`0 / 79 MB · 0%`, `0 / 79 MB · 0%`, originEl);
@@ -4244,11 +4478,65 @@
     const isStageRmbTarget = (target) => {
       if (pageCount === 0) return false;
       if (!(target instanceof Element)) return false;
+      // Allow live PDF preview through the open '?' Controls Manual (except its Dismiss / Tilt corner controls!)
+      if (target.closest(".ct-toast.is-open")) {
+        if (target.closest('[data-action="dismiss"], [data-action="toggle-tilt"]')) return false;
+        return true;
+      }
       if (target.closest("header.ink-bar, .more-menu, .logs-modal, .page-float-nav, .ct-toast, button, a, input, textarea, select")) {
         return false;
       }
       return Boolean(target.closest("#strip-stage, #page-stage"));
     };
+
+    // Live left-drag PDF pan preview while the '?' Controls Manual is open
+    let helpPreviewDrag = null;
+    window.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || pageCount === 0) return;
+      if (!(e.target instanceof Element)) return;
+      const inHelp = e.target.closest(".ct-toast.is-open");
+      if (!inHelp || e.target.closest('[data-action="dismiss"], [data-action="toggle-tilt"]')) return;
+      helpPreviewDrag = {
+        id: e.pointerId,
+        sx: e.clientX,
+        sy: e.clientY,
+        sl: stripStage.scrollLeft,
+        st: stripStage.scrollTop,
+        ox: panX,
+        oy: panY,
+        moved: false,
+      };
+    });
+    window.addEventListener("pointermove", (e) => {
+      if (!helpPreviewDrag || helpPreviewDrag.id !== e.pointerId) return;
+      const dx = e.clientX - helpPreviewDrag.sx;
+      const dy = e.clientY - helpPreviewDrag.sy;
+      if (!helpPreviewDrag.moved && Math.hypot(dx, dy) < 5) return;
+      helpPreviewDrag.moved = true;
+      if (mode === "strip" || mode === "grid") {
+        const maxL = Math.max(0, stripStage.scrollWidth - stripStage.clientWidth);
+        const maxT = Math.max(0, stripStage.scrollHeight - stripStage.clientHeight);
+        stripStage.scrollLeft = Math.max(0, Math.min(maxL, helpPreviewDrag.sl - dx));
+        stripStage.scrollTop = Math.max(0, Math.min(maxT, helpPreviewDrag.st - dy));
+        targetScrollLeft = stripStage.scrollLeft;
+        syncTrail();
+      } else if (mode === "page") {
+        panX = helpPreviewDrag.ox + dx;
+        panY = helpPreviewDrag.oy + dy;
+        applyPageVisualInstant();
+      }
+    }, { passive: true });
+    const endHelpPreviewDrag = (e) => {
+      if (!helpPreviewDrag || (e && helpPreviewDrag.id !== e.pointerId)) return;
+      const wasMoved = helpPreviewDrag.moved;
+      helpPreviewDrag = null;
+      if (wasMoved && (mode === "strip" || mode === "grid")) {
+        clearTimeout(zoomSettleTimer);
+        zoomSettleTimer = setTimeout(upgradeVisibleStripPages, 120);
+      }
+    };
+    window.addEventListener("pointerup", endHelpPreviewDrag);
+    window.addEventListener("pointercancel", endHelpPreviewDrag);
 
     window.addEventListener("mousedown", (e) => {
       if (e.button === 1 && isStageRmbTarget(e.target)) {
@@ -4291,11 +4579,11 @@
     }, { passive: true });
     const clearRightBtn = (e) => {
       if (!e || e.button === 2) rightBtnDown = false;
-      if (e && e.button === 1) releaseMiddlePeekZoom(e.clientX, e.clientY);
+      if (e && e.button === 1) releaseMiddlePeekZoom();
     };
     window.addEventListener("mouseup", clearRightBtn);
-    window.addEventListener("pointercancel", (e) => {
-      if (middlePeekState && middlePeekState.held) releaseMiddlePeekZoom(e.clientX, e.clientY);
+    window.addEventListener("pointercancel", () => {
+      if (middlePeekState && middlePeekState.held) releaseMiddlePeekZoom();
     });
     window.addEventListener("pointerup", (e) => {
       clearRightBtn(e);
@@ -4582,8 +4870,13 @@
           clearTimeout(pageDrag.holdTimer);
           pageDrag.holdTimer = 0;
         }
-        // Keep wheel scrolling inside Logs modal, More menu, or Controls modal strictly contained (never pan/zoom PDF behind!)
-        if (e.target instanceof Element && e.target.closest("#logs-modal, #more-menu, .ct-toast")) {
+        // Keep wheel scrolling inside Logs modal or More menu strictly contained;
+        // when '?' Controls Manual is open with a PDF loaded, let wheel zoom/scroll the PDF LIVE behind it!
+        if (e.target instanceof Element && e.target.closest("#logs-modal, #more-menu")) {
+          return;
+        }
+        const inOpenHelp = Boolean(e.target instanceof Element && e.target.closest(".ct-toast.is-open"));
+        if (inOpenHelp && pageCount === 0) {
           return;
         }
         if (pageCount === 0) return;
@@ -4610,6 +4903,15 @@
           if (!wheelGlideRaf) targetScrollLeft = stripStage.scrollLeft;
           targetScrollLeft = Math.max(0, Math.min(maxScroll, targetScrollLeft + delta * 1.45));
           if (!wheelGlideRaf) wheelGlideRaf = requestAnimationFrame(stepWheelGlide);
+        } else if (mode === "grid" && inOpenHelp) {
+          // Live-preview 2D grid scrolling behind the '?' Controls Manual!
+          e.preventDefault();
+          const maxL = Math.max(0, stripStage.scrollWidth - stripStage.clientWidth);
+          const maxT = Math.max(0, stripStage.scrollHeight - stripStage.clientHeight);
+          stripStage.scrollLeft = Math.max(0, Math.min(maxL, stripStage.scrollLeft + e.deltaX));
+          stripStage.scrollTop = Math.max(0, Math.min(maxT, stripStage.scrollTop + e.deltaY));
+          targetScrollLeft = stripStage.scrollLeft;
+          syncTrail();
         } else if (mode === "page") {
           e.preventDefault();
           panX -= e.deltaX;
@@ -5222,6 +5524,8 @@
       }
       if (pageCount === 0) return;
       if (e.key === "Escape") {
+        // Let '?' Controls Manual consume Escape first without leaving PAGE mode
+        if (document.querySelector(".ct-toast.is-open")) return;
         if (activeHints.has("page-return")) clearFloatingHint("page-return");
         else if (moreMenu.classList.contains("open")) closeMoreMenu();
         else if (mode === "page") setMode("grid");
@@ -5280,6 +5584,7 @@
 
     window.addEventListener("resize", () => {
       updateUi();
+      if (cinemaLoadAnchor?.classList.contains("visible")) positionCinemaLoadAnchor();
       if (pageCount > 0 && (mode === "strip" || mode === "grid")) {
         pendingPinAnchor = capturePagePinAnchor();
         applyBroadsheetScaleInstant();
@@ -5557,12 +5862,132 @@
       return { getState: () => ({ ...state }) };
     })();
 
+    // -----------------------------------------------------------------------
+    // 6. Hidden Phone Tilt Mode (toggled from secret corner inside '?' Manual)
+    //    Uses DeviceOrientation gyro relative to the user's holding angle to
+    //    smoothly pan the broadsheet & tilt/glide pages hands-free on phones!
+    // -----------------------------------------------------------------------
+    let tiltModeEnabled = false;
+    let tiltBaseBeta = null;
+    let tiltBaseGamma = null;
+    let tiltCurBeta = 0;
+    let tiltCurGamma = 0;
+    let tiltSmoothedX = 0;
+    let tiltSmoothedY = 0;
+    let tiltRaf = 0;
+    let tiltLastTs = 0;
+
+    function onDeviceOrientationTilt(e) {
+      if (!tiltModeEnabled) return;
+      if (typeof e.beta !== "number" || typeof e.gamma !== "number") return;
+      if (tiltBaseBeta === null || tiltBaseGamma === null) {
+        tiltBaseBeta = e.beta;
+        tiltBaseGamma = e.gamma;
+      }
+      tiltCurBeta = Math.max(-40, Math.min(40, e.beta - tiltBaseBeta));
+      tiltCurGamma = Math.max(-40, Math.min(40, e.gamma - tiltBaseGamma));
+    }
+
+    function stepPhoneTilt(now) {
+      if (!tiltModeEnabled) {
+        tiltRaf = 0;
+        return;
+      }
+      const dt = tiltLastTs ? Math.min(0.05, Math.max(0.004, (now - tiltLastTs) / 1000)) : 0.016;
+      tiltLastTs = now;
+
+      // Deadzone (+/- 4.5 deg) + smooth low-pass filter so resting hands stay rock-steady
+      const dz = 4.5;
+      const rawX = Math.abs(tiltCurGamma) > dz ? tiltCurGamma - Math.sign(tiltCurGamma) * dz : 0;
+      const rawY = Math.abs(tiltCurBeta) > dz ? tiltCurBeta - Math.sign(tiltCurBeta) * dz : 0;
+      const alpha = 1 - Math.exp(-dt * 9);
+      tiltSmoothedX += (rawX - tiltSmoothedX) * alpha;
+      tiltSmoothedY += (rawY - tiltSmoothedY) * alpha;
+
+      if (pageCount > 0 && !middlePeekState && !zoomGlideState && !stripDrag && !pageDrag && !pinchState) {
+        const vx = tiltSmoothedX * 22 * dt;
+        const vy = tiltSmoothedY * 22 * dt;
+        if (mode === "grid" || mode === "strip") {
+          if (Math.abs(vx) > 0.08 || Math.abs(vy) > 0.08) {
+            const maxL = Math.max(0, stripStage.scrollWidth - stripStage.clientWidth);
+            const maxT = Math.max(0, stripStage.scrollHeight - stripStage.clientHeight);
+            stripStage.scrollLeft = Math.max(0, Math.min(maxL, stripStage.scrollLeft + vx));
+            stripStage.scrollTop = Math.max(0, Math.min(maxT, stripStage.scrollTop + vy));
+            targetScrollLeft = stripStage.scrollLeft;
+            syncTrail();
+          }
+        } else if (mode === "page") {
+          if (Math.abs(vx) > 0.08 || Math.abs(vy) > 0.08) {
+            panX -= vx * 0.85;
+            panY -= vy * 0.85;
+          }
+          const stageRect = pageStage.getBoundingClientRect();
+          const safe = getPageSafeArea(stageRect);
+          const rotY = Math.max(-8, Math.min(8, tiltSmoothedX * 0.24));
+          const rotX = Math.max(-7, Math.min(7, -tiltSmoothedY * 0.2));
+          pageHolder.style.transform =
+            `translate3d(calc(-50% + ${panX.toFixed(1)}px), calc(-50% + ${(safe.centerOffsetY + panY).toFixed(1)}px), 0) perspective(1100px) rotateY(${rotY.toFixed(2)}deg) rotateX(${rotX.toFixed(2)}deg)`;
+        }
+      }
+
+      tiltRaf = requestAnimationFrame(stepPhoneTilt);
+    }
+
+    async function togglePhoneTiltMode() {
+      if (tiltModeEnabled) {
+        tiltModeEnabled = false;
+        window.removeEventListener("deviceorientation", onDeviceOrientationTilt);
+        if (tiltRaf) {
+          cancelAnimationFrame(tiltRaf);
+          tiltRaf = 0;
+        }
+        tiltBaseBeta = null;
+        tiltBaseGamma = null;
+        tiltCurBeta = 0;
+        tiltCurGamma = 0;
+        tiltSmoothedX = 0;
+        tiltSmoothedY = 0;
+        if (mode === "page" && pageCount > 0) applyPageVisualInstant();
+        pushLog("TILT", "phone tilt mode disabled");
+        return { enabled: false, message: "TILT MODE: OFF" };
+      }
+
+      if (typeof window.DeviceOrientationEvent === "undefined") {
+        return { enabled: false, message: "TILT: NO SENSOR" };
+      }
+      if (typeof window.DeviceOrientationEvent.requestPermission === "function") {
+        try {
+          const perm = await window.DeviceOrientationEvent.requestPermission();
+          if (perm !== "granted") {
+            return { enabled: false, message: "TILT: DENIED" };
+          }
+        } catch {
+          return { enabled: false, message: "TILT: DENIED" };
+        }
+      }
+
+      tiltModeEnabled = true;
+      tiltBaseBeta = null;
+      tiltBaseGamma = null;
+      tiltCurBeta = 0;
+      tiltCurGamma = 0;
+      tiltSmoothedX = 0;
+      tiltSmoothedY = 0;
+      tiltLastTs = 0;
+      window.addEventListener("deviceorientation", onDeviceOrientationTilt, { passive: true });
+      tiltRaf = requestAnimationFrame(stepPhoneTilt);
+      pushLog("TILT", "phone tilt mode enabled (gyro calibrated on first reading)");
+      return { enabled: true, message: "TILT MODE: ON" };
+    }
+
     // Mount video-game 1-bit dithered Mouse + Keyboard controls overlay (never auto-shows on empty cover;
     // calls showOnce() on first PDF open and toggles anytime via `?`)
     const controlsToast = mountControlsTutorialToast({
       storageKey: "readerCore.demoControlsDismissed.v1",
       mode: "static",
       autoShow: false,
+      onToggleTilt: togglePhoneTiltMode,
+      getTiltEnabled: () => tiltModeEnabled,
     });
 
     // Clean live verification hook
@@ -5572,6 +5997,7 @@
       resetZoom,
       setMode,
       controlsToast,
+      togglePhoneTiltMode,
       getGloveState: () => gloveCursor.getState(),
       toggleLogsModal,
       getLogsSnapshot,
@@ -5602,8 +6028,11 @@
         stripZoom,
         gridZoom,
         pageZoom,
-        liveZoom: zoomGlideState ? zoomGlideState.curZ : (mode === "page" ? pageZoom : mode === "grid" ? gridZoom : stripZoom),
-        zoomGlideActive: Boolean(zoomGlideState),
+        liveZoom: middlePeekState
+          ? middlePeekState.baseZoom * middlePeekState.curScale
+          : (zoomGlideState ? zoomGlideState.curZ : (mode === "page" ? pageZoom : mode === "grid" ? gridZoom : stripZoom)),
+        zoomGlideActive: Boolean(zoomGlideState || middlePeekState),
+        middlePeekActive: Boolean(middlePeekState),
         scrollLeft: stripStage.scrollLeft,
         scrollTop: stripStage.scrollTop,
         visibleCount: visibleStripPages.size,
@@ -5614,6 +6043,8 @@
         hiResCount: hiResLru.size,
         workerRenderCalls,
         minZoom: computeMinZoom(),
+        maxZoom: mode === "page" ? MAX_ZOOM_PAGE : mode === "grid" ? MAX_ZOOM_GRID : MAX_ZOOM_STRIP,
+        tiltModeEnabled,
         headerVisible: getComputedStyle(document.querySelector("header.ink-bar")).display !== "none",
       }),
     };
