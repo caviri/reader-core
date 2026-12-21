@@ -1145,6 +1145,7 @@ body:not(.on-cover) .ct-toast {
 }
 .ct-fab:hover { opacity: 1; transform: rotate(-4deg) scale(1.06); color: var(--_accent); }
 .ct-fab.is-hidden { opacity: 0; pointer-events: none; transform: scale(0.8); }
+body.on-cover .ct-fab { display: none !important; }
 .ct-fab.is-recenter {
   width: auto;
   min-width: 44px;
@@ -1175,6 +1176,21 @@ body:not(.on-cover) .ct-toast {
   color: #F5F1E6;
   transform: scale(0.92);
   transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1), background 520ms linear;
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .ct-fab.is-recenter {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border-radius: 53% 47% 58% 42% / 46% 55% 45% 54%;
+  }
+  .ct-fab.is-recenter .ct-fab-label {
+    display: none;
+  }
+  .ct-fab.is-recenter .ct-fab-icon {
+    width: 20px;
+    height: 20px;
+  }
 }
 .ct-fab-ring {
   position: absolute;
@@ -1529,7 +1545,7 @@ function mountControlsTutorialToast(opts = {}) {
         <circle cx="12" cy="12" r="2" fill="currentColor"/>
         <path d="M12,2.5 L12,6 M12,18 L12,21.5 M2.5,12 L6,12 M18,12 L21.5,12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
       </svg>
-      <span>RECENTER</span>
+      <span class="ct-fab-label">RECENTER</span>
     `;
 
   const syncFabMode = (tiltOn) => {
