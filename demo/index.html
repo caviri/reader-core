@@ -2370,37 +2370,40 @@
       return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
     }
 
-    function atkinsonDitherToBitmap(lum, width, height) {
-      const buf = new Float32Array(lum);
-      const out = new Uint8Array(width * height);
+    function atkinsonDitherToBitmap(lum, width, height, out) {
+      // Mutates `lum` in place (zero per-frame Float32Array / Uint8Array allocations!)
+      const bayerLimit = (height * 0.22) | 0;
       for (let y = 0; y < height; y += 1) {
         const row = y * width;
+        const bayerBlend = y < bayerLimit ? 0.35 : 0.0;
+        const y4 = (y & 3) << 2;
         for (let x = 0; x < width; x += 1) {
           const idx = row + x;
-          const oldVal = buf[idx];
-          const bayerBlend = y < height * 0.22 ? 0.35 : 0.0;
-          const thresh = 0.5 * (1 - bayerBlend) + bayer4Threshold(x, y) * bayerBlend;
+          const oldVal = lum[idx];
+          const thresh = bayerBlend > 0
+            ? 0.5 * 0.65 + ((BAYER4[y4 | (x & 3)] + 0.5) / 16) * 0.35
+            : 0.5;
           const newVal = oldVal >= thresh ? 1 : 0;
           out[idx] = newVal;
 
-          const err = (oldVal - newVal) / 8;
-          if (x + 1 < width) buf[idx + 1] += err;
-          if (x + 2 < width) buf[idx + 2] += err;
+          const err = (oldVal - newVal) * 0.125;
+          if (x + 1 < width) lum[idx + 1] += err;
+          if (x + 2 < width) lum[idx + 2] += err;
           if (y + 1 < height) {
             const r1 = row + width;
-            if (x > 0) buf[r1 + x - 1] += err;
-            buf[r1 + x] += err;
-            if (x + 1 < width) buf[r1 + x + 1] += err;
+            if (x > 0) lum[r1 + x - 1] += err;
+            lum[r1 + x] += err;
+            if (x + 1 < width) lum[r1 + x + 1] += err;
           }
           if (y + 2 < height) {
-            buf[row + width * 2 + x] += err;
+            lum[row + width * 2 + x] += err;
           }
         }
       }
       return out;
     }
 
-    function buildChiaroscuroTerrain(lum, width, height, lightU, lightV, phase, pointerBoost, camY = 0) {
+    function buildChiaroscuroTerrain(lum, heightBuf, width, height, lightU, lightV, phase, pointerBoost, camY = 0) {
       const invW = 1 / Math.max(1, width - 1);
       const invH = 1 / Math.max(1, height - 1);
       const aspect = width / Math.max(1, height);
@@ -2413,95 +2416,119 @@
       const f2v = 0.72 + Math.cos(phase * 0.31) * 0.03;
       const f3u = 0.64 + Math.sin(phase * 0.27) * 0.05;
       const f3v = 1.48 + Math.cos(phase * 0.21) * 0.04;
+      const warpAmp = 0.012 + pointerBoost * 0.016;
+      const falloffK = 1.75 - pointerBoost * 0.45;
+      const p22 = phase * 0.22;
+      const p18 = phase * 0.18;
+      const p30 = phase * 0.3;
+      const p24 = phase * 2.4;
+      const p55 = phase * 0.55;
+      const p40 = phase * 0.4;
+      const p48 = phase * 0.48;
 
-      const heightAt = (u, vw) => {
-        const wx = u * 4.4 + 0.35 * Math.sin(vw * 3.8 + phase * 0.22);
-        const wy = vw * 3.9 + 0.32 * Math.cos(u * 4.1 - phase * 0.18);
-        const r1 = 1.0 - Math.abs(Math.sin(wx + 0.65 * Math.cos(wy * 1.15)));
-        const r2 = 1.0 - Math.abs(Math.sin(wx * 2.05 - wy * 1.65 + 1.1));
-        const r3 = 0.5 + 0.5 * Math.cos(wx * 3.4 + wy * 2.9 - phase * 0.3);
-        const mountainEnvelope = Math.max(0, Math.min(1, (vw - 0.16) * 1.25 + (u - 0.38) * 0.65));
-        return (r1 * 0.58 + r2 * 0.3 + r3 * 0.12) * mountainEnvelope;
-      };
-
-      const eps = 0.014;
+      // Pass 1: Evaluate terrain height ONCE per pixel (3x fewer trig calls than 3-sample finite differences!)
       for (let y = 0; y < height; y += 1) {
         const v = y * invH;
         const vw = v + worldShift;
+        const ldy = v - lightV;
         const row = y * width;
         for (let x = 0; x < width; x += 1) {
           const u = x * invW;
-
-          // Reactive chiaroscuro spotlight vector + organic radial wave ripple (screen space)
           const ldx = (u - lightU) * aspect;
-          const ldy = v - lightV;
-          const lDist = Math.hypot(ldx, ldy);
-          const waveWarp =
-            Math.exp(-lDist * 3.2) *
-            Math.sin(lDist * 26.0 - phase * 2.4) *
-            (0.012 + pointerBoost * 0.016);
-          const su = u + (ldx / (lDist + 0.12)) * waveWarp;
-          const sv = vw + (ldy / (lDist + 0.12)) * waveWarp;
+          const lDist = Math.sqrt(ldx * ldx + ldy * ldy);
+          const waveWarp = Math.exp(-lDist * 3.2) * Math.sin(lDist * 26.0 - p24) * warpAmp;
+          const invLD = waveWarp / (lDist + 0.12);
+          const su = u + ldx * invLD;
+          const sv = vw + ldy * invLD;
 
-          // Analytic surface normal of sculpted ridge-folded mountains (continuous as camera descends!)
-          const hC = heightAt(su, sv);
-          const hR = heightAt(su + eps, sv);
-          const hD = heightAt(su, sv + eps);
-          const nx = (hC - hR) * 18.0;
-          const ny = (hC - hD) * 18.0;
-          const nz = 1.0;
-          const invN = 1 / Math.hypot(nx, ny, nz);
+          const wx = su * 4.4 + 0.35 * Math.sin(sv * 3.8 + p22);
+          const wy = sv * 3.9 + 0.32 * Math.cos(su * 4.1 - p18);
+          const r1 = 1.0 - Math.abs(Math.sin(wx + 0.65 * Math.cos(wy * 1.15)));
+          const r2 = 1.0 - Math.abs(Math.sin(wx * 2.05 - wy * 1.65 + 1.1));
+          const r3 = 0.5 + 0.5 * Math.cos(wx * 3.4 + wy * 2.9 - p30);
+          let env = (sv - 0.16) * 1.25 + (su - 0.38) * 0.65;
+          if (env < 0) env = 0;
+          else if (env > 1) env = 1;
+          heightBuf[row + x] = (r1 * 0.58 + r2 * 0.3 + r3 * 0.12) * env;
+        }
+      }
 
-          // Directional + point light from the moving chiaroscuro cone
+      // Pass 2: Shade using neighbor heightBuf differences + celestial rings (zero redundant heightAt calls!)
+      const scaleGradX = 18.0 * (0.014 / invW);
+      const scaleGradY = 18.0 * (0.014 / invH);
+      for (let y = 0; y < height; y += 1) {
+        const v = y * invH;
+        const vw = v + worldShift;
+        const ldy = v - lightV;
+        const row = y * width;
+        const nextRow = y + 1 < height ? row + width : row;
+        for (let x = 0; x < width; x += 1) {
+          const u = x * invW;
+          const idx = row + x;
+          const hC = heightBuf[idx];
+          const hR = x + 1 < width ? heightBuf[idx + 1] : hC;
+          const hD = heightBuf[nextRow + x];
+          const nx = (hC - hR) * scaleGradX;
+          const ny = (hC - hD) * scaleGradY;
+          const invN = 1 / Math.sqrt(nx * nx + ny * ny + 1.0);
+
+          const ldx = (u - lightU) * aspect;
+          const lDist2 = ldx * ldx + ldy * ldy;
           const lx = -ldx * 1.65;
           const ly = -ldy * 1.65;
-          const lz = 0.72;
-          const invL = 1 / Math.hypot(lx, ly, lz);
-          const ndotl = Math.max(0, (nx * lx + ny * ly + nz * lz) * invN * invL);
+          const invL = 1 / Math.sqrt(lx * lx + ly * ly + 0.5184);
+          let ndotl = (nx * lx + ny * ly + 0.72) * invN * invL;
+          if (ndotl < 0) ndotl = 0;
 
-          const spotFalloff = Math.exp(-lDist * lDist * (1.75 - pointerBoost * 0.45));
-          const crestRim = Math.pow(Math.max(0, hC), 1.65) * 0.62;
+          const spotFalloff = Math.exp(-lDist2 * falloffK);
+          const crestRim = hC > 0 ? hC * Math.sqrt(hC) * 0.62 : 0;
           let val = ndotl * (0.28 + spotFalloff * 0.78) + crestRim * (0.35 + spotFalloff * 0.65);
 
-          // Carved topographic elevation contour ribbons along the mountains
           if (hC > 0.08) {
-            const contour = Math.abs(((hC * 11.5) % 1) - 0.5);
+            const c = (hC * 11.5) % 1;
+            const contour = Math.abs(c - 0.5);
             if (contour < 0.048) {
-              val = Math.max(val, 0.76 + spotFalloff * 0.24);
+              const hi = 0.76 + spotFalloff * 0.24;
+              if (hi > val) val = hi;
             } else if (contour < 0.085) {
               val *= 0.42;
             }
           }
 
-          // Sweeping multi-center celestial & subterranean concentric interference rings
-          const d1 = Math.hypot((su - f1u) * aspect, sv - f1v);
-          const d2 = Math.hypot((su - f2u) * aspect, sv - f2v);
-          const d3 = Math.hypot((su - f3u) * aspect, sv - f3v);
-          const rings1 = Math.sin(d1 * 48.0 - phase * 0.55);
-          const rings2 = Math.sin(d2 * 36.0 + phase * 0.4);
-          const rings3 = Math.sin(d3 * 40.0 - phase * 0.48);
-          const interference = rings1 * 0.5 + rings2 * 0.3 + rings3 * 0.35;
-          const skyMask =
-            Math.exp(-d1 * 1.35) * 0.75 +
-            Math.exp(-d2 * 1.55) * 0.35 +
-            Math.exp(-d3 * 1.3) * 0.55;
+          const du1 = (u - f1u) * aspect;
+          const dv1 = vw - f1v;
+          const d1 = Math.sqrt(du1 * du1 + dv1 * dv1);
+          const du2 = (u - f2u) * aspect;
+          const dv2 = vw - f2v;
+          const d2 = Math.sqrt(du2 * du2 + dv2 * dv2);
+          const du3 = (u - f3u) * aspect;
+          const dv3 = vw - f3v;
+          const d3 = Math.sqrt(du3 * du3 + dv3 * dv3);
+          const interference =
+            Math.sin(d1 * 48.0 - p55) * 0.5 +
+            Math.sin(d2 * 36.0 + p40) * 0.3 +
+            Math.sin(d3 * 40.0 - p48) * 0.35;
           if (interference > 0.68) {
+            const skyMask =
+              Math.exp(-d1 * 1.35) * 0.75 +
+              Math.exp(-d2 * 1.55) * 0.35 +
+              Math.exp(-d3 * 1.3) * 0.55;
             val += (interference - 0.68) * (1.15 * skyMask + 0.38 * spotFalloff);
           } else if (interference < -0.78) {
             val *= 0.62;
           }
 
-          // Celestial dark-sun aperture ring at focal point 1
           if (Math.abs(d1 - 0.145) < 0.008) {
             val = 0.96;
           } else if (d1 < 0.138) {
-            val = Math.min(val, 0.16 + (d1 / 0.138) * 0.22);
+            const cap = 0.16 + (d1 / 0.138) * 0.22;
+            if (cap < val) val = cap;
           }
 
-          // Chiaroscuro contrast curve + photocopy darkroom grain
-          val = Math.pow(Math.max(0, Math.min(1, val)), 1.18);
-          const grain = (hashNoise(x, y) - 0.5) * 0.075;
-          lum[row + x] = Math.max(0, Math.min(1, val + grain));
+          if (val < 0) val = 0;
+          else if (val > 1) val = 1;
+          val = val * (0.85 + 0.15 * val) + (hashNoise(x, y) - 0.5) * 0.075;
+          lum[idx] = val < 0 ? 0 : val > 1 ? 1 : val;
         }
       }
     }
@@ -2516,6 +2543,10 @@
     let ditherLastTick = 0;
     let ditherAnimRaf = 0;
     let ditherLumBuf = null;
+    let ditherHeightBuf = null;
+    let ditherBitBuf = null;
+    let ditherImgData = null;
+    let ditherImgU32 = null;
     let ditherW = 0;
     let ditherH = 0;
     const ditherReducedMotion = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
@@ -2560,36 +2591,41 @@
       if (!document.body.classList.contains("on-cover")) return;
       const cssW = Math.max(260, Math.round(window.innerWidth || 640));
       const cssH = Math.max(150, Math.round(window.innerHeight || 400));
-      const w = Math.max(160, Math.min(360, Math.round(cssW / 2.9)));
-      const h = Math.max(100, Math.min(225, Math.round(cssH / 2.9)));
-      if (w !== ditherW || h !== ditherH || ditherCanvas.width !== w || ditherCanvas.height !== h) {
+      const w = Math.max(144, Math.min(256, Math.round(cssW / 3.8)));
+      const h = Math.max(90, Math.min(160, Math.round(cssH / 3.8)));
+      const ctx = ditherCanvas.getContext("2d", { alpha: false });
+      if (!ctx) return;
+      if (w !== ditherW || h !== ditherH || ditherCanvas.width !== w || ditherCanvas.height !== h || !ditherImgData) {
         ditherW = w;
         ditherH = h;
         ditherCanvas.width = w;
         ditherCanvas.height = h;
         ditherLumBuf = new Float32Array(w * h);
+        ditherHeightBuf = new Float32Array(w * h);
+        ditherBitBuf = new Uint8Array(w * h);
+        ditherImgData = ctx.createImageData(w, h);
+        ditherImgU32 = new Uint32Array(ditherImgData.data.buffer);
       }
 
-      const ctx = ditherCanvas.getContext("2d", { alpha: false });
-      if (!ctx || !ditherLumBuf) return;
-
       const paperMode = document.body.classList.contains("paper-mode");
-      const bgRgb = paperMode ? [232, 227, 214] : [13, 13, 12];
-      const fgRgb = paperMode ? [18, 18, 16] : [234, 229, 216];
-      const isDarkBg = !paperMode;
+      const bgU32 = paperMode ? (0xff << 24) | (214 << 16) | (227 << 8) | 232 : (0xff << 24) | (12 << 16) | (13 << 8) | 13;
+      const fgU32 = paperMode ? (0xff << 24) | (16 << 16) | (18 << 8) | 18 : (0xff << 24) | (216 << 16) | (229 << 8) | 234;
+      const onU32 = paperMode ? bgU32 : fgU32;
+      const offU32 = paperMode ? fgU32 : bgU32;
 
       const idleU = 0.72 + Math.cos(ditherPhase * 0.45) * 0.08;
       const idleV = 0.36 + Math.sin(ditherPhase * 0.34) * 0.07;
       const goalU = ditherPointerActive ? ditherTargetPtr.x : idleU;
       const goalV = ditherPointerActive ? ditherTargetPtr.y : idleV;
-      ditherSmoothPtr.x += (goalU - ditherSmoothPtr.x) * 0.16;
-      ditherSmoothPtr.y += (goalV - ditherSmoothPtr.y) * 0.16;
+      ditherSmoothPtr.x += (goalU - ditherSmoothPtr.x) * 0.18;
+      ditherSmoothPtr.y += (goalV - ditherSmoothPtr.y) * 0.18;
       ditherPointerBoost += ((ditherPointerActive ? 1 : 0) - ditherPointerBoost) * 0.15;
       ditherCamY += (ditherTargetCamY - ditherCamY) * 0.14;
       if (Math.abs(ditherTargetCamY - ditherCamY) < 0.001) ditherCamY = ditherTargetCamY;
 
       buildChiaroscuroTerrain(
         ditherLumBuf,
+        ditherHeightBuf,
         w,
         h,
         ditherSmoothPtr.x,
@@ -2599,23 +2635,13 @@
         ditherCamY,
       );
 
-      const bitmap = atkinsonDitherToBitmap(ditherLumBuf, w, h);
-      const img = ctx.createImageData(w, h);
-      const data = img.data;
-      for (let y = 0; y < h; y += 1) {
-        const row = y * w;
-        for (let x = 0; x < w; x += 1) {
-          const bit = bitmap[row + x];
-          const o = (row + x) * 4;
-          const rgb = isDarkBg ? (bit === 1 ? fgRgb : bgRgb) : (bit === 1 ? bgRgb : fgRgb);
-          data[o] = rgb[0];
-          data[o + 1] = rgb[1];
-          data[o + 2] = rgb[2];
-          data[o + 3] = 255;
-        }
+      const bitmap = atkinsonDitherToBitmap(ditherLumBuf, w, h, ditherBitBuf);
+      const u32 = ditherImgU32;
+      for (let i = 0, n = bitmap.length; i < n; i += 1) {
+        u32[i] = bitmap[i] === 1 ? onU32 : offU32;
       }
       ctx.imageSmoothingEnabled = false;
-      ctx.putImageData(img, 0, 0);
+      ctx.putImageData(ditherImgData, 0, 0);
     }
 
     function renderDitherFrame(ts) {
@@ -2626,8 +2652,8 @@
         return;
       }
       const camMoving = Math.abs(ditherTargetCamY - ditherCamY) > 0.003;
-      // ~14 fps idle drift, ~30 fps while camera descends or cursor moves -> silky & low-CPU
-      const minInterval = (ditherPointerActive || camMoving) ? 30 : 72;
+      // ~14 fps idle drift, ~24 fps while camera descends or cursor moves -> zero cursor latency!
+      const minInterval = (ditherPointerActive || camMoving) ? 42 : 76;
       if (ts - ditherLastTick >= minInterval) {
         const dt = Math.min(0.12, (ts - (ditherLastTick || ts)) / 1000);
         ditherPhase += dt * (ditherPointerActive ? 0.9 : 0.45);
@@ -6904,13 +6930,28 @@
         setTimeout(() => spark.remove(), 320);
       }
 
+      let cachedInteractiveRects = [];
+      let cachedRectsAt = 0;
+      const invalidateRects = () => { cachedRectsAt = 0; };
+      window.addEventListener("resize", invalidateRects, { passive: true });
+      window.addEventListener("click", invalidateRects, { passive: true });
+
       function isNearInteractive(target, x, y) {
         if (target instanceof Element && target.closest(INTERACTIVE_SEL)) return true;
-        const nodes = document.querySelectorAll(INTERACTIVE_SEL);
+        const now = performance.now();
+        if (now - cachedRectsAt > 260) {
+          cachedRectsAt = now;
+          const nodes = document.querySelectorAll(INTERACTIVE_SEL);
+          const rects = [];
+          for (let i = 0; i < nodes.length; i += 1) {
+            const r = nodes[i].getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) rects.push(r);
+          }
+          cachedInteractiveRects = rects;
+        }
         const r2 = PROXIMITY_PX * PROXIMITY_PX;
-        for (let i = 0; i < nodes.length; i += 1) {
-          const rect = nodes[i].getBoundingClientRect();
-          if (rect.width <= 0 || rect.height <= 0) continue;
+        for (let i = 0; i < cachedInteractiveRects.length; i += 1) {
+          const rect = cachedInteractiveRects[i];
           if (rect.bottom < y - PROXIMITY_PX || rect.top > y + PROXIMITY_PX) continue;
           if (rect.right < x - PROXIMITY_PX || rect.left > x + PROXIMITY_PX) continue;
           const dx = Math.max(rect.left - x, 0, x - rect.right);
