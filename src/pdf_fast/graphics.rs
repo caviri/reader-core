@@ -9,14 +9,15 @@ use hayro::hayro_interpret::{interpret, Context, InterpreterCache, InterpreterSe
 use hayro::hayro_syntax::content::{ops::TypedInstruction, TypedIter};
 use hayro::hayro_syntax::object::{Name, Object};
 use hayro::hayro_syntax::page::Page;
-use hayro::vello_cpu::kurbo::{Affine, BezPath, Cap, Join, PathEl, Point};
+use hayro::vello_cpu::kurbo::{Affine, Cap, Join, Point};
 use hayro::vello_cpu::peniko::Fill;
 
 use super::canvas::Canvas;
 use super::input::Input;
 use super::labels::Labels;
+use super::path::Path;
 use super::{push_crop_clip_if_needed, scan_parse_f64, GState, MAX_SAFE_Q_DEPTH};
-use crate::{Raster, Result};
+use crate::{Raster, ReaderError, Result};
 
 const MAX_INSTRUCTION: usize = 1024 * 1024;
 const MAX_PATH_ELEMENTS: usize = 8 * 1024 * 1024;
@@ -52,16 +53,14 @@ pub(super) fn render(
         };
         stream.chunks(256 * 1024).all(|chunk| renderer.feed(chunk))
     };
-    if !accepted {
-        return Ok(None);
-    }
-    Ok(renderer.finish())
+    renderer.finish(accepted)
 }
 
 #[derive(Clone, Default)]
 struct State {
     style: GState,
     clips: usize,
+    clip_elements: usize,
     fill_rgb: bool,
     stroke_rgb: bool,
     // Tf belongs to the graphics state and survives ET. Replay it when
@@ -77,7 +76,7 @@ struct Renderer<'p, 'a> {
     canvas: Canvas,
     state: State,
     stack: Vec<State>,
-    path: BezPath,
+    path: Path,
     current: Point,
     first: Point,
     clip: Option<Fill>,
@@ -100,7 +99,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
             canvas,
             state,
             stack: Vec::new(),
-            path: BezPath::new(),
+            path: Path::default(),
             current: Point::ZERO,
             first: Point::ZERO,
             clip: None,
@@ -125,17 +124,28 @@ impl<'p, 'a> Renderer<'p, 'a> {
         true
     }
 
-    fn finish(mut self) -> Option<Raster> {
-        if !self.feed(b"\n")
+    fn finish(mut self, accepted: bool) -> Result<Option<Raster>> {
+        let accepted = accepted && self.feed(b"\n");
+        // Retrying a geometry budget violation in a renderer that
+        // expands the same paths would bypass the limit.
+        if self.path.len() > MAX_PATH_ELEMENTS
+            || self.state.clip_elements > crate::clip_runs::MAX_ELEMENTS
+        {
+            return Err(ReaderError::Pdf(
+                "retained page geometry exceeds safe limit".into(),
+            ));
+        }
+        if !accepted
+            || self.canvas.declined
             || !self.window.is_empty()
             || self.in_text
             || self.clip.is_some()
-            || !self.path.elements().is_empty()
+            || !self.path.is_empty()
             || !self.stack.is_empty()
         {
-            return None;
+            return Ok(None);
         }
-        (!self.canvas.declined).then(|| self.canvas.finish())
+        Ok(Some(self.canvas.finish()))
     }
 
     // None = unsupported. On a short read return the start of the current
@@ -224,10 +234,10 @@ impl<'p, 'a> Renderer<'p, 'a> {
         if object.is_some() && !matches!(op, b"d" | b"cs" | b"CS") {
             return None;
         }
-        if self.path.elements().len() > MAX_PATH_ELEMENTS {
+        if self.path.len() > MAX_PATH_ELEMENTS {
             return None;
         }
-        let active = !self.path.elements().is_empty();
+        let active = !self.path.is_empty();
         let style = &mut self.state.style;
         match (op, args) {
             (b"m", &[x, y]) => {
@@ -240,18 +250,13 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 self.path.line_to(self.current);
             }
             (b"c", &[x1, y1, x2, y2, x, y]) if active => {
-                self.current = Point::new(x, y);
-                self.path.curve_to((x1, y1), (x2, y2), (x, y));
+                self.cubic((x1, y1).into(), (x2, y2).into(), (x, y).into());
             }
             (b"v", &[x2, y2, x, y]) if active => {
-                self.path
-                    .curve_to(self.current, Point::new(x2, y2), Point::new(x, y));
-                self.current = Point::new(x, y);
+                self.cubic(self.current, (x2, y2).into(), (x, y).into());
             }
             (b"y", &[x1, y1, x, y]) if active => {
-                self.current = Point::new(x, y);
-                self.path
-                    .curve_to(Point::new(x1, y1), self.current, self.current);
+                self.cubic((x1, y1).into(), (x, y).into(), (x, y).into());
             }
             (b"re", &[x, y, w, h]) => {
                 self.first = Point::new(x, y);
@@ -263,7 +268,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 self.path.close_path();
             }
             (b"h", []) if active => {
-                self.close_path();
+                self.path.close_path();
                 self.current = self.first;
             }
             (b"W" | b"W*", []) if self.clip.is_none() => {
@@ -275,21 +280,31 @@ impl<'p, 'a> Renderer<'p, 'a> {
             }
             (b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n", []) => {
                 if active && matches!(op, b"s" | b"b" | b"b*") {
-                    self.close_path();
+                    self.path.close_path();
                 }
                 if matches!(op, b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*") {
                     self.canvas
                         .fill(&self.path, &self.state.style, op.ends_with(b"*"));
                 }
                 if matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*") {
-                    self.canvas.stroke(&self.path, &self.state.style);
+                    self.canvas.stroke_path(&self.path, &self.state.style);
                 }
                 // W/W* changes the clip only after the path has been painted.
                 if let Some(rule) = self.clip.take() {
-                    self.canvas.clip(self.state.style.ctm * &self.path, rule);
+                    self.state.clip_elements += self.path.len() + 1;
+                    if self.state.clip_elements > crate::clip_runs::MAX_ELEMENTS {
+                        return None;
+                    }
+                    self.canvas.clip(
+                        self.path
+                            .iter()
+                            .map(|el| self.state.style.ctm * el)
+                            .collect(),
+                        rule,
+                    );
                     self.state.clips = self.canvas.clip_depth();
                 }
-                self.path.truncate(0);
+                self.path.clear();
             }
             _ if active || self.clip.is_some() => return None,
             (b"q", []) if self.stack.len() < MAX_SAFE_Q_DEPTH => {
@@ -387,10 +402,14 @@ impl<'p, 'a> Renderer<'p, 'a> {
         Some(())
     }
 
-    fn close_path(&mut self) {
-        if !matches!(self.path.elements().last(), Some(PathEl::ClosePath)) {
-            self.path.close_path();
+    fn cubic(&mut self, a: Point, b: Point, end: Point) {
+        // Endpoint control points are a reparameterization of the line.
+        if a == self.current && b == end {
+            self.path.line_to(end);
+        } else {
+            self.path.curve_to(a, b, end);
         }
+        self.current = end;
     }
 
     fn text_op(
@@ -401,9 +420,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
         raw: &[u8],
     ) -> Option<()> {
         match (op, object, args) {
-            (b"BT", None, [])
-                if !self.in_text && self.path.elements().is_empty() && self.clip.is_none() =>
-            {
+            (b"BT", None, []) if !self.in_text && self.path.is_empty() && self.clip.is_none() => {
                 self.in_text = true;
                 self.labels.begin();
                 self.text.extend_from_slice(&self.state.font);
@@ -541,4 +558,88 @@ fn object_end(data: &[u8], start: usize) -> Option<Option<usize>> {
         }
     }
     Some(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hayro::hayro_syntax::Pdf;
+    use std::sync::Arc;
+
+    fn document() -> Pdf {
+        // The syntax reader reconstructs the index for this small document.
+        Pdf::new(Arc::new(
+            b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40]
+    /Resources << /Font << /Text 4 0 R >> >> >> endobj
+4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+trailer << /Root 1 0 R /Size 5 >>
+%%EOF"
+                .to_vec(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_exhausted_geometry_budget_never_retries_unbounded() {
+        let pdf = document();
+        let page = pdf.pages().first().unwrap();
+        let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40);
+        renderer.state.clip_elements = crate::clip_runs::MAX_ELEMENTS;
+        let accepted = renderer.feed(b"10 10 20 20 re W n\n");
+        assert!(!accepted);
+        assert!(renderer.finish(accepted).is_err());
+    }
+
+    #[test]
+    fn the_decoder_can_stop_in_any_token() {
+        let pdf = document();
+        let page = pdf.pages().first().unwrap();
+        let ops = br"q 0 0 35 35 re W* n
+.12 .24 .56 rg 2 4 19 7 re f
+[3 % ] 999
+2 1] -2 d 1 0 0 RG 1.25 w 3 17 m 21 27 24.75 14 v 31 21 36 15 y S
+BT /Text 6 Tf 1 26 Td (A\(B\) (ET)%\134) Tj ET
+BT 2 32 Td [(x]) 18 <4142>] TJ ET Q % final comment";
+        let paint = |parts: &[&[u8]]| {
+            let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40);
+            for part in parts {
+                assert!(renderer.feed(part));
+            }
+            renderer.finish(true).unwrap().unwrap().rgba
+        };
+        let expected = paint(&[ops]);
+        assert!(expected.chunks_exact(4).any(|px| px[0] < 100));
+        for i in 0..=ops.len() {
+            let got = paint(&[&ops[..i], &ops[i..]]);
+            assert!(got == expected, "split at {i}");
+        }
+        assert!(paint(&ops.chunks(1).collect::<Vec<_>>()) == expected);
+    }
+
+    #[test]
+    fn never_accept_partial_state_or_an_unimplemented_text_setting() {
+        let pdf = document();
+        let page = pdf.pages().first().unwrap();
+        for tail in [
+            "q",
+            "Q",
+            "1 2 m",
+            "3 4",
+            "W",
+            "BT /Text 2 Tf (unfinished",
+            "BT /Text 12 Tf 7 Tr (clip) Tj ET",
+            "/Layer /Invisible BDC 1 g 10 10 10 10 re f EMC",
+            "/Im Do",
+        ] {
+            let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40);
+            assert!(renderer.feed(b"1 0 0 rg 0 0 40 40 re f\n"));
+            assert!(
+                !renderer.feed(tail.as_bytes()) || renderer.finish(true).unwrap().is_none(),
+                "{tail}"
+            );
+        }
+    }
 }

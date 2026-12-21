@@ -16,6 +16,7 @@ use hayro::vello_cpu::peniko::Fill;
 use hayro::vello_cpu::{Mask, PaintType, Pixmap, RenderContext, RenderSettings, Resources};
 
 use super::labels::Metric;
+use super::path::Path;
 use super::{max_scale_factor, paint_fill, paint_stroke, GState};
 use crate::raster::Raster;
 use crate::round_marks::RoundMarks;
@@ -268,25 +269,32 @@ impl Canvas {
         self.charge(cost);
     }
 
-    pub(super) fn fill(&mut self, path: &BezPath, state: &GState, even_odd: bool) {
+    pub(super) fn fill(&mut self, path: &Path, state: &GState, even_odd: bool) {
         self.flush_marks();
         if self.applied + self.covers.len() + 1 == self.clips.len()
             && state.fill_alpha == 1.
-            && covers_page(path, state.ctm, self.bounds())
+            && path
+                .small()
+                .is_some_and(|p| covers_page(p, state.ctm, self.bounds()))
         {
             self.covers.push(state.fill_rgb);
             return;
         }
         self.apply_clips();
-        let count = path.elements().len();
-        paint_fill(
-            &mut self.ctx,
-            state,
-            path,
-            count,
-            even_odd,
-            &mut self.declined,
-        );
+        let count = path.len();
+        if let Some(small) = path.small() {
+            paint_fill(
+                &mut self.ctx,
+                state,
+                small,
+                count,
+                even_odd,
+                &mut self.declined,
+            );
+        } else {
+            super::set_fill_paint(&mut self.ctx, state, even_odd);
+            self.declined |= !crate::winding::fill(&mut self.ctx, path.iter(), state.ctm, even_odd);
+        }
         // A winding mask is retained by Vello until the next composite.
         self.charge(if count >= super::GIANT_PATH_SEGMENTS {
             count.max((self.bounds().area() as usize).div_ceil(size_of::<PathEl>()))
@@ -295,8 +303,24 @@ impl Canvas {
         });
     }
 
-    pub(super) fn stroke(&mut self, path: &BezPath, state: &GState) {
+    pub(super) fn stroke_path(&mut self, path: &Path, state: &GState) {
         self.apply_clips();
+        if let Some(path) = path.small() {
+            self.stroke(path, state);
+        } else {
+            let mut batch = BezPath::with_capacity(STROKE_ELEMENTS);
+            for el in path.iter() {
+                if matches!(el, PathEl::MoveTo(_)) && batch.elements().len() >= STROKE_ELEMENTS {
+                    self.stroke(&batch, state);
+                    batch.truncate(0);
+                }
+                batch.push(el);
+            }
+            self.stroke(&batch, state);
+        }
+    }
+
+    fn stroke(&mut self, path: &BezPath, state: &GState) {
         let count = path.elements().len();
         if state.dash_array.is_empty() {
             if let Some(p) = point_contour(path.elements()) {
@@ -304,11 +328,10 @@ impl Canvas {
                 return;
             }
         }
-        let split = count > STROKE_ELEMENTS
-            || (state.dash_array.is_empty()
-                && path
-                    .subpaths()
-                    .any(|p| p.len() < 2 || point_contour(p).is_some()));
+        let split = state.dash_array.is_empty()
+            && path
+                .subpaths()
+                .any(|p| p.len() < 2 || point_contour(p).is_some());
         if !split || state.stroke_alpha < 1. {
             self.stroke_batch(path, state);
             return;

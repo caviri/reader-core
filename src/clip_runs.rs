@@ -19,7 +19,7 @@ const Y: usize = 8;
 const X: u32 = 256;
 const MAX_PIXELS: usize = 32 * 1024 * 1024;
 const MAX_EVENTS: usize = 512;
-const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
 
 /// The caller has verified that each fill covers the corresponding clip.
 /// All paths are in device space. On refusal the context is unchanged.

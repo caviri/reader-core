@@ -34,6 +34,7 @@ mod canvas;
 mod graphics;
 mod input;
 mod labels;
+mod path;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1148,12 +1149,12 @@ fn interpret_page_with_form_cache<'a, 'c>(
                                                         &mut sub_ictx,
                                                         &mut sub_dev,
                                                     );
+                                                    sub_dev.ctx.flush();
                                                     if !sub_dev.hit_unsupported {
                                                         let mut pix =
                                                             Pixmap::new(bw as u16, bh as u16);
                                                         let mut res =
                                                             hayro::vello_cpu::Resources::new();
-                                                        sub_dev.ctx.flush();
                                                         sub_dev
                                                             .ctx
                                                             .render_to_pixmap(&mut res, &mut pix);
@@ -1530,7 +1531,7 @@ fn try_render_page_fast_with_session(
             s.len() >= 2 * GIANT_PATH_SEGMENTS
                 || has_dash_operator_bytes(s)
                 || s.windows(2)
-                    .any(|p| p[0] <= b' ' && matches!(p[1], b'J' | b'W'))
+                    .any(|p| p[0] <= b' ' && matches!(p[1], b'J' | b'W' | b'w' | b'v'))
         });
     if maybe_fast_vector && !dense {
         if let Some(raster) = try_render_fast_vector(page, base_transform, width, height)? {
@@ -1651,8 +1652,10 @@ pub fn has_deep_page_tree(data: &[u8], max_nodes: usize) -> bool {
 }
 
 /// Budget for a page's collected contents, including /Contents arrays.
-/// The bounded native reader can process larger expansions incrementally.
+/// The bounded reader can process larger expansions incrementally.
 const MAX_SAFE_CONTENT_STREAM_BYTES: u64 = 600 * 1024 * 1024;
+/// Conservative upper bound on bytes produced per DEFLATE input byte.
+const FLATE_EXPANSION_BOUND: u64 = 1033;
 
 /// Maximum pixel count allowed for an in-memory `/Image` XObject before
 /// `hayro::render` attempts to allocate a multi-GiB image buffer.
@@ -1683,7 +1686,7 @@ fn check_stream_budget(stream: &Stream<'_>, limit: u64, exact: bool) -> Result<u
     let too_large = || ReaderError::Pdf("page content exceeds safe decompressed size limit".into());
     // A standalone stream this small cannot exceed the limit even at
     // DEFLATE's worst expansion ratio. Arrays need the actual total.
-    if !exact && raw_len.saturating_mul(1033) <= limit {
+    if !exact && raw_len.saturating_mul(FLATE_EXPANSION_BOUND) <= limit {
         return Ok(raw_len);
     }
     if !stream_uses_flate(stream.dict()) {
@@ -1711,7 +1714,7 @@ fn check_array_budget(array: &Array<'_>, limit: u64) -> Result<()> {
     // charge each decoded part and the separator hayro appends to it.
     let mut upper = 0u64;
     for stream in array.iter::<Stream<'_>>() {
-        upper = upper.saturating_add(1 + stream.raw_data().len() as u64 * 1033);
+        upper = upper.saturating_add(1 + stream.raw_data().len() as u64 * FLATE_EXPANSION_BOUND);
         if upper > limit {
             let mut remaining = limit;
             for part in array.iter::<Stream<'_>>() {
@@ -2715,6 +2718,7 @@ fn try_render_nested_tiling_pattern_cached(
     if device.used_deep_pattern && !device.hit_unsupported {
         Ok(Some(device.finish()))
     } else {
+        device.ctx.flush();
         Ok(None)
     }
 }
@@ -2814,9 +2818,11 @@ impl<'d> DeepPatternDevice<'d> {
         hayro::vello_cpu::Resources,
         Option<Raster>,
     ) {
+        // An abandoned page can still have batches on Vello's workers.
+        // Wait before returning the context for reuse, even on refusal.
+        self.ctx.flush();
         let raster = if render {
             let mut rgba = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
-            self.ctx.flush();
             self.ctx.render_to_buffer(
                 &mut res,
                 &mut rgba,
@@ -2967,13 +2973,13 @@ impl<'d> DeepPatternDevice<'d> {
                             hit_unsupported: false,
                         };
                         t.interpret(&mut sub, cell_xform, false);
+                        sub.ctx.flush();
                         if sub.hit_unsupported {
                             self.hit_unsupported = true;
                             return false;
                         }
                         let mut pix = Pixmap::new(pw, ph);
                         let mut res = hayro::vello_cpu::Resources::new();
-                        sub.ctx.flush();
                         sub.ctx.render_to_pixmap(&mut res, &mut pix);
                         let paint_transform =
                             transform.inverse() * t.matrix * cell_xform.inverse();
@@ -3089,7 +3095,7 @@ impl<'a> Device<'a> for DeepPatternDevice<'_> {
                 {
                     self.hit_unsupported |= !crate::winding::fill(
                         &mut self.ctx,
-                        path,
+                        path.iter(),
                         transform,
                         matches!(rule, FillRule::EvenOdd),
                     );
@@ -4016,7 +4022,7 @@ fn try_render_fast_vector(
 ) -> Result<Option<Raster>> {
     let mut has_subpixel_dash = false;
     let mut has_giant_path = false;
-    let mut has_cap = false;
+    let mut needs_geometry = false;
     let mut clip_count = 0;
     let mut pending_clip = false;
     let mut paint_and_clip = false;
@@ -4033,7 +4039,8 @@ fn try_render_fast_vector(
             pending_clip = false;
         }
         match op {
-            TypedInstruction::LineCap(c) => has_cap |= c.0.as_f64() != 0.,
+            TypedInstruction::LineCap(c) => needs_geometry |= c.0.as_f64() != 0.,
+            TypedInstruction::LineWidth(w) => needs_geometry |= w.0.as_f64() == 0.,
             TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
                 clip_count += 1;
                 pending_clip = true;
@@ -4067,6 +4074,9 @@ fn try_render_fast_vector(
             | TypedInstruction::CubicStartTo(_)
             | TypedInstruction::CubicEndTo(_)
             | TypedInstruction::RectPath(_) => {
+                // The first control of v is the current point, including
+                // the point restored by closing a rectangle.
+                needs_geometry |= matches!(op, TypedInstruction::CubicStartTo(_));
                 cur_path_ops += if matches!(op, TypedInstruction::RectPath(_)) {
                     4
                 } else {
@@ -4105,7 +4115,7 @@ fn try_render_fast_vector(
 
     // Use one path model for compact and streamed geometry. A form or
     // extended graphics state can still require the interpreter below.
-    if has_cap
+    if needs_geometry
         || paint_and_clip
         || clip_count >= canvas::CLIP_RUN
         || has_giant_path
@@ -4159,14 +4169,14 @@ fn try_render_fast_vector(
         0,
     );
     // The scan above read the page's own stream. What its forms hold is only
-    // known once they have been walked.
+    // known once they have been walked. Settle queued work on both exits.
+    ctx.flush();
     if declined {
         return Ok(None);
     }
 
     let mut pixmap = Pixmap::new(w_u16, h_u16);
     let mut vello_res = hayro::vello_cpu::Resources::new();
-    ctx.flush();
     ctx.render_to_pixmap(&mut vello_res, &mut pixmap);
 
     let rgba = crate::pdf::opaque_pixmap_to_rgba(&pixmap);
@@ -4718,16 +4728,29 @@ fn paint_stroke(ctx: &mut RenderContext, state: &GState, path: &BezPath) {
     }
 
     let [r, g, b] = state.stroke_rgb;
-    ctx.set_transform(state.ctm);
     ctx.set_paint(PaintType::Solid(AlphaColor::new([r, g, b, alpha])));
-    // Zero denotes a device hairline. A small positive width is a real
-    // geometric width, and Vello antialiases it at its actual coverage.
-    let stroke = Stroke {
-        width: if state.line_width == 0.0 {
-            1.0 / scale.max(1e-9)
+    // A hairline has device-space width even under skew or unequal axis
+    // scales. Dash distances, including the phase, remain in user space.
+    let device_path;
+    let hairline = state.line_width == 0.;
+    let path = if hairline {
+        ctx.reset_transform();
+        device_path = if dash_pattern.is_empty() {
+            state.ctm * path
         } else {
-            state.line_width
-        },
+            let dashed =
+                hayro::vello_cpu::kurbo::dash(path.iter(), state.dash_offset, &dash_pattern);
+            let path = dashed.map(|el| state.ctm * el).collect::<BezPath>();
+            dash_pattern.clear();
+            path
+        };
+        &device_path
+    } else {
+        ctx.set_transform(state.ctm);
+        path
+    };
+    let stroke = Stroke {
+        width: if hairline { 1. } else { state.line_width },
         join: state.line_join,
         miter_limit: state.miter_limit,
         start_cap: state.line_cap,
@@ -4737,6 +4760,22 @@ fn paint_stroke(ctx: &mut RenderContext, state: &GState, path: &BezPath) {
     };
     ctx.set_stroke(stroke);
     ctx.stroke_path(path);
+}
+
+fn set_fill_paint(ctx: &mut RenderContext, state: &GState, even_odd: bool) {
+    let [r, g, b] = state.fill_rgb;
+    ctx.set_transform(state.ctm);
+    ctx.set_paint(PaintType::Solid(AlphaColor::new([
+        r,
+        g,
+        b,
+        state.fill_alpha,
+    ])));
+    ctx.set_fill_rule(if even_odd {
+        hayro::vello_cpu::peniko::Fill::EvenOdd
+    } else {
+        hayro::vello_cpu::peniko::Fill::NonZero
+    });
 }
 
 fn paint_fill(
@@ -4751,21 +4790,9 @@ fn paint_fill(
         return;
     }
 
-    let [r, g, b] = state.fill_rgb;
-    ctx.set_transform(state.ctm);
-    ctx.set_paint(PaintType::Solid(AlphaColor::new([
-        r,
-        g,
-        b,
-        state.fill_alpha,
-    ])));
-    ctx.set_fill_rule(if even_odd {
-        hayro::vello_cpu::peniko::Fill::EvenOdd
-    } else {
-        hayro::vello_cpu::peniko::Fill::NonZero
-    });
+    set_fill_paint(ctx, state, even_odd);
     if seg_count >= GIANT_PATH_SEGMENTS {
-        *declined |= !crate::winding::fill(ctx, path, state.ctm, even_odd);
+        *declined |= !crate::winding::fill(ctx, path.iter(), state.ctm, even_odd);
     } else {
         ctx.fill_path(path);
     }

@@ -41,7 +41,10 @@ fn one_page(media: (u32, u32), resources: &str, content: &str, extra: Vec<Vec<u8
         stream("", content.as_bytes()),
     ];
     objects.extend(extra);
+    document(objects)
+}
 
+fn document(objects: Vec<Vec<u8>>) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::with_capacity(objects.len());
     for (i, body) in objects.iter().enumerate() {
@@ -501,6 +504,101 @@ fn a_clip_takes_effect_after_the_current_paint() {
 }
 
 #[test]
+fn an_invisible_layer_stays_invisible_after_a_long_path() {
+    let ops = format!(
+        "{} f /OC /Hidden BDC 1 0 0 rg 20 20 120 120 re f EMC
+         0 0 1 rg 155 40 15 100 re f",
+        "1 1 2 2 re\n".repeat(10_001)
+    );
+    let pdf = document(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties
+             << /OCGs [5 0 R] /D << /BaseState /ON /OFF [5 0 R] >> >> >>"
+            .to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R
+             /Resources << /Properties << /Hidden 5 0 R >> >> >>"
+            .to_vec(),
+        stream("", ops.as_bytes()),
+        b"<< /Type /OCG /Name (Corrections) >>".to_vec(),
+    ]);
+    let drawn = draw(&pdf, 400);
+    assert_near(drawn.at((80., 90.), SQUARE), WHITE, "hidden layer");
+    assert_near(drawn.at((160., 90.), SQUARE), BLUE, "after the layer");
+}
+
+#[test]
+fn mixed_content_streams_carry_operands_paths_and_cancellation() {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    // Stored DEFLATE blocks force a streaming read without an enormous
+    // test file. Split a number at a window edge and an operand list and
+    // a contour across streams. A late image requires a full retry.
+    let mut data = vec![b' '; 3 * 256 * 1024 - 1];
+    data.extend_from_slice(b"40.5 40 l 140 140 l 40 140 l");
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::none());
+    encoder.write_all(&data).unwrap();
+    let compressed = encoder.finish().unwrap();
+    for with_image in [false, true] {
+        let mut last = String::from("h f Q 0 .6 0 rg 155 115 20 20 re f");
+        if with_image {
+            last.push_str(" q 20 0 0 20 155 50 cm /Im Do Q");
+        }
+        let pdf = document(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200]
+                 /Resources << /XObject << /Im 8 0 R >> >>
+                 /Contents [4 0 R 5 0 R 6 0 R 7 0 R] >>"
+                .to_vec(),
+            stream("", b"q 0 0"),
+            stream("", b"1 rg 40 40 m"),
+            stream("/Filter [/FlateDecode]", &compressed),
+            stream("", last.as_bytes()),
+            red_image(),
+        ]);
+        let drawn = draw(&pdf, 400);
+        assert_eq!(drawn.path == Some(RenderPath::MassiveFlate), !with_image);
+        assert_near(drawn.at((70., 110.), SQUARE), BLUE, "open contour");
+        assert_near(drawn.at((160., 120.), SQUARE), GREEN, "restored fill");
+        assert_near(
+            drawn.at((160., 60.), SQUARE),
+            if with_image { RED } else { WHITE },
+            "late image",
+        );
+    }
+}
+
+#[test]
+fn cached_label_ink_matches_interpreted_text_with_explicit_spacing() {
+    use std::fmt::Write;
+    let render = |show: &str| {
+        let mut content = String::from("0 w 0 0 m 200 0 l S 0 0 1 rg BT /Map .38 Tf ET\n");
+        for i in 0..150 {
+            writeln!(content, "BT 1 .12 -.15 1 80.1 {i}.4 Tm {show} ET").unwrap();
+        }
+        draw(
+            &one_page(
+                SQUARE,
+                "<< /Font << /Map 5 0 R >> >>",
+                &content,
+                vec![b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica
+                          /Encoding /WinAnsiEncoding >>"
+                    .to_vec()],
+            ),
+            200,
+        )
+    };
+    let cached = render("[(AB) <4358> (YZAB)] TJ");
+    let direct = render("[(AB) 0 (CXYZAB)] TJ");
+    assert_eq!(cached.path, Some(RenderPath::FastVector));
+    assert!(cached.at((80., 80.), SQUARE)[0] < 253, "small text has ink");
+    for (a, b) in cached.raster.rgba.iter().zip(&direct.raster.rgba) {
+        assert!(a.abs_diff(*b) <= 1, "glyph metrics changed coverage");
+    }
+}
+
+#[test]
 fn a_state_with_a_dash_is_not_reduced_to_its_line_width() {
     let pdf = one_page(
         SQUARE,
@@ -515,6 +613,40 @@ fn a_state_with_a_dash_is_not_reduced_to_its_line_width() {
     assert_near(drawn.at((30., 90.), SQUARE), RED, "on");
     assert_near(drawn.at((50., 90.), SQUARE), WHITE, "gap from gs");
     assert_near(drawn.at((18., 90.), SQUARE), RED, "cap from gs");
+}
+
+#[test]
+fn device_hairlines_are_invariant_under_anisotropic_scaling() {
+    // Both pairs have exactly the same geometry and dash lengths in pixels.
+    let program = "0 w q 20 0 0 1 10 0 cm 0 40 m 8 40 l S
+        [.5 .5] 0 d 0 120 m 8 120 l S Q
+        10 80 m 170 80 l S [10 10] 0 d 10 160 m 170 160 l S";
+    let drawn = draw(&one_page(SQUARE, "<< >>", program, vec![]), 200);
+    for x in 10..170 {
+        let at = |y| drawn.at((x as f64, y as f64), SQUARE)[0];
+        assert!(at(40) < 200, "visible solid hairline");
+        assert!(at(40).abs_diff(at(80)) < 3);
+        assert!(at(120).abs_diff(at(160)) < 3);
+    }
+    assert!(drawn.at((12., 120.), SQUARE)[0] < 200);
+    assert_near(drawn.at((24., 120.), SQUARE), WHITE, "hairline gap");
+}
+
+#[test]
+fn zero_length_dashes_keep_the_cap_of_the_underlying_stroke() {
+    let program = "8 w 2 J [0 14] 0 d 10 30 m 180 30 l S
+        [0 .125] 0 d 10 60 m 180 60 l S
+        [0 10 5 15] 0 d 10 90 m 180 90 l S
+        1 J [0 14] 0 d 10 120 m 180 120 l S";
+    let drawn = draw(&one_page(SQUARE, "<< >>", program, vec![]), 400);
+    // ISO 32000-1 8.5.3.2 distinguishes dashes on an oriented path
+    // from an entire subpath that degenerates to a point.
+    for p in [(24., 30.), (70., 60.), (10., 90.), (40., 90.)] {
+        assert_near(drawn.at(p, SQUARE), [0; 3], "zero-length square dash");
+    }
+    assert_near(drawn.at((31., 30.), SQUARE), WHITE, "gap");
+    assert_near(drawn.at((22., 90.), SQUARE), [0; 3], "positive dash");
+    assert_near(drawn.at((24., 120.), SQUARE), [0; 3], "round dash");
 }
 
 #[test]

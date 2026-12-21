@@ -9,7 +9,9 @@
 //! other direction resolves near-parallel edges the first can step over.
 //! Both produce a mask for the *current* Vello draw.
 
-use hayro::vello_cpu::kurbo::{Affine, BezPath, PathEl, Point, Rect};
+#[cfg(test)]
+use hayro::vello_cpu::kurbo::BezPath;
+use hayro::vello_cpu::kurbo::{Affine, PathEl, Point, Rect};
 use hayro::vello_cpu::{Mask, RenderContext};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
@@ -23,7 +25,6 @@ const SPARSE: usize = 16;
 const MAX_KNOTS: usize = 32;
 const MAX_SEGMENTS: usize = 4 * 1024 * 1024;
 const MAX_MASK_BYTES: usize = 128 * 1024 * 1024;
-#[cfg(not(target_arch = "wasm32"))]
 const SCRATCH_BYTES: usize = 96 * 1024 * 1024;
 const MAX_CROSSINGS: u64 = 4_000_000_000;
 
@@ -31,12 +32,12 @@ const MAX_CROSSINGS: u64 = 4_000_000_000;
 /// A decline leaves the context untouched. The clip stack stays in place.
 pub(crate) fn fill(
     ctx: &mut RenderContext,
-    path: &BezPath,
+    path: impl Iterator<Item = PathEl> + Clone,
     transform: Affine,
     even_odd: bool,
 ) -> bool {
     let (w, h) = (ctx.width(), ctx.height());
-    let Some(alpha) = coverage(path, transform, even_odd, w, h) else {
+    let Some(alpha) = coverage_iter(path, transform, even_odd, w, h) else {
         return false;
     };
     if alpha.iter().any(|&v| v != 0) {
@@ -77,6 +78,7 @@ struct Row {
     motion: f64,
     missing: f64,
     knots: Vec<u32>,
+    grid: bool,
 }
 
 impl Row {
@@ -131,6 +133,7 @@ struct Sweep {
     segments: usize,
     extent_x: f64,
     extent_y: f64,
+    orthogonal: bool,
 }
 
 impl Sweep {
@@ -142,6 +145,7 @@ impl Sweep {
             segments: 0,
             extent_x: 0.,
             extent_y: 0.,
+            orthogonal: true,
         }
     }
 
@@ -196,6 +200,7 @@ impl Sweep {
         if !slope.is_finite() || !intercept.is_finite() {
             return None;
         }
+        self.orthogonal &= slope == 0.;
         // An edge travelling more than four columns per row can step over
         // whole pixels. Range-add its excess travel, weighting both end
         // rows by the fraction of the row crossed.
@@ -257,9 +262,9 @@ impl Sweep {
         self.cubic([mid, right, cd, d], depth + 1)
     }
 
-    fn add_path(&mut self, path: &BezPath, transform: Affine) -> Option<()> {
+    fn add_path(&mut self, path: impl Iterator<Item = PathEl>, transform: Affine) -> Option<()> {
         let (mut at, mut start) = (Point::ZERO, Point::ZERO);
-        for &el in path.elements() {
+        for el in path {
             match transform * el {
                 PathEl::MoveTo(p) => {
                     if at != start {
@@ -296,20 +301,34 @@ impl Sweep {
     }
 }
 
+#[cfg(test)]
 fn coverage(path: &BezPath, transform: Affine, even_odd: bool, w: u16, h: u16) -> Option<Vec<u8>> {
+    coverage_iter(path.iter(), transform, even_odd, w, h)
+}
+
+fn coverage_iter(
+    path: impl Iterator<Item = PathEl> + Clone,
+    transform: Affine,
+    even_odd: bool,
+    w: u16,
+    h: u16,
+) -> Option<Vec<u8>> {
     let (width, height) = (usize::from(w), usize::from(h));
     if width * height > MAX_MASK_BYTES {
         return None;
     }
-    if width == 0 || height == 0 || path.is_empty() {
+    if width == 0 || height == 0 || path.clone().next().is_none() {
         return Some(vec![0; width * height]);
     }
     let mut sweep = Sweep::new(width, height);
-    sweep.add_path(path, transform)?;
+    sweep.add_path(path.clone(), transform)?;
     let crowded = sweep.rows.iter().any(|row| row.knots.len() > MAX_KNOTS);
     let across = || {
         let mut columns = Sweep::new(height, width);
-        columns.add_path(path, Affine::new([0., 1., 1., 0., 0., 0.]) * transform)?;
+        columns.add_path(
+            path.clone(),
+            Affine::new([0., 1., 1., 0., 0., 0.]) * transform,
+        )?;
         Some(columns)
     };
     // Highly directional hatching can align with every vertical sample and
@@ -369,6 +388,7 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
     let mut extra = 0;
     let mut motion = 0.;
     let mut refinement_cost = 0;
+    let mut grid_rows = 0u64;
     for row in &mut sweep.rows {
         count += row.change;
         row.count = count as usize;
@@ -377,6 +397,8 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
         peak = peak.max(row.count);
         if row.knots.len() > MAX_KNOTS {
             row.knots.clear();
+            row.grid = sweep.orthogonal;
+            grid_rows += u64::from(row.grid);
         }
         extra += row.count as u64 * row.knots.len() as u64;
         if row.count > SPARSE {
@@ -412,6 +434,18 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
             remaining,
         });
     }
+    // A saturated orthogonal row can instead sweep x once, keeping a
+    // histogram of winding along y. Reserve its extra space and work
+    // up front. Ordinary band sampling stays within budget if it declines.
+    let per_worker = peak * 8 + width * 24 + LOW_BUCKETS * 4 + 64;
+    let grid_bytes = peak * 16 + (UNIT as usize + 1) * 4;
+    let grid_budget = if grid_rows > 0 && per_worker + grid_bytes <= SCRATCH_BYTES {
+        let updates = (remaining / grid_rows).min(4 * u64::from(UNIT));
+        remaining -= updates * grid_rows;
+        updates as usize
+    } else {
+        0
+    };
     let render = |first: usize, rows: &mut [u8]| {
         let mut scratch = Scratch::new(peak, width);
         for (offset, out) in rows.chunks_exact_mut(width).enumerate() {
@@ -429,7 +463,7 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
                     .collect();
                 sparse_row(&edges, row, even_odd, out);
             } else {
-                scratch.dense_row(&sweep, y, even_odd, out);
+                scratch.dense_row(&sweep, y, even_odd, out, grid_budget);
             }
         }
     };
@@ -437,7 +471,7 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
     {
         // The two crossing buffers can dwarf the output on highly detailed
         // paths. Limit concurrent strips by their actual scratch footprint.
-        let per_worker = peak * 8 + width * 24 + LOW_BUCKETS * 4 + 64;
+        let per_worker = per_worker + if grid_budget > 0 { grid_bytes } else { 0 };
         let workers = (SCRATCH_BYTES / per_worker)
             .max(1)
             .min(rayon::current_num_threads());
@@ -563,9 +597,105 @@ impl Scratch {
         }
     }
 
-    fn dense_row(&mut self, sweep: &Sweep, y: usize, even_odd: bool, out: &mut [u8]) {
+    fn dense_row(
+        &mut self,
+        sweep: &Sweep,
+        y: usize,
+        even_odd: bool,
+        out: &mut [u8],
+        grid_budget: usize,
+    ) {
         self.changes.fill(0);
         let right = (out.len() as u32) << SHIFT;
+        if !sweep.rows[y].grid
+            || grid_budget == 0
+            || !self.grid_row(sweep, y, even_odd, right, grid_budget)
+        {
+            self.sample_bands(sweep, y, even_odd, right);
+        }
+        let full = i64::from(UNIT).pow(2);
+        let mut sum = 0;
+        for (v, &delta) in out.iter_mut().zip(&self.changes) {
+            sum += delta;
+            *v = ((sum * 255 + full / 2) / full) as u8;
+        }
+    }
+
+    fn step(changes: &mut [i64], x: u32, weight: i64) {
+        let column = (x >> SHIFT) as usize;
+        let fraction = x & (UNIT - 1);
+        changes[column] += i64::from(UNIT - fraction) * weight;
+        changes[column + 1] += i64::from(fraction) * weight;
+    }
+
+    /// Regular crosshatching can coincide with *both* sampling axes.
+    /// For vertical edges, integrate every change in the covered height
+    /// exactly at tick precision. Full-height crossings just shift the
+    /// histogram's origin. Only shorter ones need to visit individual ticks.
+    fn grid_row(
+        &mut self,
+        sweep: &Sweep,
+        y: usize,
+        even_odd: bool,
+        right: u32,
+        budget: usize,
+    ) -> bool {
+        let top = y as u32 * UNIT;
+        let size = sweep.rows[y].count;
+        let mut work = 0;
+        let mut ordered = Vec::with_capacity(size);
+        for e in sweep.candidates(y) {
+            if e.top >= top + UNIT || e.bottom() <= top {
+                continue;
+            }
+            let span = e.bottom().min(top + UNIT) - e.top.max(top);
+            if span < UNIT {
+                work += span as usize;
+                if work > budget {
+                    return false;
+                }
+            }
+            ordered.push(e);
+        }
+        ordered.sort_unstable_by_key(|e| (e.intercept + 0.5) as u32);
+        let mut winding = vec![0i32; UNIT as usize];
+        let mut hist = vec![0i32; 2 * size + 1];
+        hist[size] = UNIT as i32;
+        let (mut offset, mut odd, mut covered) = (0i32, 0i32, 0i32);
+        for e in ordered {
+            let x = (e.intercept + 0.5) as u32;
+            if x >= right {
+                break;
+            }
+            let dir = (e.end >> 31) as i32 * 2 - 1;
+            if e.top <= top && e.bottom() >= top + UNIT {
+                offset += dir;
+            } else {
+                let lo = e.top.max(top) - top;
+                let hi = e.bottom().min(top + UNIT) - top;
+                for w in &mut winding[lo as usize..hi as usize] {
+                    hist[(size as i32 + *w) as usize] -= 1;
+                    *w += dir;
+                    hist[(size as i32 + *w) as usize] += 1;
+                    odd += (*w & 1) * 2 - 1;
+                }
+            }
+            let now = if even_odd {
+                if offset & 1 == 0 {
+                    odd
+                } else {
+                    UNIT as i32 - odd
+                }
+            } else {
+                UNIT as i32 - hist[(size as i32 - offset) as usize]
+            };
+            Self::step(&mut self.changes, x, i64::from(now - covered));
+            covered = now;
+        }
+        true
+    }
+
+    fn sample_bands(&mut self, sweep: &Sweep, y: usize, even_odd: bool, right: u32) {
         for band in sweep.rows[y].knots.windows(2) {
             let (lo, hi) = (band[0], band[1]);
             let mid = lo + (hi - lo) / 2;
@@ -586,20 +716,10 @@ impl Scratch {
                 let before = inside(winding, even_odd);
                 winding += (crossing & 1) as i32 * 2 - 1;
                 if inside(winding, even_odd) != before {
-                    let x = crossing >> 1;
-                    let column = (x >> SHIFT) as usize;
-                    let fraction = x & (UNIT - 1);
                     let weight = if before { -height } else { height };
-                    self.changes[column] += i64::from(UNIT - fraction) * weight;
-                    self.changes[column + 1] += i64::from(fraction) * weight;
+                    Self::step(&mut self.changes, crossing >> 1, weight);
                 }
             }
-        }
-        let full = i64::from(UNIT).pow(2);
-        let mut sum = 0;
-        for (v, &delta) in out.iter_mut().zip(&self.changes) {
-            sum += delta;
-            *v = ((sum * 255 + full / 2) / full) as u8;
         }
     }
 
@@ -703,6 +823,21 @@ mod tests {
     }
 
     #[test]
+    fn dense_crosshatching_measures_union_and_parity() {
+        // Each family of stripes fills half a pixel. A quarter of the
+        // area is covered twice, even when all sample bands line up.
+        let mut p = BezPath::new();
+        for i in 0..4096 {
+            let x = f64::from(i) / 4096.;
+            let end = x + 1. / 8192.;
+            p.extend(Rect::new(x, 0., end, 1.).to_path(0.1));
+            p.extend(Rect::new(0., x, 1., end).to_path(0.1));
+        }
+        assert_eq!(mask(&p, false, 1, 1), [191]);
+        assert_eq!(mask(&p, true, 1, 1), [128]);
+    }
+
+    #[test]
     fn a_shallow_diagonal_still_has_a_smooth_edge_amid_tall_rectangles() {
         let mut p = BezPath::new();
         for _ in 0..4096 {
@@ -790,7 +925,7 @@ mod tests {
         ctx.set_transform(saved);
         ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 0, 0, 128)));
         let p = Rect::new(0., 0., 4., 8.).to_path(0.1);
-        assert!(fill(&mut ctx, &p, Affine::IDENTITY, false));
+        assert!(fill(&mut ctx, p.iter(), Affine::IDENTITY, false));
         assert_eq!(*ctx.transform(), saved);
         ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(0, 0, 255, 255)));
         ctx.fill_rect(&Rect::new(0., 0., 3., 2.));

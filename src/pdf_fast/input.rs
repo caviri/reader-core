@@ -2,7 +2,7 @@
 //! has no meaning to the PDF parser. An array of streams gets the same
 //! separating whitespace as hayro's page stream.
 //!
-//! The larger native budget applies only while streaming. If the consumer
+//! The larger work budget applies only while streaming. If the consumer
 //! declines, the ordinary preflight still runs before anyone can materialize
 //! the contents. Other filters and predictors belong to the general decoder.
 
@@ -13,7 +13,7 @@ use hayro::hayro_syntax::object::dict::keys;
 use hayro::hayro_syntax::object::{Name, Object, Stream};
 use hayro::hayro_syntax::page::Page;
 
-use super::{MASSIVE_STREAM_BYTES, MAX_SAFE_CONTENT_STREAM_BYTES};
+use super::{FLATE_EXPANSION_BOUND, MASSIVE_STREAM_BYTES, MAX_SAFE_CONTENT_STREAM_BYTES};
 use crate::{ReaderError, Result};
 
 const WINDOW: usize = 256 * 1024;
@@ -86,16 +86,24 @@ impl<'a> Input<'a> {
             _ => return None,
         }
         let size = parts.iter().map(|p| p.data.len() as u64).sum::<u64>();
-        if size < MASSIVE_STREAM_BYTES as u64 / 2 {
+        // Stream before preflight whenever preflight would itself have
+        // to inflate the data to prove it fits. This includes highly
+        // compressed graphics, regardless of the compressed file size.
+        let upper = parts.iter().fold(0u64, |n, p| {
+            let ratio = if p.flate { FLATE_EXPANSION_BOUND } else { 1 };
+            n.saturating_add(1 + p.data.len() as u64 * ratio)
+        });
+        if size < MASSIVE_STREAM_BYTES as u64 / 2 && upper <= MAX_SAFE_CONTENT_STREAM_BYTES {
             return None;
         }
 
         // Allow extra work on substantial inputs without giving a tiny
         // compressed file a multi-gigabyte expansion budget.
-        let mut limit = MAX_SAFE_CONTENT_STREAM_BYTES;
-        if !cfg!(target_arch = "wasm32") {
-            limit = size.saturating_mul(64).clamp(limit, 2 << 30);
-        }
+        // This is a work allowance, never an allocation size. The sequential
+        // WebAssembly decoder has the same fixed-size window as native.
+        let limit = size
+            .saturating_mul(64)
+            .clamp(MAX_SAFE_CONTENT_STREAM_BYTES, 2 << 30);
         Some(Self { parts, limit })
     }
 
