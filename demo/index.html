@@ -397,22 +397,34 @@
     .cover-stage {
       position: absolute;
       inset: 0;
+      z-index: 2;
       width: 100%;
       height: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
       overflow: hidden;
+      transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1), opacity 360ms ease;
+    }
+    .cover-stage.vault-above {
+      transform: translate3d(0, -100%, 0);
+      opacity: 0;
+      pointer-events: none;
     }
 
     #dither-bg {
-      position: absolute;
+      position: fixed;
       inset: 0;
-      width: 100%;
+      z-index: 1;
+      width: 100vw;
       height: 100%;
       display: block;
       opacity: 0.94;
       image-rendering: pixelated;
+      pointer-events: none;
+    }
+    body:not(.on-cover) #dither-bg {
+      display: none;
     }
 
     .cover-content {
@@ -494,23 +506,20 @@
     }
 
     /* Secret Underground Local Cache Vault (unannounced — unlocked via strong 1.5-turn scroll on desktop or 2x swipe-up on phones) */
-    .cover-stage {
-      transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
-    }
     .secret-vault {
       position: fixed;
       inset: 0;
       z-index: 165;
       display: flex;
       flex-direction: column;
-      background: var(--bg);
+      background: radial-gradient(ellipse at 50% 48%, transparent 32%, color-mix(in srgb, var(--bg) 52%, transparent) 100%);
       color: var(--ink);
       transform: translate3d(0, 100%, 0);
       opacity: 0;
       pointer-events: none;
       transition:
-        transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
-        opacity 260ms ease;
+        transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 320ms ease;
       overflow: hidden;
       padding:
         max(16px, env(safe-area-inset-top))
@@ -529,8 +538,13 @@
       justify-content: space-between;
       gap: 12px;
       flex-wrap: wrap;
-      padding: 6px 6px 16px;
-      border-bottom: 1.5px dashed color-mix(in srgb, var(--ink) 24%, transparent);
+      padding: 10px 14px 12px;
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      border-bottom: 1.5px dashed color-mix(in srgb, var(--ink) 28%, transparent);
+      clip-path: polygon(
+        0.5% 4%, 28% 0%, 62% 3%, 99.4% 0.5%,
+        99.7% 95%, 71% 100%, 34% 96%, 0.4% 99%
+      );
     }
     .vault-head-left {
       display: flex;
@@ -562,7 +576,7 @@
       overflow-y: auto;
       overflow-x: hidden;
       -webkit-overflow-scrolling: touch;
-      padding: 34px 12px 54px;
+      padding: 42px 14px 64px;
       scrollbar-width: thin;
       scrollbar-color: var(--muted) transparent;
     }
@@ -571,19 +585,33 @@
       flex-wrap: wrap;
       align-items: flex-end;
       justify-content: center;
-      gap: 38px 34px;
+      gap: 44px 38px;
       max-width: 1180px;
       margin: 0 auto;
     }
     .vault-empty {
-      margin: 12vh auto 0;
+      margin: 14vh auto 0;
       max-width: 440px;
+      padding: 18px 22px;
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
       text-align: center;
       font-size: 12px;
       line-height: 1.7;
       letter-spacing: 0.1em;
       text-transform: uppercase;
-      color: var(--muted);
+      color: var(--ink);
+      clip-path: polygon(
+        1% 4%, 35% 0.5%, 74% 3%, 99% 1%,
+        99.5% 96%, 64% 99.5%, 28% 97%, 0.5% 99%
+      );
+    }
+    @keyframes vault-float {
+      0%, 100% {
+        transform: translate3d(0, 0px, 0) rotate(var(--vault-tilt, -2deg));
+      }
+      50% {
+        transform: translate3d(0, var(--vault-bob, -9px), 0) rotate(calc(var(--vault-tilt, -2deg) + var(--vault-sway, 1.1deg)));
+      }
     }
     .vault-card {
       position: relative;
@@ -593,33 +621,41 @@
       color: var(--ink);
       font: inherit;
       padding: 0;
-      width: 164px;
+      width: 168px;
       display: flex;
       flex-direction: column;
       align-items: center;
       gap: 10px;
       cursor: pointer;
-      transform: rotate(var(--vault-tilt, -2deg));
-      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      transform: translate3d(0, 0, 0) rotate(var(--vault-tilt, -2deg));
+      will-change: transform;
+      animation: vault-float var(--vault-dur, 4.8s) ease-in-out var(--vault-delay, 0s) infinite;
+      transition: filter 220ms ease;
       text-align: center;
     }
     .vault-card:hover,
     .vault-card:focus-visible {
-      transform: rotate(0deg) translateY(-7px) scale(1.03);
-      z-index: 4;
+      animation-play-state: paused;
+      z-index: 6;
       outline: none;
+    }
+    .vault-card:hover .vault-cover-wrap,
+    .vault-card:focus-visible .vault-cover-wrap {
+      transform: translateY(-9px) scale(1.055) rotate(0deg);
+      box-shadow: 0 24px 44px rgba(0, 0, 0, 0.72), 0 0 0 2px var(--accent);
     }
     .vault-cover-wrap {
       position: relative;
-      width: 152px;
+      width: 154px;
       aspect-ratio: 0.72;
       background: var(--paper);
-      box-shadow: 0 14px 30px var(--drop);
+      box-shadow: 0 18px 36px rgba(0, 0, 0, 0.66);
       overflow: hidden;
       display: flex;
       align-items: center;
       justify-content: center;
-      outline: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+      outline: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
+      transition: transform 280ms cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 220ms ease;
     }
     .vault-cover-wrap img {
       width: 100%;
@@ -637,13 +673,23 @@
       line-height: 1.4;
       word-break: break-word;
     }
+    .vault-card-label {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      max-width: 100%;
+      padding: 4px 10px 5px;
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      border-radius: 140px 14px 150px 14px / 14px 145px 14px 135px;
+    }
     .vault-card-title {
       font-size: 11px;
       font-weight: 900;
       letter-spacing: 0.08em;
       text-transform: uppercase;
       color: var(--ink);
-      max-width: 100%;
+      max-width: 148px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -657,20 +703,24 @@
       letter-spacing: 0.1em;
       text-transform: uppercase;
       color: var(--muted);
-      margin-top: -5px;
     }
     .vault-version {
       position: absolute;
       right: max(16px, env(safe-area-inset-right));
       bottom: max(12px, env(safe-area-inset-bottom));
+      padding: 3px 8px;
+      background: color-mix(in srgb, var(--bg) 76%, transparent);
       font-size: 10px;
       font-weight: 700;
       letter-spacing: 0.12em;
       text-transform: lowercase;
       color: var(--muted);
-      opacity: 0.62;
+      opacity: 0.78;
       pointer-events: none;
       user-select: none;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .vault-card { animation: none; }
     }
     @media (max-width: 640px) {
       .vault-grid { gap: 26px 18px; }
@@ -884,7 +934,6 @@
       position: relative;
       display: block;
       background: #ffffff;
-      outline: 1px solid transparent;
       cursor: inherit;
       user-select: none;
       overflow: hidden;
@@ -898,12 +947,14 @@
       pointer-events: none;
     }
 
-    /* Hide subpixel 1px white MediaBox/tilt hairlines on dark-background scans (e.g. Voynich) */
+    /* Hide subpixel white MediaBox/tilt hairlines on dark-background scans (e.g. Voynich) at ALL zoom levels */
     .sheet-leaf.is-dark-edge canvas,
     .page-slot.is-dark-edge canvas {
-      width: calc(100% + 2px);
-      height: calc(100% + 2px);
-      margin: -1px;
+      width: calc(100% + 4px);
+      height: calc(100% + 4px);
+      margin: -2px;
+      transform: scale(1.01);
+      transform-origin: center center;
     }
 
     /* Transparent selectable text layer overlay (active in TEXT mode) */
@@ -1796,9 +1847,11 @@
     </header>
 
     <main class="workspace">
+      <!-- Shared Continuous 1-Bit Dithered World (pans camera down seamlessly into Secret Local Vault!) -->
+      <canvas id="dither-bg" aria-hidden="true"></canvas>
+
       <!-- Full-bleed Hypnotic 1-Bit Dithered Darkroom Cover -->
       <section id="cover-stage" class="cover-stage">
-        <canvas id="dither-bg" aria-hidden="true"></canvas>
         <div class="cover-content">
           <div class="cover-halo">
             <svg class="cover-sketch-frame" viewBox="0 0 800 320" preserveAspectRatio="none" aria-hidden="true">
@@ -2292,35 +2345,39 @@
       return out;
     }
 
-    function buildChiaroscuroTerrain(lum, width, height, lightU, lightV, phase, pointerBoost) {
+    function buildChiaroscuroTerrain(lum, width, height, lightU, lightV, phase, pointerBoost, camY = 0) {
       const invW = 1 / Math.max(1, width - 1);
       const invH = 1 / Math.max(1, height - 1);
       const aspect = width / Math.max(1, height);
+      const worldShift = camY * 0.92;
 
-      // Secondary slow-orbiting celestial interference centers
+      // Secondary slow-orbiting celestial interference centers (surface + underground cavern!)
       const f1u = 0.76 + Math.cos(phase * 0.37) * 0.04;
       const f1v = 0.28 + Math.sin(phase * 0.29) * 0.035;
       const f2u = 0.22 + Math.sin(phase * 0.23) * 0.04;
       const f2v = 0.72 + Math.cos(phase * 0.31) * 0.03;
+      const f3u = 0.64 + Math.sin(phase * 0.27) * 0.05;
+      const f3v = 1.48 + Math.cos(phase * 0.21) * 0.04;
 
-      const heightAt = (u, v) => {
-        const wx = u * 4.4 + 0.35 * Math.sin(v * 3.8 + phase * 0.22);
-        const wy = v * 3.9 + 0.32 * Math.cos(u * 4.1 - phase * 0.18);
+      const heightAt = (u, vw) => {
+        const wx = u * 4.4 + 0.35 * Math.sin(vw * 3.8 + phase * 0.22);
+        const wy = vw * 3.9 + 0.32 * Math.cos(u * 4.1 - phase * 0.18);
         const r1 = 1.0 - Math.abs(Math.sin(wx + 0.65 * Math.cos(wy * 1.15)));
         const r2 = 1.0 - Math.abs(Math.sin(wx * 2.05 - wy * 1.65 + 1.1));
         const r3 = 0.5 + 0.5 * Math.cos(wx * 3.4 + wy * 2.9 - phase * 0.3);
-        const mountainEnvelope = Math.max(0, Math.min(1, (v - 0.16) * 1.25 + (u - 0.38) * 0.65));
+        const mountainEnvelope = Math.max(0, Math.min(1, (vw - 0.16) * 1.25 + (u - 0.38) * 0.65));
         return (r1 * 0.58 + r2 * 0.3 + r3 * 0.12) * mountainEnvelope;
       };
 
       const eps = 0.014;
       for (let y = 0; y < height; y += 1) {
         const v = y * invH;
+        const vw = v + worldShift;
         const row = y * width;
         for (let x = 0; x < width; x += 1) {
           const u = x * invW;
 
-          // Reactive chiaroscuro spotlight vector + organic radial wave ripple
+          // Reactive chiaroscuro spotlight vector + organic radial wave ripple (screen space)
           const ldx = (u - lightU) * aspect;
           const ldy = v - lightV;
           const lDist = Math.hypot(ldx, ldy);
@@ -2329,9 +2386,9 @@
             Math.sin(lDist * 26.0 - phase * 2.4) *
             (0.012 + pointerBoost * 0.016);
           const su = u + (ldx / (lDist + 0.12)) * waveWarp;
-          const sv = v + (ldy / (lDist + 0.12)) * waveWarp;
+          const sv = vw + (ldy / (lDist + 0.12)) * waveWarp;
 
-          // Analytic surface normal of sculpted ridge-folded mountains
+          // Analytic surface normal of sculpted ridge-folded mountains (continuous as camera descends!)
           const hC = heightAt(su, sv);
           const hR = heightAt(su + eps, sv);
           const hD = heightAt(su, sv + eps);
@@ -2361,13 +2418,18 @@
             }
           }
 
-          // Sweeping dual-center celestial concentric interference rings
+          // Sweeping multi-center celestial & subterranean concentric interference rings
           const d1 = Math.hypot((su - f1u) * aspect, sv - f1v);
           const d2 = Math.hypot((su - f2u) * aspect, sv - f2v);
+          const d3 = Math.hypot((su - f3u) * aspect, sv - f3v);
           const rings1 = Math.sin(d1 * 48.0 - phase * 0.55);
           const rings2 = Math.sin(d2 * 36.0 + phase * 0.4);
-          const interference = rings1 * 0.62 + rings2 * 0.38;
-          const skyMask = Math.exp(-d1 * 1.35) * 0.75 + Math.exp(-d2 * 1.55) * 0.35;
+          const rings3 = Math.sin(d3 * 40.0 - phase * 0.48);
+          const interference = rings1 * 0.5 + rings2 * 0.3 + rings3 * 0.35;
+          const skyMask =
+            Math.exp(-d1 * 1.35) * 0.75 +
+            Math.exp(-d2 * 1.55) * 0.35 +
+            Math.exp(-d3 * 1.3) * 0.55;
           if (interference > 0.68) {
             val += (interference - 0.68) * (1.15 * skyMask + 0.38 * spotFalloff);
           } else if (interference < -0.78) {
@@ -2393,6 +2455,8 @@
     let ditherSmoothPtr = { x: 0.72, y: 0.34 };
     let ditherPointerBoost = 0;
     let ditherPointerActive = false;
+    let ditherCamY = 0;
+    let ditherTargetCamY = 0;
     let ditherPhase = 0.4;
     let ditherLastTick = 0;
     let ditherAnimRaf = 0;
@@ -2436,10 +2500,9 @@
     }
 
     function paintDitherNow() {
-      if (coverStage.classList.contains("hidden")) return;
-      const rect = coverStage.getBoundingClientRect();
-      const cssW = Math.max(260, Math.round(rect.width || 640));
-      const cssH = Math.max(150, Math.round(rect.height || 400));
+      if (!document.body.classList.contains("on-cover")) return;
+      const cssW = Math.max(260, Math.round(window.innerWidth || 640));
+      const cssH = Math.max(150, Math.round(window.innerHeight || 400));
       const w = Math.max(160, Math.min(360, Math.round(cssW / 2.9)));
       const h = Math.max(100, Math.min(225, Math.round(cssH / 2.9)));
       if (w !== ditherW || h !== ditherH || ditherCanvas.width !== w || ditherCanvas.height !== h) {
@@ -2465,6 +2528,8 @@
       ditherSmoothPtr.x += (goalU - ditherSmoothPtr.x) * 0.16;
       ditherSmoothPtr.y += (goalV - ditherSmoothPtr.y) * 0.16;
       ditherPointerBoost += ((ditherPointerActive ? 1 : 0) - ditherPointerBoost) * 0.15;
+      ditherCamY += (ditherTargetCamY - ditherCamY) * 0.14;
+      if (Math.abs(ditherTargetCamY - ditherCamY) < 0.001) ditherCamY = ditherTargetCamY;
 
       buildChiaroscuroTerrain(
         ditherLumBuf,
@@ -2474,6 +2539,7 @@
         ditherSmoothPtr.y,
         ditherPhase,
         ditherPointerBoost,
+        ditherCamY,
       );
 
       const bitmap = atkinsonDitherToBitmap(ditherLumBuf, w, h);
@@ -2497,20 +2563,21 @@
 
     function renderDitherFrame(ts) {
       ditherAnimRaf = 0;
-      if (coverStage.classList.contains("hidden")) return;
+      if (!document.body.classList.contains("on-cover")) return;
       if (document.hidden) {
         ditherAnimRaf = requestAnimationFrame(renderDitherFrame);
         return;
       }
-      // ~14 fps idle drift, ~28 fps while actively moving cursor -> silky & low-CPU
-      const minInterval = ditherPointerActive ? 34 : 72;
+      const camMoving = Math.abs(ditherTargetCamY - ditherCamY) > 0.003;
+      // ~14 fps idle drift, ~30 fps while camera descends or cursor moves -> silky & low-CPU
+      const minInterval = (ditherPointerActive || camMoving) ? 30 : 72;
       if (ts - ditherLastTick >= minInterval) {
         const dt = Math.min(0.12, (ts - (ditherLastTick || ts)) / 1000);
         ditherPhase += dt * (ditherPointerActive ? 0.9 : 0.45);
         ditherLastTick = ts;
         paintDitherNow();
       }
-      if (!ditherReducedMotion || ditherPointerActive) {
+      if (!ditherReducedMotion || ditherPointerActive || camMoving) {
         ditherAnimRaf = requestAnimationFrame(renderDitherFrame);
       }
     }
@@ -2915,12 +2982,19 @@
         return;
       }
       const tilts = [-4.1, 2.8, -2.2, 3.9, -3.3, 1.9, -4.6, 3.1];
+      const durs = [4.4, 5.3, 4.8, 5.9, 4.6, 5.5, 5.1, 4.2];
+      const bobs = [-9, -11, -8, -10, -12, -8, -10, -9];
+      const sways = [1.2, -1.1, 0.9, -1.3, 1.0, -0.9, 1.3, -1.0];
       const frag = document.createDocumentFragment();
       items.forEach((item, idx) => {
         const card = document.createElement("button");
         card.type = "button";
         card.className = "vault-card";
         card.style.setProperty("--vault-tilt", `${tilts[idx % tilts.length]}deg`);
+        card.style.setProperty("--vault-dur", `${durs[idx % durs.length]}s`);
+        card.style.setProperty("--vault-delay", `${(-((idx * 0.73) % 4.5)).toFixed(2)}s`);
+        card.style.setProperty("--vault-bob", `${bobs[idx % bobs.length]}px`);
+        card.style.setProperty("--vault-sway", `${sways[idx % sways.length]}deg`);
         const wrap = document.createElement("div");
         wrap.className = "vault-cover-wrap";
         if (item.coverBlob instanceof Blob) {
@@ -2936,6 +3010,8 @@
           ph.textContent = item.title || "PDF";
           wrap.appendChild(ph);
         }
+        const labelWrap = document.createElement("div");
+        labelWrap.className = "vault-card-label";
         const titleEl = document.createElement("div");
         titleEl.className = "vault-card-title";
         titleEl.textContent = item.title || "Untitled";
@@ -2943,15 +3019,18 @@
         subEl.className = "vault-card-sub";
         const mbStr = `${((item.sizeBytes || 0) / 1048576).toFixed(1)} MB`;
         subEl.textContent = `${item.pageCount || "?"}P · ${mbStr}`;
+        labelWrap.appendChild(titleEl);
+        labelWrap.appendChild(subEl);
         card.appendChild(wrap);
-        card.appendChild(titleEl);
-        card.appendChild(subEl);
+        card.appendChild(labelWrap);
         card.addEventListener("click", async () => {
           primePageRiffleSound();
           const buf = await readVaultPdfBytes(item.id);
           if (buf) {
             closeSecretVault();
-            showCinemaLoading(`OPENING ${(item.title || "PDF").toUpperCase()}…`, null, null);
+            const shortT = (item.title || "PDF").toUpperCase();
+            showCinemaLoading(`OPENING ${shortT}…`, `OPENING ${shortT}…`, null);
+            await new Promise((r) => requestAnimationFrame(r));
             await openPdfBytes(buf, item.title || "Cached.pdf", item.sampleKey || null);
           } else if (item.sampleKey && SAMPLES[item.sampleKey]) {
             closeSecretVault();
@@ -2974,9 +3053,12 @@
       if (vaultOpen || !document.body.classList.contains("on-cover")) return;
       vaultOpen = true;
       coverStage.style.transform = "";
+      coverStage.classList.add("vault-above");
       secretVault.classList.add("is-open");
       secretVault.setAttribute("aria-hidden", "false");
       vaultScroll.scrollTop = 0;
+      ditherTargetCamY = 1.0;
+      startDitherCover();
       playSlideSound(1);
       try { navigator.vibrate?.(18); } catch {}
       void renderSecretVault();
@@ -2985,8 +3067,11 @@
     function closeSecretVault() {
       if (!vaultOpen) return;
       vaultOpen = false;
+      coverStage.classList.remove("vault-above");
       secretVault.classList.remove("is-open");
       secretVault.setAttribute("aria-hidden", "true");
+      ditherTargetCamY = 0;
+      if (document.body.classList.contains("on-cover")) startDitherCover();
       revokeVaultUrls();
     }
 
@@ -3032,10 +3117,34 @@
         clearTimeout(coverWheelDecayTimer);
         openSecretVault();
       } else if (coverWheelAccum > 360) {
-        const pull = Math.min(18, ((coverWheelAccum - 360) / 560) * 18);
+        const frac = (coverWheelAccum - 360) / 560;
+        const pull = Math.min(20, frac * 20);
         coverStage.style.transform = `translate3d(0, ${(-pull).toFixed(1)}px, 0)`;
+        ditherTargetCamY = Math.min(0.1, frac * 0.1);
+        startDitherCover();
       }
     }, { passive: false });
+
+    // Continue steering the dithered spotlight & camera parallax inside the underground vault!
+    secretVault.addEventListener("pointermove", (e) => {
+      if (!vaultOpen) return;
+      ditherTargetPtr = {
+        x: Math.max(0, Math.min(1, e.clientX / Math.max(1, window.innerWidth))),
+        y: Math.max(0, Math.min(1, e.clientY / Math.max(1, window.innerHeight))),
+      };
+      ditherPointerActive = true;
+      if (!ditherAnimRaf) ditherAnimRaf = requestAnimationFrame(renderDitherFrame);
+    }, { passive: true });
+    secretVault.addEventListener("pointerleave", () => {
+      ditherPointerActive = false;
+    });
+    vaultScroll.addEventListener("scroll", () => {
+      if (!vaultOpen) return;
+      const maxS = Math.max(1, vaultScroll.scrollHeight - vaultScroll.clientHeight);
+      const frac = Math.max(0, Math.min(1, vaultScroll.scrollTop / maxS));
+      ditherTargetCamY = 1.0 + frac * 0.45;
+      if (!ditherAnimRaf) ditherAnimRaf = requestAnimationFrame(renderDitherFrame);
+    }, { passive: true });
 
     coverStage.addEventListener("touchstart", (e) => {
       if (!document.body.classList.contains("on-cover") || vaultOpen || e.touches.length !== 1) {
@@ -3832,6 +3941,9 @@
         if (tone) {
           container.style.backgroundColor = tone.css;
           container.classList.toggle("is-dark-edge", tone.isDark);
+          if (tone.isDark && container.parentElement?.classList?.contains("spread-pages")) {
+            container.parentElement.style.backgroundColor = tone.css;
+          }
         }
       }
     }
@@ -5300,11 +5412,19 @@
       }
     }
 
-    async function openFile(file) {
+    async function openFile(file, dropPoint = null) {
       if (!file) return;
       primePageRiffleSound();
       const shortName = file.name.replace(/\.pdf$/i, "").toUpperCase();
-      showCinemaLoading(`OPENING ${shortName}…`, null, null);
+      const mbStr = `${Math.max(0.1, file.size / 1048576).toFixed(1)} MB`;
+      const compactLabel = `${shortName.slice(0, 22)} · ${mbStr}`;
+      if (dropPoint && typeof dropPoint.x === "number" && typeof dropPoint.y === "number") {
+        cinemaVeil.style.setProperty("--vx", `${Math.round(dropPoint.x)}px`);
+        cinemaVeil.style.setProperty("--vy", `${Math.round(dropPoint.y)}px`);
+      }
+      showCinemaLoading(`OPENING ${shortName} · ${mbStr}…`, `OPENING ${compactLabel}…`, null);
+      // Yield 1 paint frame so the radial dithered veil + opaque spinner pill appear immediately before reading large files!
+      await new Promise((r) => requestAnimationFrame(r));
       const buf = await file.arrayBuffer();
       await openPdfBytes(buf, file.name);
     }
@@ -6253,6 +6373,15 @@
         if (d.pointerType === "touch") {
           if (now - lastPageTap.t <= 360 && Math.hypot(d.startX - lastPageTap.x, d.startY - lastPageTap.y) <= 40) {
             lastPageTap = { t: 0, x: 0, y: 0 };
+            const hr = pageHolder.getBoundingClientRect();
+            if (d.startX < hr.left) {
+              stepPageSpread(-1, true);
+              return;
+            }
+            if (d.startX > hr.right) {
+              stepPageSpread(1, true);
+              return;
+            }
             returnToGridFromPage(d.startX, d.startY);
             return;
           }
@@ -6289,18 +6418,25 @@
         flickVx = Math.max(-45, Math.min(45, d.vx));
         flickVy = Math.max(-45, Math.min(45, d.vy));
         flickRaf = requestAnimationFrame(stepFlickInertia);
-      } else if (d.moved) {
-        scheduleViewportUpgrade(20);
       }
     };
     pageStage.addEventListener("pointerup", endPageDrag);
     pageStage.addEventListener("pointercancel", endPageDrag);
-    // Round-trip double-click: from PAGE/SPREAD mode -> return smoothly to GRID locked at exact cursor (fx, fy)!
-    // Protected by 450 ms bounce guard so double-clicking a page in GRID never bounces back!
+    // Double-click outside the page to the LEFT / RIGHT -> Previous / Next page or spread!
+    // Double-click ON the page -> return smoothly to GRID locked at exact cursor (fx, fy).
     pageStage.addEventListener("dblclick", (e) => {
       if (mode !== "page" || pageCount === 0) return;
       if (textSelectMode && !spacePanning) return;
       e.preventDefault();
+      const hr = pageHolder.getBoundingClientRect();
+      if (e.clientX < hr.left) {
+        stepPageSpread(-1);
+        return;
+      }
+      if (e.clientX > hr.right) {
+        stepPageSpread(1);
+        return;
+      }
       returnToGridFromPage(e.clientX, e.clientY);
     });
 
@@ -6324,7 +6460,7 @@
       dragDepth = 0;
       document.body.classList.remove("dragging");
       const file = e.dataTransfer?.files?.[0];
-      if (file) void openFile(file);
+      if (file) void openFile(file, { x: e.clientX, y: e.clientY });
     });
 
     fileInput.addEventListener("change", () => {
