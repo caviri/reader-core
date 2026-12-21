@@ -691,7 +691,7 @@
       align-items: stretch;
       gap: 0;
       box-shadow: 0 10px 24px var(--drop);
-      background: #ffffff;
+      background: transparent;
     }
 
     /* Completely frameless PDF sheet — zero border, zero box, zero outline */
@@ -699,6 +699,7 @@
       position: relative;
       display: block;
       background: #ffffff;
+      outline: 1px solid transparent;
       cursor: inherit;
       user-select: none;
       overflow: hidden;
@@ -710,6 +711,14 @@
       width: 100%;
       height: 100%;
       pointer-events: none;
+    }
+
+    /* Hide subpixel 1px white MediaBox/tilt hairlines on dark-background scans (e.g. Voynich) */
+    .sheet-leaf.is-dark-edge canvas,
+    .page-slot.is-dark-edge canvas {
+      width: calc(100% + 2px);
+      height: calc(100% + 2px);
+      margin: -1px;
     }
 
     /* Transparent selectable text layer overlay (active in TEXT mode) */
@@ -847,7 +856,7 @@
       display: flex;
       flex-direction: row;
       align-items: stretch;
-      background: #ffffff;
+      background: transparent;
       box-shadow: 0 12px 28px var(--drop);
       will-change: transform;
     }
@@ -3111,6 +3120,60 @@
       return renderGen;
     }
 
+    // Fast O(1) perimeter color sampler (reuses one 16x16 scratch canvas) so dark-background
+    // books (e.g. Voynich Manuscript) never show white subpixel hairlines around tilted pages!
+    const pageEdgeColors = new Map(); // pageIdx -> { css: string, isDark: boolean }
+    const edgeProbeCanvas = document.createElement("canvas");
+    edgeProbeCanvas.width = 16;
+    edgeProbeCanvas.height = 16;
+    const edgeProbeCtx = edgeProbeCanvas.getContext("2d", { alpha: false, willReadFrequently: true });
+
+    function samplePageEdgeTone(sourceCanvas, bitmap, pageIdx) {
+      if (typeof pageIdx === "number" && pageIdx >= 0 && pageEdgeColors.has(pageIdx)) {
+        return pageEdgeColors.get(pageIdx);
+      }
+      if (!edgeProbeCtx) return null;
+      const src = bitmap || sourceCanvas;
+      if (!src) return null;
+      try {
+        edgeProbeCtx.drawImage(src, 0, 0, 16, 16);
+        const data = edgeProbeCtx.getImageData(0, 0, 16, 16).data;
+        // Sample the 1-px inset ring (rows 1 & 14, cols 1 & 14) to ignore any 1px white scan artifact
+        const rs = [];
+        const gs = [];
+        const bs = [];
+        const pushPx = (x, y) => {
+          const o = (y * 16 + x) * 4;
+          rs.push(data[o]);
+          gs.push(data[o + 1]);
+          bs.push(data[o + 2]);
+        };
+        for (let x = 1; x <= 14; x += 1) {
+          pushPx(x, 1);
+          pushPx(x, 14);
+        }
+        for (let y = 2; y <= 13; y += 1) {
+          pushPx(1, y);
+          pushPx(14, y);
+        }
+        rs.sort((a, b) => a - b);
+        gs.sort((a, b) => a - b);
+        bs.sort((a, b) => a - b);
+        const mid = rs.length >> 1;
+        const r = rs[mid];
+        const g = gs[mid];
+        const b = bs[mid];
+        const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const tone = { css: `rgb(${r}, ${g}, ${b})`, isDark: luma < 96 };
+        if (typeof pageIdx === "number" && pageIdx >= 0) {
+          pageEdgeColors.set(pageIdx, tone);
+        }
+        return tone;
+      } catch {
+        return null;
+      }
+    }
+
     /**
      * Atomically paint `entry` onto `canvas` ONLY when strictly needed.
      * Resizing `canvas.width/height` + `drawImage` executes synchronously in
@@ -3148,6 +3211,22 @@
       if (holderState) {
         holderState.paintedEntry = entry;
         holderState.drawnEdge = entry.edge;
+      }
+
+      // Match leaf/slot CSS background to the sampled page perimeter color & trim dark-page subpixel fringes
+      const container = canvas.parentElement;
+      if (container) {
+        const pageIdx =
+          typeof holderState?.page === "number"
+            ? holderState.page
+            : container.dataset?.page !== undefined
+              ? Number(container.dataset.page)
+              : -1;
+        const tone = samplePageEdgeTone(canvas, entry.bitmap, pageIdx);
+        if (tone) {
+          container.style.backgroundColor = tone.css;
+          container.classList.toggle("is-dark-edge", tone.isDark);
+        }
       }
     }
 
@@ -4515,6 +4594,7 @@
         visibleStripPages.clear();
         stripTrack.innerHTML = "";
         textCache.clear();
+        pageEdgeColors.clear();
         inFlightBucket.clear();
         pageTextLayer.innerHTML = "";
         pageTextLayerRight.innerHTML = "";
