@@ -2851,7 +2851,7 @@
     const MAX_ZOOM_STRIP = 8.0;
     const MAX_ZOOM_PAGE = 14.0;
     const MIDDLE_PEEK_FACTOR = 3.5;
-    const MAX_HIRES_BITMAPS = IS_MOBILE_DEVICE ? 8 : 24;
+    const MAX_HIRES_BITMAPS = IS_MOBILE_DEVICE ? 8 : 64;
     const MAX_OVERVIEW_BITMAPS = IS_MOBILE_DEVICE ? 110 : 1600;
     const MOBILE_WARM_RADIUS = 40;
     const OVERVIEW_IDB_NAME = "readerCoreDemoOverviewsV1";
@@ -3475,7 +3475,7 @@
      * far-off pages completely so WebKit/Chromium never hit tab GPU OOM after ~40s!
      */
     function reclaimOffscreenCanvas(idx) {
-      if (visibleStripPages.has(idx)) return;
+      if (visibleStripPages.has(idx) || middlePeekState) return;
       const leaf = stripLeaves.get(idx);
       if (!leaf || leaf.drawnEdge === 0) return;
       if (IS_MOBILE_DEVICE && Math.abs(idx - currentPage) > MOBILE_WARM_RADIUS + 20) {
@@ -3550,11 +3550,18 @@
       }
       hiResLru.set(page, entry);
       while (hiResLru.size > MAX_HIRES_BITMAPS) {
-        const oldestKey = hiResLru.keys().next().value;
-        const old = hiResLru.get(oldestKey);
-        hiResLru.delete(oldestKey);
+        let victimKey = undefined;
+        for (const k of hiResLru.keys()) {
+          if (!visibleStripPages.has(k)) {
+            victimKey = k;
+            break;
+          }
+        }
+        if (victimKey === undefined) victimKey = hiResLru.keys().next().value;
+        const old = hiResLru.get(victimKey);
+        hiResLru.delete(victimKey);
         if (old?.bitmap) old.bitmap.close();
-        reclaimOffscreenCanvas(oldestKey);
+        reclaimOffscreenCanvas(victimKey);
       }
       return entry;
     }
@@ -3737,6 +3744,8 @@
     let fgInFlightCount = 0;
     let bgInFlightCount = 0;
     const inFlightBucket = new Map();
+    const failedRenderBucket = new Map();
+    let viewportHealTimer = 0;
 
     function computePoolSize(byteLength) {
       const devMem = Number(navigator.deviceMemory || 8);
@@ -3791,12 +3800,14 @@
     }
 
     function enqueueRenderJob(lane, pageIdx, bucket, myGen, myDoc, isBg = false) {
-      // Remove any lower-priority or duplicate queued entry for the exact same page
+      // Remove any lower-priority or duplicate queued entry for the exact same page,
+      // while preserving a fast Lane-0 overview preview alongside a Lane-1+ hi-res upgrade.
       for (let l = 0; l < 3; l += 1) {
         const q = laneQueues[l];
         for (let i = q.length - 1; i >= 0; i -= 1) {
           if (q[i].page === pageIdx) {
             if (l <= lane && q[i].bucket >= bucket) return;
+            if (l === 0 && lane > 0 && q[i].bucket <= docOverviewEdge && bucket > docOverviewEdge) continue;
             q.splice(i, 1);
           }
         }
@@ -3851,7 +3862,12 @@
             if (!res || job.doc !== docGen) {
               if (res?.bitmap) res.bitmap.close();
               pumpPool();
-              if (job.doc === docGen) scheduleOverviewWarm(40);
+              if (job.doc === docGen) {
+                if (!isZooming && laneQueues[0].length === 0 && laneQueues[1].length === 0 && fgInFlightCount === 0) {
+                  scheduleViewportHeal(120);
+                }
+                scheduleOverviewWarm(40);
+              }
               return;
             }
             const stored = lruSet(
@@ -3890,6 +3906,9 @@
             pushLog(logTag, `p${job.page + 1} ${job.bucket}px ${msTxt} w${rec.id}`);
             pumpPool();
             if (!isZooming && laneQueues[0].length === 0) {
+              if (laneQueues[1].length === 0 && fgInFlightCount === 0) {
+                scheduleViewportHeal(120);
+              }
               scheduleOverviewWarm(IS_MOBILE_DEVICE ? 45 : 0);
             }
           })
@@ -3899,6 +3918,9 @@
             if (job.isBg) bgInFlightCount = Math.max(0, bgInFlightCount - 1);
             else fgInFlightCount = Math.max(0, fgInFlightCount - 1);
             if (inFlightBucket.get(job.page) === job.bucket) inFlightBucket.delete(job.page);
+            if (!job.isBg && job.doc === docGen) {
+              failedRenderBucket.set(job.page, Math.max(failedRenderBucket.get(job.page) ?? 0, job.bucket));
+            }
             pumpPool();
           });
       }
@@ -4302,6 +4324,9 @@
         applyPageVisualInstant();
       }
       isZooming = false;
+      if (peek.mode === "grid" || peek.mode === "strip") {
+        scheduleViewportHeal(140);
+      }
     }
 
     /**
@@ -4452,13 +4477,11 @@
         () => {
           if (middlePeekState === peek && !peek.held) {
             clearMiddlePeekInstant(true);
-            if (Math.abs(targetDocDx) > 4 || Math.abs(targetDocDy) > 4) {
-              clearTimeout(zoomSettleTimer);
-              zoomSettleTimer = setTimeout(() => {
-                if (mode === "page") renderSinglePage(true);
-                else upgradeVisibleStripPages();
-              }, 80);
-            }
+            clearTimeout(zoomSettleTimer);
+            zoomSettleTimer = setTimeout(() => {
+              if (mode === "page") renderSinglePage(true);
+              else upgradeVisibleStripPages();
+            }, 50);
           }
         },
         { fromX: peek.dragDx || 0, fromY: peek.dragDy || 0, toX: targetDocDx, toY: targetDocDy },
@@ -4523,6 +4546,7 @@
         stripStage.scrollLeft = targetScrollLeft;
         wheelGlideRaf = 0;
         syncTrail();
+        if (mode === "strip" || mode === "grid") scheduleViewportUpgrade(16);
         return;
       }
       stripStage.scrollLeft = cur + diff * 0.22;
@@ -4894,16 +4918,56 @@
       }
     }
 
+    function scheduleViewportHeal(delayMs = 120) {
+      if ((mode !== "strip" && mode !== "grid") || pageCount === 0) return;
+      clearTimeout(viewportHealTimer);
+      viewportHealTimer = setTimeout(() => {
+        viewportHealTimer = 0;
+        healBlurryViewportPages();
+      }, delayMs);
+    }
+
+    function healBlurryViewportPages() {
+      if ((mode !== "strip" && mode !== "grid") || pageCount === 0) return;
+      if (isZooming || middlePeekState || stripDrag || pinchState) return;
+      if (laneQueues[0].length > 0 || fgInFlightCount > 0) return;
+      const sr = stripStage.getBoundingClientRect();
+      if (sr.width <= 0 || sr.height <= 0) return;
+      const vcx = sr.left + sr.width * 0.5;
+      const vcy = sr.top + sr.height * 0.5;
+      const stale = [];
+      for (const [idx, leaf] of stripLeaves) {
+        const r = leaf.leafEl.getBoundingClientRect();
+        if (r.right < sr.left || r.left > sr.right || r.bottom < sr.top || r.top > sr.bottom) continue;
+        visibleStripPages.add(idx);
+        const desired = desiredEdgeForLeaf(leaf);
+        const bucket = quantizeBucket(desired);
+        const drawn = leaf.drawnEdge ?? 0;
+        if (drawn >= bucket) continue;
+        if (drawn > docOverviewEdge && bucket < drawn * 1.35) continue;
+        if ((inFlightBucket.get(idx) ?? 0) >= bucket) continue;
+        if ((failedRenderBucket.get(idx) ?? 0) >= bucket) continue;
+        const dist = Math.hypot((r.left + r.right) * 0.5 - vcx, (r.top + r.bottom) * 0.5 - vcy);
+        stale.push({ idx, desired, dist });
+      }
+      if (stale.length === 0) return;
+      stale.sort((a, b) => a.dist - b.dist);
+      for (let i = 0; i < stale.length; i += 1) {
+        ensurePageRendered(stale[i].idx, stale[i].desired, renderGen, 0);
+      }
+    }
+
     function upgradeVisibleStripPages() {
       isZooming = false;
       if ((mode !== "strip" && mode !== "grid") || pageCount === 0) return;
       const myGen = bumpRenderGen();
+      const isPeek = Boolean(middlePeekState);
       // Strict Priority-1 Viewport First: EVERYTHING currently visible in the viewport goes to Lane 0
       // (sorted center-outward), outer margin preload goes to Lane 1, off-screen gets reclaimed!
       const sr = stripStage.getBoundingClientRect();
       const vcx = sr.left + sr.width * 0.5;
       const vcy = sr.top + sr.height * 0.5;
-      const margin = middlePeekState?.held ? 40 : (IS_MOBILE_DEVICE ? 140 : 280);
+      const margin = isPeek ? 40 : (IS_MOBILE_DEVICE ? 140 : 280);
       const onScreen = [];
       const nearMargin = [];
       for (const [idx, leaf] of stripLeaves) {
@@ -4924,7 +4988,7 @@
           const dist = Math.hypot((r.left + r.right) * 0.5 - vcx, (r.top + r.bottom) * 0.5 - vcy);
           if (inStrictView) onScreen.push({ idx, dist, leaf });
           else nearMargin.push({ idx, dist, leaf });
-        } else {
+        } else if (!isPeek) {
           visibleStripPages.delete(idx);
           reclaimOffscreenCanvas(idx);
         }
@@ -5063,7 +5127,7 @@
                 const leaf = stripLeaves.get(idx);
                 if (leaf) ensurePageRendered(idx, desiredEdgeForLeaf(leaf), renderGen, 0);
               }
-            } else {
+            } else if (!middlePeekState && !isZooming) {
               visibleStripPages.delete(idx);
               reclaimOffscreenCanvas(idx);
             }
@@ -5449,6 +5513,7 @@
         textCache.clear();
         pageEdgeColors.clear();
         inFlightBucket.clear();
+        failedRenderBucket.clear();
         pageTextLayer.innerHTML = "";
         pageTextLayerRight.innerHTML = "";
         delete pageTextLayer.dataset.populatedFor;
