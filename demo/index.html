@@ -7201,17 +7201,17 @@
       const dt = tiltLastTs ? Math.min(0.05, Math.max(0.004, (now - tiltLastTs) / 1000)) : 0.016;
       tiltLastTs = now;
 
-      // Deadzone (+/- 4.5 deg) + smooth low-pass filter so resting hands stay rock-steady
-      const dz = 4.5;
+      // Deadzone (+/- 4.0 deg) + smooth low-pass filter so resting hands stay steady
+      const dz = 4.0;
       const rawX = Math.abs(tiltCurGamma) > dz ? tiltCurGamma - Math.sign(tiltCurGamma) * dz : 0;
       const rawY = Math.abs(tiltCurBeta) > dz ? tiltCurBeta - Math.sign(tiltCurBeta) * dz : 0;
-      const alpha = 1 - Math.exp(-dt * 9);
+      const alpha = 1 - Math.exp(-dt * 10.5);
       tiltSmoothedX += (rawX - tiltSmoothedX) * alpha;
       tiltSmoothedY += (rawY - tiltSmoothedY) * alpha;
 
       if (pageCount > 0 && !middlePeekState && !zoomGlideState && !stripDrag && !pageDrag && !pinchState) {
-        const vx = tiltSmoothedX * 22 * dt;
-        const vy = tiltSmoothedY * 22 * dt;
+        const vx = tiltSmoothedX * 30 * dt;
+        const vy = tiltSmoothedY * 30 * dt;
         if (mode === "grid" || mode === "strip") {
           if (Math.abs(vx) > 0.08 || Math.abs(vy) > 0.08) {
             const maxL = Math.max(0, stripStage.scrollWidth - stripStage.clientWidth);
