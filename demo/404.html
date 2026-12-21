@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>reader-core — Redirecting to PDF...</title>
+  <script>
+    (function () {
+      var full = window.location.pathname + window.location.search + window.location.hash;
+      // Match an appended http(s) URL right after the site base path, including
+      // collapsed single-slash forms like `/reader-core/https:/example.com/a.pdf`.
+      var m = full.match(/^(.*?)(\/(https?:\/+.*))$/i);
+      if (m) {
+        var base = (m[1] || "") + "/";
+        var raw = m[3].replace(/^(https?):\/+/i, "$1://");
+        window.location.replace(base + "?url=" + encodeURIComponent(raw));
+        return;
+      }
+      // Fallback: bounce back to site root cleanly.
+      var parts = window.location.pathname.split("/").filter(Boolean);
+      var root = parts.length > 0 ? "/" + parts[0] + "/" : "/";
+      window.location.replace(root);
+    })();
+  </script>
+</head>
+<body style="background:#0e0d0c;color:#f5f1e6;font-family:monospace;padding:24px;">
+  Opening PDF in reader-core…
+</body>
+</html>

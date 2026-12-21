@@ -13,7 +13,7 @@ const queue = [];
 let pumping = false;
 
 function computeFitDimensions(page, maxEdge) {
-  const clamped = Math.max(32, Math.min(3600, Math.round(maxEdge)));
+  const clamped = Math.max(32, Math.min(6400, Math.round(maxEdge)));
   const sz = pageSizes[page];
   if (!sz || !(sz[0] > 0) || !(sz[1] > 0)) return [clamped, clamped];
   const w = sz[0];
@@ -22,8 +22,8 @@ function computeFitDimensions(page, maxEdge) {
   let targetW = Math.max(1, Math.round((w * clamped) / longest));
   let targetH = Math.max(1, Math.round((h * clamped) / longest));
   const area = targetW * targetH;
-  if (area > 16_000_000) {
-    const shrink = Math.sqrt(16_000_000 / area);
+  if (area > 32_000_000) {
+    const shrink = Math.sqrt(32_000_000 / area);
     targetW = Math.max(1, Math.floor(targetW * shrink));
     targetH = Math.max(1, Math.floor(targetH * shrink));
   }
