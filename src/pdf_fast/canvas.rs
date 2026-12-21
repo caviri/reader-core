@@ -10,19 +10,20 @@ use hayro::hayro_interpret::{
     BlendMode, CacheKey, ClipPath, Device, FillRule, GlyphDrawMode, Image, Paint, PathDrawMode,
     SoftMask,
 };
-use hayro::vello_cpu::color::AlphaColor;
-use hayro::vello_cpu::kurbo::{Affine, BezPath, Cap, Circle, PathEl, Point, Rect, Shape};
+use hayro::vello_cpu::color::{AlphaColor, PremulRgba8};
+use hayro::vello_cpu::kurbo::{
+    Affine, BezPath, Cap, Circle, Join, PathEl, Point, Rect, Shape, Stroke,
+};
 use hayro::vello_cpu::peniko::Fill;
 use hayro::vello_cpu::{Mask, PaintType, Pixmap, RenderContext, RenderSettings, Resources};
 
 use super::labels::Metric;
-use super::path::Path;
+use super::path::{Path, STROKE_ELEMENTS};
 use super::{max_scale_factor, paint_fill, paint_stroke, GState};
 use crate::raster::Raster;
 use crate::round_marks::RoundMarks;
 
 const BATCH_ELEMENTS: usize = 512 * 1024;
-const STROKE_ELEMENTS: usize = 8192;
 pub(super) const CLIP_RUN: usize = 32;
 
 struct Outline {
@@ -44,9 +45,11 @@ pub(super) struct Canvas {
     marks: RoundMarks,
     queued: usize,
     outlines: HashMap<u128, Outline>,
+    outline_elements: usize,
     pub(super) measuring: Option<Vec<Metric>>,
     // Unresolved glyph coverage for a run of tiny type of one colour.
     small_type: Vec<f32>,
+    type_bounds: Option<Rect>,
     type_color: [f32; 3],
     pub(super) declined: bool,
 }
@@ -114,8 +117,10 @@ impl Canvas {
             marks: RoundMarks::default(),
             queued: 0,
             outlines: HashMap::new(),
+            outline_elements: 0,
             measuring: None,
             small_type: Vec::new(),
+            type_bounds: None,
             type_color: [0.; 3],
             declined: false,
         }
@@ -309,6 +314,9 @@ impl Canvas {
     pub(super) fn stroke_path(&mut self, path: &Path, state: &GState) {
         self.flush_type();
         self.apply_clips();
+        if self.stroke_union(path, state) {
+            return;
+        }
         if let Some(path) = path.small() {
             self.stroke(path, state);
         } else {
@@ -322,6 +330,97 @@ impl Canvas {
             }
             self.stroke(&batch, state);
         }
+    }
+
+    // Vello accumulates fractional winding within a pixel. When separate
+    // thin contours overlap, integrate their *union* before quantizing it.
+    // Ask the same stroker for the outlines so joins, caps and anisotropic
+    // transforms survive. Only split the expansion between contours.
+    fn stroke_union(&mut self, path: &Path, state: &GState) -> bool {
+        if path.len() < 4
+            || state.line_width == 0.
+            || state.stroke_alpha != 1.
+            || !state.dash_array.is_empty()
+            || state.line_width * max_scale_factor(state.ctm) >= 1.
+        {
+            return false;
+        }
+        let Some((mut bounds, has_joins)) = path.linear_contours(state.ctm) else {
+            return false;
+        };
+        // Bound the work by the pen's footprint. A column norm times
+        // the *full* width allows for skew and square caps. Include the
+        // sharpest possible mitre for joined segments.
+        let mut pad = state.line_width * max_scale_factor(state.ctm);
+        if state.line_join == Join::Miter && has_joins {
+            pad *= state.miter_limit;
+        }
+        bounds = bounds.inflate(pad, pad).expand().intersect(self.bounds());
+        if bounds.is_zero_area() {
+            return true;
+        }
+        // Keep widely separated lines on the sparse vector path. A full
+        // raster for a few lines across a large sheet can dominate the page.
+        if bounds.area() > 4096. * path.len() as f64 {
+            return false;
+        }
+        let style = Stroke::new(state.line_width)
+            .with_caps(state.line_cap)
+            .with_join(state.line_join)
+            .with_miter_limit(state.miter_limit);
+        bounds = self.mask_bounds(bounds);
+        let ctm = Affine::translate((-bounds.x0, -bounds.y0)) * state.ctm;
+        let Some(mask) = crate::winding::coverage_iter(
+            path.outlines(style),
+            ctm,
+            false,
+            bounds.width() as u16,
+            bounds.height() as u16,
+        ) else {
+            return false;
+        };
+        self.flush_marks();
+        self.paint_mask(bounds, mask, state.stroke_rgb);
+        true
+    }
+
+    // A full-size alpha mask costs less than a quarter-page RGBA tile.
+    fn mask_bounds(&self, bounds: Rect) -> Rect {
+        if bounds.area() * 4. >= self.bounds().area() {
+            self.bounds()
+        } else {
+            bounds
+        }
+    }
+
+    fn paint_mask(&mut self, bounds: Rect, mask: Vec<u8>, rgb: [f32; 3]) {
+        let (w, h) = (bounds.width() as u16, bounds.height() as u16);
+        let bytes = if bounds == self.bounds() {
+            let [r, g, b] = rgb;
+            self.ctx.reset_transform();
+            self.ctx
+                .set_paint(PaintType::Solid(AlphaColor::new([r, g, b, 1.])));
+            let len = mask.len();
+            self.ctx.set_mask(Mask::from_parts(mask, w, h));
+            self.ctx.fill_rect(&bounds);
+            self.ctx.reset_mask();
+            len
+        } else {
+            let pixels = mask
+                .into_iter()
+                .map(|a| {
+                    let [r, g, b] = rgb.map(|c| (c * f32::from(a)).round() as u8);
+                    PremulRgba8::from_u8_array([r, g, b, a])
+                })
+                .collect();
+            crate::pdf::paint_patch(
+                &mut self.ctx,
+                bounds.x0,
+                bounds.y0,
+                Pixmap::from_parts(pixels, w, h),
+            )
+        };
+        self.charge(bytes.div_ceil(size_of::<PathEl>()));
     }
 
     fn stroke(&mut self, path: &BezPath, state: &GState) {
@@ -428,13 +527,21 @@ impl Canvas {
         if bbox.x1 <= 0. || bbox.y1 <= 0. || bbox.x0 >= w as f64 || bbox.y0 >= h as f64 {
             return;
         }
-        if area == 0. {
+        if area <= 0. || !area.is_finite() || !bbox.is_finite() || bbox.is_zero_area() {
             return;
         }
-        let density = (area / bbox.area()).clamp(0., 1.);
         if self.small_type.is_empty() {
             self.small_type.resize(w * h, 0.);
         }
+        self.type_bounds = Some(self.type_bounds.map_or(bbox, |active| active.union(bbox)));
+        let x0 = bbox.x0.floor();
+        let y0 = bbox.y0.floor();
+        if x0 >= 0. && y0 >= 0. && bbox.x1 <= x0 + 1. && bbox.y1 <= y0 + 1. {
+            let pixel = &mut self.small_type[y0 as usize * w + x0 as usize];
+            *pixel += area.min(bbox.area()) as f32 * (1. - *pixel);
+            return;
+        }
+        let density = (area / bbox.area()).clamp(0., 1.);
         for y in bbox.y0 as usize..(bbox.y1.ceil() as usize).min(h) {
             let dy = bbox.y1.min((y + 1) as f64) - bbox.y0.max(y as f64);
             for x in bbox.x0 as usize..(bbox.x1.ceil() as usize).min(w) {
@@ -458,24 +565,21 @@ impl Canvas {
     // or a change in clipping. Rounding a mask at each state instruction
     // can discard every glyph in a dense but legible patch of text.
     fn flush_type(&mut self) {
-        if self.small_type.is_empty() {
+        let Some(active) = self.type_bounds.take() else {
             return;
+        };
+        let bounds = self.mask_bounds(active.expand().intersect(self.bounds()));
+        let mut mask = Vec::with_capacity(bounds.area() as usize);
+        let w = usize::from(self.ctx.width());
+        for y in bounds.y0 as usize..bounds.y1 as usize {
+            let start = y * w + bounds.x0 as usize;
+            let row = &mut self.small_type[start..start + bounds.width() as usize];
+            mask.extend(
+                row.iter_mut()
+                    .map(|area| (std::mem::take(area) * 255.).round() as u8),
+            );
         }
-        let w = self.ctx.width();
-        let h = self.ctx.height();
-        let mask = self
-            .small_type
-            .drain(..)
-            .map(|area| (area * 255.).round() as u8)
-            .collect();
-        let [r, g, b] = self.type_color;
-        self.ctx.reset_transform();
-        self.ctx
-            .set_paint(PaintType::Solid(AlphaColor::new([r, g, b, 1.])));
-        self.ctx.set_mask(Mask::from_parts(mask, w, h));
-        self.ctx.fill_rect(&self.bounds());
-        self.ctx.reset_mask();
-        self.charge(usize::from(w) * usize::from(h) / size_of::<PathEl>());
+        self.paint_mask(bounds, mask, self.type_color);
     }
 }
 
@@ -496,11 +600,18 @@ impl<'a> Device<'a> for Canvas {
             return;
         };
         let full = transform * glyph_transform;
+        // Keep at most one drawing batch of glyph geometry, even on a
+        // single page that switches among many embedded fonts.
+        if self.outline_elements >= BATCH_ELEMENTS || self.outlines.len() >= 4096 {
+            self.outlines.clear();
+            self.outline_elements = 0;
+        }
         let outline = self
             .outlines
             .entry(glyph.identifier().cache_key())
             .or_insert_with(|| {
                 let path = glyph.outline();
+                self.outline_elements += path.elements().len();
                 Outline {
                     bbox: path.bounding_box(),
                     area: path.area().abs(),

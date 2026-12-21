@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use hayro::hayro_syntax::Pdf;
-use hayro::vello_cpu::Pixmap;
+use hayro::vello_cpu::kurbo::{Affine, Rect};
+use hayro::vello_cpu::peniko::{ImageQuality, ImageSampler};
+use hayro::vello_cpu::{Image, ImageSource, PaintType, Pixmap, RenderContext};
 
 use crate::error::{ReaderError, Result};
 
@@ -25,6 +27,25 @@ pub(crate) fn finish_page(mut rgba: Vec<u8>) -> Vec<u8> {
 
 pub(crate) fn opaque_pixmap_to_rgba(pixmap: &Pixmap) -> Vec<u8> {
     finish_page(pixmap.data_as_u8_slice().to_vec())
+}
+
+/// Composite a device-space patch on the current clip, pixel for pixel.
+/// Return the bytes retained by the drawing commands for batch accounting.
+pub(crate) fn paint_patch(ctx: &mut RenderContext, x: f64, y: f64, pixmap: Pixmap) -> usize {
+    let w = usize::from(pixmap.width());
+    let h = usize::from(pixmap.height());
+    let state = ctx.take_current_state();
+    ctx.set_paint_transform(Affine::translate((x, y)));
+    ctx.set_paint(PaintType::Image(Image {
+        image: ImageSource::Pixmap(Arc::new(pixmap)),
+        sampler: ImageSampler {
+            quality: ImageQuality::Low,
+            ..Default::default()
+        },
+    }));
+    ctx.fill_rect(&Rect::new(x, y, x + w as f64, y + h as f64));
+    ctx.restore_state(state);
+    w * h * 4 + size_of::<Pixmap>() + size_of::<Image>()
 }
 
 /// Open a `Pdf`, with comments inside dictionaries and arrays blanked first

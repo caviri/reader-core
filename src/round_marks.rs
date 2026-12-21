@@ -9,12 +9,9 @@
 //! (two and four bytes per pixel of a touched tile). At a budget boundary,
 //! later samples composite over that tile's resolved RGBA backdrop.
 
-use std::sync::Arc;
-
 use hayro::vello_cpu::color::PremulRgba8;
-use hayro::vello_cpu::kurbo::{Affine, Point, Rect};
-use hayro::vello_cpu::peniko::{ImageQuality, ImageSampler};
-use hayro::vello_cpu::{Image, ImageSource, PaintType, Pixmap, RenderContext};
+use hayro::vello_cpu::kurbo::Point;
+use hayro::vello_cpu::{Pixmap, RenderContext};
 
 type Rgb = [u8; 3];
 const SIDE: usize = 32;
@@ -251,16 +248,7 @@ impl Tile {
         let x = (self.index % columns * SIDE + self.x0) as f64;
         let y = (self.index / columns * SIDE + self.y0) as f64;
         let pixmap = Pixmap::from_parts(pixels, width as u16, height as u16);
-        ctx.set_paint_transform(Affine::translate((x, y)));
-        ctx.set_paint(PaintType::Image(Image {
-            image: ImageSource::Pixmap(Arc::new(pixmap)),
-            sampler: ImageSampler {
-                quality: ImageQuality::Low,
-                ..Default::default()
-            },
-        }));
-        ctx.fill_rect(&Rect::new(x, y, x + width as f64, y + height as f64));
-        width * height * size_of::<PremulRgba8>() + size_of::<Pixmap>() + size_of::<Image>()
+        crate::pdf::paint_patch(ctx, x, y, pixmap)
     }
 }
 
@@ -335,14 +323,12 @@ impl RoundMarks {
         if self.is_empty() {
             return 0;
         }
-        let state = ctx.take_current_state();
         let columns = usize::from(ctx.width()).div_ceil(SIDE);
         let mut retained = 0usize;
         for tile in self.tiles.drain(..) {
             self.lookup[tile.index] = 0;
             retained = retained.saturating_add(tile.paint(ctx, columns));
         }
-        ctx.restore_state(state);
         self.bytes = 0;
         retained
     }
@@ -352,8 +338,8 @@ impl RoundMarks {
 mod tests {
     use super::*;
     use hayro::vello_cpu::color::AlphaColor;
-    use hayro::vello_cpu::kurbo::Shape;
-    use hayro::vello_cpu::{RenderSettings, Resources};
+    use hayro::vello_cpu::kurbo::{Affine, Rect, Shape};
+    use hayro::vello_cpu::{Image, RenderSettings, Resources};
 
     const RED: Rgb = [255, 0, 0];
     const BLUE: Rgb = [0, 0, 255];

@@ -5,12 +5,10 @@
 //! a span, the portion it removes can be painted once and forgotten. No
 //! intermediate clip images are needed, even for compound paths with holes.
 
-use std::sync::Arc;
-
 use hayro::vello_cpu::color::PremulRgba8;
-use hayro::vello_cpu::kurbo::{BezPath, PathEl, Point, Rect};
-use hayro::vello_cpu::peniko::{Fill, ImageQuality, ImageSampler};
-use hayro::vello_cpu::{Image, ImageSource, Mask, PaintType, Pixmap, RenderContext};
+use hayro::vello_cpu::kurbo::{BezPath, PathEl, Point};
+use hayro::vello_cpu::peniko::Fill;
+use hayro::vello_cpu::{Mask, Pixmap, RenderContext};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
@@ -32,16 +30,7 @@ pub(crate) fn paint(
     let Some(pixels) = render(w.into(), h.into(), clips, colors) else {
         return false;
     };
-    let state = ctx.take_current_state();
-    ctx.set_paint(PaintType::Image(Image {
-        image: ImageSource::Pixmap(Arc::new(Pixmap::from_parts(pixels, w, h))),
-        sampler: ImageSampler {
-            quality: ImageQuality::Low,
-            ..Default::default()
-        },
-    }));
-    ctx.fill_rect(&Rect::new(0., 0., w.into(), h.into()));
-    ctx.restore_state(state);
+    crate::pdf::paint_patch(ctx, 0., 0., Pixmap::from_parts(pixels, w, h));
     true
 }
 
@@ -383,7 +372,7 @@ fn emit(pixels: &mut [[u32; 4]], mut x: u32, end: u32, color: [u32; 4]) {
 mod tests {
     use super::*;
     use hayro::vello_cpu::color::AlphaColor;
-    use hayro::vello_cpu::kurbo::{Affine, Shape};
+    use hayro::vello_cpu::kurbo::{Affine, Rect, Shape};
     use hayro::vello_cpu::{RenderSettings, Resources};
 
     const RED: [f32; 3] = [1., 0., 0.];

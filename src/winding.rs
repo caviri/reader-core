@@ -306,7 +306,7 @@ fn coverage(path: &BezPath, transform: Affine, even_odd: bool, w: u16, h: u16) -
     coverage_iter(path.iter(), transform, even_odd, w, h)
 }
 
-fn coverage_iter(
+pub(crate) fn coverage_iter(
     path: impl Iterator<Item = PathEl> + Clone,
     transform: Affine,
     even_odd: bool,
@@ -317,7 +317,7 @@ fn coverage_iter(
     if width * height > MAX_MASK_BYTES {
         return None;
     }
-    if width == 0 || height == 0 || path.clone().next().is_none() {
+    if width == 0 || height == 0 {
         return Some(vec![0; width * height]);
     }
     let mut sweep = Sweep::new(width, height);
@@ -447,7 +447,7 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
         0
     };
     let render = |first: usize, rows: &mut [u8]| {
-        let mut scratch = Scratch::new(peak, width);
+        let mut scratch = (peak > SPARSE).then(|| Scratch::new(peak, width));
         for (offset, out) in rows.chunks_exact_mut(width).enumerate() {
             let y = first + offset;
             let row = &sweep.rows[y];
@@ -463,7 +463,10 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
                     .collect();
                 sparse_row(&edges, row, even_odd, out);
             } else {
-                scratch.dense_row(&sweep, y, even_odd, out, grid_budget);
+                scratch
+                    .as_mut()
+                    .unwrap()
+                    .dense_row(&sweep, y, even_odd, out, grid_budget);
             }
         }
     };
@@ -475,11 +478,15 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
         let workers = (SCRATCH_BYTES / per_worker)
             .max(1)
             .min(rayon::current_num_threads());
-        let rows = height.div_ceil(workers);
-        alpha
-            .par_chunks_mut(rows * width)
-            .enumerate()
-            .for_each(|(i, strip)| render(i * rows, strip));
+        if workers == 1 || (alpha.len() <= 65536 && crossings + extra <= 32768) {
+            render(0, &mut alpha);
+        } else {
+            let rows = height.div_ceil(workers);
+            alpha
+                .par_chunks_mut(rows * width)
+                .enumerate()
+                .for_each(|(i, strip)| render(i * rows, strip));
+        }
     }
     #[cfg(target_arch = "wasm32")]
     render(0, &mut alpha);

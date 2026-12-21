@@ -664,6 +664,43 @@ fn a_state_with_a_dash_is_not_reduced_to_its_line_width() {
 }
 
 #[test]
+fn a_stroke_is_the_union_of_its_contours() {
+    use std::fmt::Write;
+    // Each family of lines covers 1/4 of the area. Their intersection
+    // counts once, so (3/4)^2 of each interior pixel stays white.
+    let mut lattice = String::new();
+    for i in 0..400 {
+        let p = 50.125 + f64::from(i) * 0.25;
+        writeln!(lattice, "{p} 50 m {p} 150 l 150 {p} m 50 {p} l").unwrap();
+    }
+    for repeats in [1, 2, 32] {
+        let ops = format!(
+            "q 40 60 160 100 re W n .0625 w 0 0 1 RG {} S Q
+             1 0 0 rg 90 90 20 20 re f",
+            lattice.repeat(repeats)
+        );
+        let drawn = draw(&one_page(SQUARE, "<< >>", &ops, vec![]), 200);
+        assert_near(drawn.at((130., 120.), SQUARE), [143, 143, 255], "crossing");
+        assert_near(drawn.at((70., 52.), SQUARE), WHITE, "clip");
+        assert_near(drawn.at((100., 100.), SQUARE), RED, "later fill");
+    }
+}
+
+#[test]
+fn a_local_stroke_mask_follows_the_pen_transform_and_clip() {
+    // Both lines cross x = 78.5 in device space. The transformed width
+    // is 1/4 pixel, even when the second line runs in reverse.
+    let ops = "q 70 60 20 15 re W n 0 1 -.5 .25 80 50 cm
+        .5 w 0 3 m 40 3 l 40 3 m 0 3 l S Q
+        1 0 0 rg 77 80 4 4 re f";
+    let drawn = draw(&one_page(SQUARE, "<< >>", ops, vec![]), 200);
+    assert_near(drawn.at((78., 67.), SQUARE), [191; 3], "retraced stroke");
+    assert_near(drawn.at((79., 67.), SQUARE), WHITE, "beside the stroke");
+    assert_near(drawn.at((78., 55.), SQUARE), WHITE, "outside the clip");
+    assert_near(drawn.at((78., 82.), SQUARE), RED, "later unmasked fill");
+}
+
+#[test]
 fn a_positive_width_keeps_its_coverage_after_scaling() {
     // A quarter-pixel stroke through a pixel centre is one quarter ink.
     // Setting the width before a transform or restoring the default cap
