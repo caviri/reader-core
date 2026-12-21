@@ -564,6 +564,7 @@ body:not(.on-cover) .ct-toast {
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
+  touch-action: manipulation;
   scrollbar-width: thin;
   scrollbar-color: var(--_muted) transparent;
   background: var(--_bg);
@@ -827,6 +828,11 @@ body:not(.on-cover) .ct-toast {
   opacity: 1;
   color: var(--_accent);
 }
+.ct-tilt-secret-btn.is-beat,
+.ct-tilt-secret.is-beat .ct-tilt-dot {
+  opacity: 0.92;
+  transform: scale(1.14);
+}
 .ct-tilt-secret-btn svg {
   width: 22px;
   height: 22px;
@@ -971,16 +977,57 @@ body:not(.on-cover) .ct-toast {
   border-radius: 53% 47% 58% 42% / 46% 55% 45% 54%;
   filter: drop-shadow(2px 3px 0 rgba(0, 0, 0, 0.45));
   opacity: 0.78;
-  transition: opacity 140ms ease, transform 120ms ease;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: opacity 140ms ease, transform 120ms ease, background 160ms ease, color 160ms ease, width 160ms ease;
 }
 .ct-fab:hover { opacity: 1; transform: rotate(-4deg) scale(1.06); color: var(--_accent); }
 .ct-fab.is-hidden { opacity: 0; pointer-events: none; transform: scale(0.8); }
+.ct-fab.is-recenter {
+  width: auto;
+  min-width: 44px;
+  height: 44px;
+  padding: 0 14px;
+  gap: 7px;
+  border-radius: 220px 18px 230px 20px / 20px 225px 18px 215px;
+  border: 2px solid var(--_accent);
+  background: var(--_bg);
+  color: var(--_ink);
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  opacity: 0.96;
+}
+.ct-fab.is-recenter:hover {
+  transform: scale(1.03);
+  color: var(--_accent);
+}
+.ct-fab.is-recenter.is-recentered {
+  background: var(--_accent);
+  color: #F5F1E6;
+  transform: scale(0.95);
+}
+.ct-fab.is-recenter.is-holding {
+  background: color-mix(in srgb, var(--_accent) 72%, var(--_bg));
+  color: #F5F1E6;
+  transform: scale(0.92);
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1), background 520ms linear;
+}
 .ct-fab-ring {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+.ct-fab-icon {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  display: block;
 }
 `;
   document.head.appendChild(style);
@@ -1141,6 +1188,7 @@ function mountControlsTutorialToast(opts = {}) {
     </div>
   `;
 
+  const cardEl = root.querySelector(".ct-card");
   const desktopCanvas = root.querySelector("canvas.ct-canvas");
   const mobileCanvas = root.querySelector("canvas.ct-mobile-canvas");
   const dismissBtn = root.querySelector('button[data-action="dismiss"]');
@@ -1166,12 +1214,52 @@ function mountControlsTutorialToast(opts = {}) {
   let livePreviewTimer = 0;
   let tiltWhisperTimer = 0;
   let backdropDown = null;
+  let rhythmTaps = [];
+  let rhythmBeatTimer = 0;
+  let lastCardPointerType = "";
+  let fabHoldTimer = 0;
+  let fabRecenterPulseTimer = 0;
+  let fabLongPressFired = false;
+  let fabDownOrigin = null;
+
+  const FAB_HELP_HTML = `
+      <svg class="ct-fab-ring" viewBox="0 0 40 40" aria-hidden="true">
+        <path d="${sketchRing(20, 20, 17, 17, 509, 1.3)}" fill="none" stroke="currentColor" stroke-width="1.8"/>
+      </svg>
+      <span>?</span>
+    `;
+  const FAB_RECENTER_HTML = `
+      <svg class="ct-fab-icon" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-dasharray="10 3"/>
+        <circle cx="12" cy="12" r="2" fill="currentColor"/>
+        <path d="M12,2.5 L12,6 M12,18 L12,21.5 M2.5,12 L6,12 M18,12 L21.5,12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+      </svg>
+      <span>RECENTER</span>
+    `;
+
+  const syncFabMode = (tiltOn) => {
+    if (!fab) return;
+    const isRecenter = Boolean(tiltOn);
+    if (fab.classList.contains("is-recenter") === isRecenter && fab.innerHTML.trim()) return;
+    fab.classList.toggle("is-recenter", isRecenter);
+    fab.classList.remove("is-holding", "is-recentered");
+    if (isRecenter) {
+      fab.title = "Tap to recenter · Long press to disable Tilt Mode";
+      fab.setAttribute("aria-label", "Recenter tilt mode (long press to disable)");
+      fab.innerHTML = FAB_RECENTER_HTML;
+    } else {
+      fab.title = "Controls Manual (?)";
+      fab.setAttribute("aria-label", "Toggle Controls Manual");
+      fab.innerHTML = FAB_HELP_HTML;
+    }
+  };
 
   const syncTiltIndicators = (enabled, msg = "") => {
     for (const el of tiltTriggers) {
       el.classList.toggle("is-on", Boolean(enabled));
       el.setAttribute("aria-pressed", enabled ? "true" : "false");
     }
+    syncFabMode(enabled);
     if (!tiltWhisper) return;
     clearTimeout(tiltWhisperTimer);
     if (msg) {
@@ -1191,6 +1279,33 @@ function mountControlsTutorialToast(opts = {}) {
     } else {
       tiltWhisper.classList.remove("is-visible");
     }
+  };
+
+  /**
+   * Secret touch rhythm detector inside '?' Controls Manual:
+   *   "pam .... pam pam pam ... pam pam"
+   *   6 taps -> 5 intervals: [LONG, SHORT, SHORT, LONG, SHORT]
+   */
+  const matchesSecretRhythm = (taps) => {
+    if (taps.length < 6) return false;
+    const base = taps.length - 6;
+    const d0 = taps[base + 1] - taps[base];
+    const d1 = taps[base + 2] - taps[base + 1];
+    const d2 = taps[base + 3] - taps[base + 2];
+    const d3 = taps[base + 4] - taps[base + 3];
+    const d4 = taps[base + 5] - taps[base + 4];
+    const shorts = [d1, d2, d4];
+    const longs = [d0, d3];
+    const minShort = Math.min(...shorts);
+    const maxShort = Math.max(...shorts);
+    const avgShort = (d1 + d2 + d4) / 3;
+    const minLong = Math.min(...longs);
+    const maxLong = Math.max(...longs);
+    if (minShort < 65 || maxShort > 650) return false;
+    if (maxLong > 1850) return false;
+    if (minLong < Math.max(290, avgShort * 1.4)) return false;
+    if (maxShort > Math.max(minShort * 2.9, minShort + 240)) return false;
+    return true;
   };
 
   const syncActiveVisuals = () => {
@@ -1284,14 +1399,7 @@ function mountControlsTutorialToast(opts = {}) {
     fab = document.createElement("button");
     fab.type = "button";
     fab.className = "ct-fab";
-    fab.title = "Controls Manual (?)";
-    fab.setAttribute("aria-label", "Toggle Controls Manual");
-    fab.innerHTML = `
-      <svg class="ct-fab-ring" viewBox="0 0 40 40" aria-hidden="true">
-        <path d="${sketchRing(20, 20, 17, 17, 509, 1.3)}" fill="none" stroke="currentColor" stroke-width="1.8"/>
-      </svg>
-      <span>?</span>
-    `;
+    syncFabMode(Boolean(opts.getTiltEnabled?.()));
   }
 
   const persistDismissed = () => {
@@ -1326,15 +1434,32 @@ function mountControlsTutorialToast(opts = {}) {
   const hide = () => {
     if (destroyed) return;
     isOpen = false;
+    rhythmTaps = [];
     persistDismissed();
     clearAllLiveHighlights();
     root.classList.remove("is-open");
     root.setAttribute("aria-hidden", "true");
+    syncFabMode(Boolean(opts.getTiltEnabled?.()));
     fab?.classList.remove("is-hidden");
   };
   const toggle = () => {
     if (isOpen) hide();
     else show();
+  };
+
+  const invokeTiltToggle = async (forceState) => {
+    if (typeof opts.onToggleTilt !== "function") return;
+    try {
+      const res = await opts.onToggleTilt(forceState);
+      if (typeof res === "object" && res !== null) {
+        syncTiltIndicators(Boolean(res.enabled), res.message || (res.enabled ? "TILT MODE: ON" : "TILT MODE: OFF"));
+      } else {
+        const enabled = Boolean(res);
+        syncTiltIndicators(enabled, enabled ? "TILT MODE: ON" : "TILT MODE: OFF");
+      }
+    } catch {
+      syncTiltIndicators(false, "TILT: DENIED");
+    }
   };
 
   const onDismissClick = () => hide();
@@ -1358,22 +1483,92 @@ function mountControlsTutorialToast(opts = {}) {
       if (!wasDrag) hide();
     }
   };
-  const onTriggerClick = () => toggle();
+  const onCardPointerDown = (ev) => {
+    lastCardPointerType = ev.pointerType || "";
+  };
+  const onCardRhythmClick = (ev) => {
+    if (!isOpen) return;
+    if (ev.target instanceof Element && ev.target.closest('[data-action="dismiss"], [data-action="toggle-tilt"]')) {
+      return;
+    }
+    const isTouchEnv =
+      lastCardPointerType === "touch" ||
+      lastCardPointerType === "pen" ||
+      Boolean(window.matchMedia?.("(pointer: coarse)")?.matches) ||
+      (typeof navigator !== "undefined" && (navigator.maxTouchPoints || 0) > 0);
+    if (!isTouchEnv) return;
+
+    const now = performance.now();
+    const prev = rhythmTaps.length ? rhythmTaps[rhythmTaps.length - 1] : 0;
+    if (prev && now - prev < 55) return;
+    if (prev && now - prev > 1900) rhythmTaps = [];
+    rhythmTaps.push(now);
+    if (rhythmTaps.length > 6) rhythmTaps.shift();
+
+    for (const el of tiltTriggers) el.classList.add("is-beat");
+    clearTimeout(rhythmBeatTimer);
+    rhythmBeatTimer = window.setTimeout(() => {
+      for (const el of tiltTriggers) el.classList.remove("is-beat");
+    }, 110);
+
+    if (matchesSecretRhythm(rhythmTaps)) {
+      rhythmTaps = [];
+      try { navigator.vibrate?.([22, 42, 22]); } catch {}
+      void invokeTiltToggle();
+    }
+  };
+
+  const cancelFabHold = () => {
+    if (fabHoldTimer) {
+      clearTimeout(fabHoldTimer);
+      fabHoldTimer = 0;
+    }
+    fabDownOrigin = null;
+    fab?.classList.remove("is-holding");
+  };
+  const onFabPointerDown = (ev) => {
+    if (!fab || !opts.getTiltEnabled?.()) return;
+    if (ev.button !== 0 && ev.pointerType === "mouse") return;
+    fabLongPressFired = false;
+    fabDownOrigin = { x: ev.clientX, y: ev.clientY };
+    fab.classList.add("is-holding");
+    clearTimeout(fabHoldTimer);
+    fabHoldTimer = window.setTimeout(() => {
+      fabHoldTimer = 0;
+      fabLongPressFired = true;
+      fab.classList.remove("is-holding");
+      try { navigator.vibrate?.(35); } catch {}
+      void invokeTiltToggle(false);
+    }, 550);
+  };
+  const onFabPointerMove = (ev) => {
+    if (!fabDownOrigin || !fabHoldTimer) return;
+    if (Math.hypot(ev.clientX - fabDownOrigin.x, ev.clientY - fabDownOrigin.y) > 18) {
+      cancelFabHold();
+    }
+  };
+  const onFabContextMenu = (ev) => {
+    ev.preventDefault();
+  };
+  const onTriggerClick = (ev) => {
+    if (ev.currentTarget === fab && fabLongPressFired) {
+      fabLongPressFired = false;
+      return;
+    }
+    if (ev.currentTarget === fab && opts.getTiltEnabled?.()) {
+      opts.onRecenterTilt?.();
+      try { navigator.vibrate?.(14); } catch {}
+      fab.classList.add("is-recentered");
+      clearTimeout(fabRecenterPulseTimer);
+      fabRecenterPulseTimer = window.setTimeout(() => fab.classList.remove("is-recentered"), 220);
+      return;
+    }
+    toggle();
+  };
   const onTiltTrigger = async (ev) => {
     ev.stopPropagation();
     ev.preventDefault();
-    if (typeof opts.onToggleTilt !== "function") return;
-    try {
-      const res = await opts.onToggleTilt();
-      if (typeof res === "object" && res !== null) {
-        syncTiltIndicators(Boolean(res.enabled), res.message || (res.enabled ? "TILT MODE: ON" : "TILT MODE: OFF"));
-      } else {
-        const enabled = Boolean(res);
-        syncTiltIndicators(enabled, enabled ? "TILT MODE: ON" : "TILT MODE: OFF");
-      }
-    } catch {
-      syncTiltIndicators(false, "TILT: DENIED");
-    }
+    await invokeTiltToggle();
   };
   const onTiltKeyDown = (ev) => {
     if (ev.key === "Enter" || ev.key === " ") {
@@ -1444,10 +1639,18 @@ function mountControlsTutorialToast(opts = {}) {
   root.addEventListener("pointerdown", onRootPointerDown);
   root.addEventListener("pointermove", onRootPointerMove, { passive: true });
   root.addEventListener("click", onBackdropClick);
+  cardEl?.addEventListener("pointerdown", onCardPointerDown, { passive: true });
+  cardEl?.addEventListener("click", onCardRhythmClick);
   for (const el of tiltTriggers) {
     el.addEventListener("click", onTiltTrigger);
     el.addEventListener("keydown", onTiltKeyDown);
   }
+  fab?.addEventListener("pointerdown", onFabPointerDown);
+  fab?.addEventListener("pointermove", onFabPointerMove, { passive: true });
+  fab?.addEventListener("pointerup", cancelFabHold);
+  fab?.addEventListener("pointercancel", cancelFabHold);
+  fab?.addEventListener("pointerleave", cancelFabHold);
+  fab?.addEventListener("contextmenu", onFabContextMenu);
   fab?.addEventListener("click", onTriggerClick);
   opts.triggerButton?.addEventListener("click", onTriggerClick);
   if (typeof window !== "undefined") {
@@ -1492,15 +1695,26 @@ function mountControlsTutorialToast(opts = {}) {
       destroyed = true;
       clearAllLiveHighlights();
       clearTimeout(tiltWhisperTimer);
+      clearTimeout(rhythmBeatTimer);
+      clearTimeout(fabRecenterPulseTimer);
+      cancelFabHold();
       if (autoTimer && typeof window !== "undefined") window.clearTimeout(autoTimer);
       dismissBtn?.removeEventListener("click", onDismissClick);
       root.removeEventListener("pointerdown", onRootPointerDown);
       root.removeEventListener("pointermove", onRootPointerMove);
       root.removeEventListener("click", onBackdropClick);
+      cardEl?.removeEventListener("pointerdown", onCardPointerDown);
+      cardEl?.removeEventListener("click", onCardRhythmClick);
       for (const el of tiltTriggers) {
         el.removeEventListener("click", onTiltTrigger);
         el.removeEventListener("keydown", onTiltKeyDown);
       }
+      fab?.removeEventListener("pointerdown", onFabPointerDown);
+      fab?.removeEventListener("pointermove", onFabPointerMove);
+      fab?.removeEventListener("pointerup", cancelFabHold);
+      fab?.removeEventListener("pointercancel", cancelFabHold);
+      fab?.removeEventListener("pointerleave", cancelFabHold);
+      fab?.removeEventListener("contextmenu", onFabContextMenu);
       fab?.removeEventListener("click", onTriggerClick);
       opts.triggerButton?.removeEventListener("click", onTriggerClick);
       if (typeof window !== "undefined") {

@@ -5933,13 +5933,15 @@
     })();
 
     // -----------------------------------------------------------------------
-    // 6. Hidden Phone Tilt Mode (toggled from secret corner inside '?' Manual)
-    //    Uses DeviceOrientation gyro relative to the user's holding angle to
-    //    smoothly pan the broadsheet & tilt/glide pages hands-free on phones!
+    // 6. Hidden Phone Tilt Mode (toggled from secret corner or touch rhythm
+    //    `pam .... pam pam pam ... pam pam` inside '?' Manual; replaces '?' FAB
+    //    with RECENTER while active, and long-pressing RECENTER disables it!)
     // -----------------------------------------------------------------------
     let tiltModeEnabled = false;
     let tiltBaseBeta = null;
     let tiltBaseGamma = null;
+    let tiltLastRawBeta = null;
+    let tiltLastRawGamma = null;
     let tiltCurBeta = 0;
     let tiltCurGamma = 0;
     let tiltSmoothedX = 0;
@@ -5950,12 +5952,36 @@
     function onDeviceOrientationTilt(e) {
       if (!tiltModeEnabled) return;
       if (typeof e.beta !== "number" || typeof e.gamma !== "number") return;
+      tiltLastRawBeta = e.beta;
+      tiltLastRawGamma = e.gamma;
       if (tiltBaseBeta === null || tiltBaseGamma === null) {
         tiltBaseBeta = e.beta;
         tiltBaseGamma = e.gamma;
       }
       tiltCurBeta = Math.max(-40, Math.min(40, e.beta - tiltBaseBeta));
       tiltCurGamma = Math.max(-40, Math.min(40, e.gamma - tiltBaseGamma));
+    }
+
+    function recenterPhoneTilt() {
+      if (!tiltModeEnabled) return;
+      tiltBaseBeta = tiltLastRawBeta;
+      tiltBaseGamma = tiltLastRawGamma;
+      tiltCurBeta = 0;
+      tiltCurGamma = 0;
+      tiltSmoothedX = 0;
+      tiltSmoothedY = 0;
+      if (mode === "page" && pageCount > 0) {
+        panX = 0;
+        panY = 0;
+        applyPageVisualInstant();
+      }
+      pushLog("TILT", "recentered gyro neutral angle");
+      showBayerFloatingHint("tilt", {
+        className: "desk-hint",
+        position: "top-center",
+        holdMs: 1600,
+        html: `<span>TILT RECENTERED &middot; HOLD TO TURN OFF</span>`,
+      });
     }
 
     function stepPhoneTilt(now) {
@@ -6003,8 +6029,10 @@
       tiltRaf = requestAnimationFrame(stepPhoneTilt);
     }
 
-    async function togglePhoneTiltMode() {
-      if (tiltModeEnabled) {
+    async function togglePhoneTiltMode(forceState) {
+      const wantEnable = typeof forceState === "boolean" ? forceState : !tiltModeEnabled;
+      if (!wantEnable) {
+        const wasOn = tiltModeEnabled;
         tiltModeEnabled = false;
         window.removeEventListener("deviceorientation", onDeviceOrientationTilt);
         if (tiltRaf) {
@@ -6013,13 +6041,29 @@
         }
         tiltBaseBeta = null;
         tiltBaseGamma = null;
+        tiltLastRawBeta = null;
+        tiltLastRawGamma = null;
         tiltCurBeta = 0;
         tiltCurGamma = 0;
         tiltSmoothedX = 0;
         tiltSmoothedY = 0;
         if (mode === "page" && pageCount > 0) applyPageVisualInstant();
-        pushLog("TILT", "phone tilt mode disabled");
+        if (wasOn) {
+          pushLog("TILT", "phone tilt mode disabled");
+          if (!controlsToast?.isOpen?.()) {
+            showBayerFloatingHint("tilt", {
+              className: "desk-hint",
+              position: "top-center",
+              holdMs: 1800,
+              html: `<span>TILT MODE: OFF</span>`,
+            });
+          }
+        }
         return { enabled: false, message: "TILT MODE: OFF" };
+      }
+
+      if (tiltModeEnabled) {
+        return { enabled: true, message: "TILT MODE: ON" };
       }
 
       if (typeof window.DeviceOrientationEvent === "undefined") {
@@ -6039,6 +6083,8 @@
       tiltModeEnabled = true;
       tiltBaseBeta = null;
       tiltBaseGamma = null;
+      tiltLastRawBeta = null;
+      tiltLastRawGamma = null;
       tiltCurBeta = 0;
       tiltCurGamma = 0;
       tiltSmoothedX = 0;
@@ -6057,6 +6103,7 @@
       mode: "static",
       autoShow: false,
       onToggleTilt: togglePhoneTiltMode,
+      onRecenterTilt: recenterPhoneTilt,
       getTiltEnabled: () => tiltModeEnabled,
     });
 
@@ -6068,6 +6115,7 @@
       setMode,
       controlsToast,
       togglePhoneTiltMode,
+      recenterPhoneTilt,
       getGloveState: () => gloveCursor.getState(),
       toggleLogsModal,
       getLogsSnapshot,
