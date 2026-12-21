@@ -2564,6 +2564,73 @@
       btnSfx.classList.toggle("active", sfxEnabled);
     }
 
+    function playHelpTapSound(isConfirm = false, enabled = true) {
+      if (!sfxEnabled) return;
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        if (!audioCtx) audioCtx = new Ctx();
+        if (audioCtx.state === "suspended") void audioCtx.resume();
+        const now = audioCtx.currentTime;
+        const sr = audioCtx.sampleRate;
+        if (!noiseBuf || noiseBuf.sampleRate !== sr) {
+          noiseBuf = audioCtx.createBuffer(1, Math.floor(sr * 0.42), sr);
+          const ch = noiseBuf.getChannelData(0);
+          for (let i = 0; i < ch.length; i += 1) ch[i] = Math.random() * 2 - 1;
+        }
+        const master = audioCtx.createGain();
+        master.gain.setValueAtTime(isConfirm ? 0.24 : 0.22, now);
+        master.connect(audioCtx.destination);
+
+        if (isConfirm) {
+          const freqs = enabled ? [520, 780] : [620, 410];
+          freqs.forEach((f, idx) => {
+            const t0 = now + idx * 0.068;
+            const osc = audioCtx.createOscillator();
+            osc.type = "triangle";
+            osc.frequency.setValueAtTime(f, t0);
+            const g = audioCtx.createGain();
+            g.gain.setValueAtTime(0.001, t0);
+            g.gain.linearRampToValueAtTime(0.55, t0 + 0.008);
+            g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.11);
+            osc.connect(g).connect(master);
+            osc.start(t0);
+            osc.stop(t0 + 0.12);
+          });
+          return;
+        }
+
+        // Tactile warm darkroom "pam" tap for mobile help menu & secret rhythm tapping
+        const jitter = 0.96 + Math.random() * 0.08;
+        const osc = audioCtx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(310 * jitter, now);
+        osc.frequency.exponentialRampToValueAtTime(115 * jitter, now + 0.036);
+        const og = audioCtx.createGain();
+        og.gain.setValueAtTime(0.001, now);
+        og.gain.linearRampToValueAtTime(0.62, now + 0.003);
+        og.gain.exponentialRampToValueAtTime(0.001, now + 0.044);
+        osc.connect(og).connect(master);
+        osc.start(now);
+        osc.stop(now + 0.048);
+
+        const n = audioCtx.createBufferSource();
+        n.buffer = noiseBuf;
+        const flt = audioCtx.createBiquadFilter();
+        flt.type = "bandpass";
+        flt.frequency.setValueAtTime(1950 * jitter, now);
+        flt.Q.setValueAtTime(2.4, now);
+        const ng = audioCtx.createGain();
+        ng.gain.setValueAtTime(0.001, now);
+        ng.gain.linearRampToValueAtTime(0.28, now + 0.002);
+        ng.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
+        n.connect(flt).connect(ng).connect(master);
+        n.start(now, 0, 0.022);
+      } catch {
+        // Ignore audio unlock errors
+      }
+    }
+
     function playSlideSound(direction = 1) {
       if (!sfxEnabled) return;
       try {
@@ -5484,6 +5551,7 @@
     function stopMotion() {
       cancelZoomGlide(false);
       clearMiddlePeekInstant();
+      finishTiltHoldZoom(true, false);
       if (wheelGlideRaf) {
         cancelAnimationFrame(wheelGlideRaf);
         wheelGlideRaf = 0;
@@ -8223,6 +8291,7 @@
     window.addEventListener("blur", () => {
       cancelStripHold();
       cancelPageHold();
+      finishTiltHoldZoom(true, true);
       activeTouches.clear();
       pinchState = null;
       document.body.classList.remove("is-pinching");
@@ -8315,18 +8384,24 @@
         startTop: stripStage.scrollTop,
         moved: false,
         longHeld: false,
+        tiltHoldZoom: false,
         holdTimer: 0,
         vx: 0,
         vy: 0,
         clickedPage: leafEl ? Number(leafEl.dataset.page) : -1,
       };
+      const useTiltHoldZoom = tiltModeEnabled && dragRec.pointerType === "touch" && activeTouches.size === 1;
       dragRec.holdTimer = setTimeout(() => {
         dragRec.holdTimer = 0;
         if (stripDrag !== dragRec || dragRec.moved || pinchState) return;
         dragRec.longHeld = true;
-        suppressNextClickUntil = performance.now() + 350;
+        suppressNextClickUntil = performance.now() + 400;
+        if (useTiltHoldZoom && tiltModeEnabled && activeTouches.size === 1) {
+          dragRec.tiltHoldZoom = startTiltHoldZoom(dragRec.pointerId, dragRec.startX, dragRec.startY);
+          return;
+        }
         showLongHoldHint(dragRec.startX, dragRec.startY);
-      }, LONG_HOLD_MS);
+      }, useTiltHoldZoom ? TILT_HOLD_ZOOM_MS : LONG_HOLD_MS);
       stripDrag = dragRec;
       stripStage.classList.add("panning");
       try { stripStage.setPointerCapture(e.pointerId); } catch {}
@@ -8338,6 +8413,7 @@
         if (pinchState && updatePinchMove()) return;
       }
       if (!stripDrag || e.pointerId !== stripDrag.pointerId) return;
+      if (stripDrag.tiltHoldZoom) return;
       const totalDx = e.clientX - stripDrag.startX;
       const totalDy = e.clientY - stripDrag.startY;
       if (!stripDrag.moved && Math.hypot(totalDx, totalDy) >= stripDrag.moveThresh) {
@@ -8383,6 +8459,11 @@
       try {
         stripStage.releasePointerCapture(e.pointerId);
       } catch {}
+
+      if (d.tiltHoldZoom) {
+        finishTiltHoldZoom(true, true);
+        return;
+      }
 
       if (e.type === "pointercancel") return;
 
@@ -8564,17 +8645,23 @@
         clickedOnPage: Boolean(e.target instanceof Element && e.target.closest("#page-holder")),
         moved: false,
         longHeld: false,
+        tiltHoldZoom: false,
         holdTimer: 0,
         vx: 0,
         vy: 0,
       };
+      const useTiltHoldZoom = tiltModeEnabled && dragRec.pointerType === "touch" && activeTouches.size === 1;
       dragRec.holdTimer = setTimeout(() => {
         dragRec.holdTimer = 0;
         if (pageDrag !== dragRec || dragRec.moved || pinchState) return;
         dragRec.longHeld = true;
-        suppressNextClickUntil = performance.now() + 350;
+        suppressNextClickUntil = performance.now() + 400;
+        if (useTiltHoldZoom && tiltModeEnabled && activeTouches.size === 1) {
+          dragRec.tiltHoldZoom = startTiltHoldZoom(dragRec.pointerId, dragRec.startX, dragRec.startY);
+          return;
+        }
         showLongHoldHint(dragRec.startX, dragRec.startY);
-      }, LONG_HOLD_MS);
+      }, useTiltHoldZoom ? TILT_HOLD_ZOOM_MS : LONG_HOLD_MS);
       pageDrag = dragRec;
       pageStage.classList.add("panning");
       try { pageStage.setPointerCapture(e.pointerId); } catch {}
@@ -8585,6 +8672,7 @@
         if (pinchState && updatePinchMove()) return;
       }
       if (!pageDrag || e.pointerId !== pageDrag.pointerId) return;
+      if (pageDrag.tiltHoldZoom) return;
       if (!pageDrag.moved && Math.hypot(e.clientX - pageDrag.startX, e.clientY - pageDrag.startY) >= pageDrag.moveThresh) {
         pageDrag.moved = true;
         cancelPageHold();
@@ -8655,6 +8743,10 @@
       try {
         pageStage.releasePointerCapture(e.pointerId);
       } catch {}
+      if (d.tiltHoldZoom) {
+        finishTiltHoldZoom(true, true);
+        return;
+      }
       if (e.type === "pointercancel") {
         if (d.swipeAxis === 1) {
           panX = d.ox;
@@ -9404,8 +9496,164 @@
     let tiltSmoothedY = 0;
     let tiltRaf = 0;
     let tiltLastTs = 0;
-    const tiltGammaHistory = []; // { t, g }
+    const tiltMotionHistory = []; // { t, b, g }
     let lastTiltFlickAt = 0;
+    const TILT_HOLD_ZOOM_MS = 320;
+    let tiltHoldZoomState = null;
+
+    function applyTiltHoldZoomTransform(hz) {
+      if (!hz) return;
+      const s = hz.curZ / Math.max(0.0001, hz.startZ);
+      if (hz.mode === "grid" || hz.mode === "strip") {
+        stripTrack.style.transform = `scale3d(${s.toFixed(5)}, ${s.toFixed(5)}, 1)`;
+      } else {
+        const curPanX = hz.dx - (hz.dx - hz.startPanX) * s;
+        const curPanY = hz.dy - (hz.dy - hz.startPanY) * s;
+        pageHolder.style.transform =
+          `translate3d(calc(-50% + ${curPanX.toFixed(2)}px), calc(-50% + ${(hz.safeCenterY + curPanY).toFixed(2)}px), 0) scale3d(${s.toFixed(5)}, ${s.toFixed(5)}, 1)`;
+      }
+    }
+
+    function stepTiltHoldZoom(now) {
+      const hz = tiltHoldZoomState;
+      if (!hz) return;
+      if (!tiltModeEnabled || pageCount === 0 || hz.mode !== mode || activeTouches.size > 1) {
+        finishTiltHoldZoom(true, true);
+        return;
+      }
+      const dt = hz.lastTs ? Math.min(0.05, Math.max(0.004, (now - hz.lastTs) / 1000)) : 0.016;
+      hz.lastTs = now;
+      // Smooth continuous logarithmic zoom-in (~1.78x per sec) while 1 finger is held in Tilt Mode
+      hz.curZ = Math.min(hz.maxZ, hz.curZ * Math.exp(0.58 * dt));
+      applyTiltHoldZoomTransform(hz);
+      if (now - hz.lastHintAt >= 120) {
+        hz.lastHintAt = now;
+        const atCap = hz.curZ >= hz.maxZ * 0.995;
+        showBayerFloatingHint("tilt", {
+          className: "desk-hint",
+          position: "top-center",
+          holdMs: 700,
+          html: atCap
+            ? `<span>MAX ZOOM ${hz.curZ.toFixed(1)}&times; &middot; RELEASE FOR TILT</span>`
+            : `<span>TILT ZOOM ${hz.curZ.toFixed(1)}&times; &middot; RELEASE FOR TILT</span>`,
+        });
+      }
+      hz.raf = requestAnimationFrame(stepTiltHoldZoom);
+    }
+
+    function startTiltHoldZoom(pointerId, clientX, clientY) {
+      if (!tiltModeEnabled || pageCount === 0 || activeTouches.size !== 1 || pinchState) return false;
+      if (tiltHoldZoomState) finishTiltHoldZoom(true, false);
+      const activeMode = mode;
+      const startZ = activeMode === "page" ? pageZoom : activeMode === "grid" ? gridZoom : stripZoom;
+      const maxZ = activeMode === "page" ? MAX_ZOOM_PAGE : activeMode === "grid" ? MAX_ZOOM_GRID : MAX_ZOOM_STRIP;
+      if (startZ >= maxZ * 0.995) {
+        showBayerFloatingHint("tilt", {
+          className: "desk-hint",
+          position: "top-center",
+          holdMs: 1100,
+          html: `<span>MAX ZOOM REACHED</span>`,
+        });
+        return true;
+      }
+      const hz = {
+        pointerId,
+        mode: activeMode,
+        startZ,
+        curZ: startZ,
+        maxZ,
+        raf: 0,
+        lastTs: performance.now(),
+        lastHintAt: 0,
+        pinAnchor: null,
+        dx: 0,
+        dy: 0,
+        safeCenterY: 0,
+        startPanX: panX,
+        startPanY: panY,
+      };
+      if (activeMode === "grid" || activeMode === "strip") {
+        hz.pinAnchor = capturePagePinAnchor(clientX, clientY);
+        const tr = stripTrack.getBoundingClientRect();
+        stripTrack.style.transformOrigin = `${(clientX - tr.left).toFixed(2)}px ${(clientY - tr.top).toFixed(2)}px`;
+        stripTrack.style.willChange = "transform";
+      } else {
+        const sr = pageStage.getBoundingClientRect();
+        const safe = getPageSafeArea(sr);
+        hz.safeCenterY = safe.centerOffsetY;
+        hz.dx = clientX - (sr.left + sr.width * 0.5);
+        hz.dy = clientY - (sr.top + sr.height * 0.5 + safe.centerOffsetY);
+      }
+      isZooming = true;
+      tiltSmoothedX = 0;
+      tiltSmoothedY = 0;
+      tiltMotionHistory.length = 0;
+      tiltHoldZoomState = hz;
+      try { navigator.vibrate?.(14); } catch {}
+      playHelpTapSound(false);
+      hz.raf = requestAnimationFrame(stepTiltHoldZoom);
+      return true;
+    }
+
+    function finishTiltHoldZoom(commit = true, scheduleHiRes = true) {
+      const hz = tiltHoldZoomState;
+      if (!hz) return;
+      if (hz.raf) cancelAnimationFrame(hz.raf);
+      tiltHoldZoomState = null;
+      const nowTs = performance.now();
+      lastPinchOrZoomTs = nowTs;
+      suppressNextClickUntil = Math.max(suppressNextClickUntil, nowTs + 420);
+      tiltSmoothedX = 0;
+      tiltSmoothedY = 0;
+      tiltMotionHistory.length = 0;
+
+      if (hz.mode === "grid" || hz.mode === "strip") {
+        stripTrack.style.transform = "";
+        stripTrack.style.transformOrigin = "";
+        stripTrack.style.willChange = "";
+        if (commit && (mode === "grid" || mode === "strip")) {
+          if (hz.mode === "grid") gridZoom = hz.curZ;
+          else stripZoom = hz.curZ;
+          pendingPinAnchor = hz.pinAnchor;
+          applyBroadsheetScaleInstant();
+          if (scheduleHiRes) {
+            clearTimeout(zoomSettleTimer);
+            zoomSettleTimer = setTimeout(upgradeVisibleStripPages, 60);
+          }
+        }
+      } else if (hz.mode === "page") {
+        if (commit && mode === "page") {
+          const ratio = hz.curZ / Math.max(0.0001, hz.startZ);
+          pageZoom = hz.curZ;
+          panX = hz.dx - (hz.dx - hz.startPanX) * ratio;
+          panY = hz.dy - (hz.dy - hz.startPanY) * ratio;
+          applyPageVisualInstant();
+          if (scheduleHiRes) {
+            clearTimeout(zoomSettleTimer);
+            zoomSettleTimer = setTimeout(() => renderSinglePage(true), 60);
+          }
+        }
+      }
+      isZooming = false;
+      clearFloatingHint("tilt");
+    }
+
+    function triggerTiltFlickZoom(dir) {
+      if (pageCount === 0) return;
+      const stage = mode === "page" ? pageStage : stripStage;
+      const sr = stage.getBoundingClientRect();
+      const vcx = sr.left + sr.width * 0.5;
+      const vcy = sr.top + sr.height * 0.5;
+      if (stepQuickSwipeZoom(dir, vcx, vcy)) {
+        playHelpTapSound(false);
+        showBayerFloatingHint("tilt", {
+          className: "desk-hint",
+          position: "top-center",
+          holdMs: 900,
+          html: `<span>${dir > 0 ? "TILT ZOOM IN +" : "TILT ZOOM OUT &minus;"}</span>`,
+        });
+      }
+    }
 
     function triggerTiltFlickTurn(dir) {
       if (pageCount === 0) return;
@@ -9437,33 +9685,47 @@
       if (tiltBaseBeta === null || tiltBaseGamma === null) {
         tiltBaseBeta = e.beta;
         tiltBaseGamma = e.gamma;
-        tiltGammaHistory.length = 0;
+        tiltMotionHistory.length = 0;
       }
       const relBeta = Math.max(-40, Math.min(40, e.beta - tiltBaseBeta));
       const relGamma = Math.max(-45, Math.min(45, e.gamma - tiltBaseGamma));
       tiltCurBeta = relBeta;
       tiltCurGamma = relGamma;
 
-      // Mobile fast wrist-tilt flick Left / Right -> Previous / Next page!
-      // Only fires on a rapid outward flick away from neutral (never on the rebound back to center).
+      if (tiltHoldZoomState) return;
+
+      // Mobile fast wrist-tilt flicks (outward away from neutral only, never on rebound):
+      // - Left / Right (gamma) -> Previous / Next page
+      // - Up / Down (beta)     -> Zoom IN / Zoom OUT
       const now = performance.now();
-      tiltGammaHistory.push({ t: now, g: relGamma });
-      while (tiltGammaHistory.length > 0 && now - tiltGammaHistory[0].t > 240) {
-        tiltGammaHistory.shift();
+      tiltMotionHistory.push({ t: now, b: relBeta, g: relGamma });
+      while (tiltMotionHistory.length > 0 && now - tiltMotionHistory[0].t > 240) {
+        tiltMotionHistory.shift();
       }
-      if (pageCount > 0 && now - lastTiltFlickAt >= 680 && Math.abs(relGamma) >= 15) {
-        for (let i = 0; i < tiltGammaHistory.length - 1; i += 1) {
-          const old = tiltGammaHistory[i];
+      if (pageCount > 0 && now - lastTiltFlickAt >= 680) {
+        for (let i = 0; i < tiltMotionHistory.length - 1; i += 1) {
+          const old = tiltMotionHistory[i];
           const dtMs = now - old.t;
           if (dtMs < 55 || dtMs > 230) continue;
           const dg = relGamma - old.g;
-          const vel = (dg * 1000) / dtMs; // deg / sec
-          const outward = Math.abs(relGamma) > Math.abs(old.g) + 12;
-          if (outward && Math.abs(dg) >= 17 && Math.abs(vel) >= 115) {
+          const db = relBeta - old.b;
+          const velG = (dg * 1000) / dtMs; // deg / sec
+          const velB = (db * 1000) / dtMs; // deg / sec
+          const outwardG = Math.abs(relGamma) >= 15 && Math.abs(relGamma) > Math.abs(old.g) + 12;
+          const outwardB = Math.abs(relBeta) >= 14 && Math.abs(relBeta) > Math.abs(old.b) + 11;
+
+          if (outwardG && Math.abs(dg) >= 17 && Math.abs(velG) >= 115 && Math.abs(dg) >= Math.abs(db) * 1.25) {
             lastTiltFlickAt = now;
-            tiltGammaHistory.length = 0;
+            tiltMotionHistory.length = 0;
             tiltSmoothedX = 0;
             triggerTiltFlickTurn(dg > 0 ? 1 : -1);
+            break;
+          }
+          if (outwardB && Math.abs(db) >= 16 && Math.abs(velB) >= 105 && Math.abs(db) >= Math.abs(dg) * 1.25) {
+            lastTiltFlickAt = now;
+            tiltMotionHistory.length = 0;
+            tiltSmoothedY = 0;
+            triggerTiltFlickZoom(db > 0 ? 1 : -1);
             break;
           }
         }
@@ -9479,7 +9741,7 @@
       tiltCurGamma = 0;
       tiltSmoothedX = 0;
       tiltSmoothedY = 0;
-      tiltGammaHistory.length = 0;
+      tiltMotionHistory.length = 0;
       if (mode === "page" && pageCount > 0) {
         applyPageVisualInstant();
       }
@@ -9508,7 +9770,7 @@
       tiltSmoothedX += (rawX - tiltSmoothedX) * alpha;
       tiltSmoothedY += (rawY - tiltSmoothedY) * alpha;
 
-      if (pageCount > 0 && !middlePeekState && !zoomGlideState && !stripDrag && !pageDrag && !pinchState) {
+      if (pageCount > 0 && !tiltHoldZoomState && !middlePeekState && !zoomGlideState && !stripDrag && !pageDrag && !pinchState) {
         const vx = tiltSmoothedX * 30 * dt;
         const vy = tiltSmoothedY * 30 * dt;
         if (mode === "grid" || mode === "strip") {
@@ -9541,7 +9803,9 @@
       const wantEnable = typeof forceState === "boolean" ? forceState : !tiltModeEnabled;
       if (!wantEnable) {
         const wasOn = tiltModeEnabled;
+        finishTiltHoldZoom(true, true);
         tiltModeEnabled = false;
+        tiltMotionHistory.length = 0;
         window.removeEventListener("deviceorientation", onDeviceOrientationTilt);
         if (tiltRaf) {
           cancelAnimationFrame(tiltRaf);
@@ -9613,6 +9877,7 @@
       onToggleTilt: togglePhoneTiltMode,
       onRecenterTilt: recenterPhoneTilt,
       getTiltEnabled: () => tiltModeEnabled,
+      onHelpTap: (isConfirm, enabled) => playHelpTapSound(isConfirm, enabled),
     });
 
     // Clean live verification hook

@@ -1826,8 +1826,11 @@ function mountControlsTutorialToast(opts = {}) {
 
     if (matchesSecretRhythm(rhythmTaps)) {
       rhythmTaps = [];
+      opts.onHelpTap?.(true, !opts.getTiltEnabled?.());
       try { navigator.vibrate?.([22, 42, 22]); } catch {}
       void invokeTiltToggle();
+    } else {
+      opts.onHelpTap?.(false);
     }
   };
 
