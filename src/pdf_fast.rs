@@ -178,7 +178,7 @@ pub struct FastPdf {
 
 impl FastPdf {
     pub fn open(data: Vec<u8>) -> Result<Self> {
-        let pdf = crate::pdf::open_pdf_with_lazy_sanitize(data)?;
+        let pdf = crate::pdf::open_pdf(data)?;
         Ok(Self { pdf })
     }
 
@@ -1808,12 +1808,6 @@ fn preflight_page_safety_with_session(
 }
 
 pub(crate) fn sanitize_pdf_ref_comments(data: &mut [u8]) {
-    // Skip very large multi-hundred-MB files where scanning the raw file isn't
-    // worthwhile (standard xref/stream generators don't inject dict comments).
-    if data.len() > 64 * 1024 * 1024 {
-        return;
-    }
-
     let len = data.len();
     let mut i = 0usize;
     let mut dict_depth = 0usize;
@@ -1822,8 +1816,10 @@ pub(crate) fn sanitize_pdf_ref_comments(data: &mut [u8]) {
     while i < len {
         let b = data[i];
         match b {
-            // Literal string `(...)`: skip with balanced parentheses & backslash escapes.
-            b'(' if dict_depth + arr_depth > 0 => {
+            // Literal string `(...)`: skip with balanced parentheses & backslash
+            // escapes, wherever it stands. An object that is nothing but a
+            // string may hold a `[` or a `<<` as well as any dictionary can.
+            b'(' => {
                 i += 1;
                 let mut pdepth = 1usize;
                 while i < len && pdepth > 0 {
@@ -1856,21 +1852,16 @@ pub(crate) fn sanitize_pdf_ref_comments(data: &mut [u8]) {
                         j += 1;
                     }
                     if data[j..].starts_with(b"stream") {
-                        let k = j + 6;
-                        if k < len && (data[k] == b'\n' || data[k] == b'\r') {
-                            // Jump past the stream body to `endstream`.
-                            i = if data[k] == b'\r' && k + 1 < len && data[k + 1] == b'\n' {
-                                k + 2
-                            } else {
-                                k + 1
-                            };
-                            while i + 9 <= len {
-                                if &data[i..i + 9] == b"endstream" {
-                                    i += 9;
-                                    break;
-                                }
-                                i += 1;
+                        // Jump past the stream body to `endstream`, whatever
+                        // follows the keyword: the body is binary, and none
+                        // of it may be read as dictionaries and comments.
+                        i = j + 6;
+                        while i + 9 <= len {
+                            if &data[i..i + 9] == b"endstream" {
+                                i += 9;
+                                break;
                             }
+                            i += 1;
                         }
                     }
                 }
@@ -1887,6 +1878,21 @@ pub(crate) fn sanitize_pdf_ref_comments(data: &mut [u8]) {
                 // Blank comment bytes up to (but not including) CR/LF.
                 while i < len && data[i] != b'\n' && data[i] != b'\r' {
                     data[i] = b' ';
+                    i += 1;
+                }
+            }
+            // Objects do not nest, so whatever was left open at `endobj` was
+            // never a dictionary or an array. Starting again from nothing
+            // keeps one misread object from deciding how the rest is read.
+            b'e' if data[i..].starts_with(b"endobj") => {
+                dict_depth = 0;
+                arr_depth = 0;
+                i += 6;
+            }
+            // A comment between objects is left as it is, and stepped over:
+            // a `<<` or a `[` inside one opens nothing.
+            b'%' => {
+                while i < len && data[i] != b'\n' && data[i] != b'\r' {
                     i += 1;
                 }
             }
