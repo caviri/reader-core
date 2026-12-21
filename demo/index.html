@@ -3294,7 +3294,7 @@
     const VAULT_META_STORE = "meta";
     const VAULT_FILES_STORE = "files";
     const MAX_VAULT_ITEMS = 8;
-    const MAX_VAULT_BYTES = IS_MOBILE_DEVICE ? 42 * 1024 * 1024 : 96 * 1024 * 1024;
+    const MAX_VAULT_BYTES = IS_MOBILE_DEVICE ? 120 * 1024 * 1024 : 250 * 1024 * 1024;
     const textCache = new Map(); // pageIdx -> Promise<Array<{text,x,y,w,h}>> | Array
 
     let vaultDbPromise = null;
@@ -3348,40 +3348,108 @@
       });
     }
 
-    async function savePdfToVault(id, title, sizeBytes, pageTotal, bufferCopy, sampleKey = null) {
+    async function listVaultByteKeys() {
+      const db = await openVaultDb();
+      if (!db) return new Set();
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(VAULT_FILES_STORE, "readonly");
+          const req = tx.objectStore(VAULT_FILES_STORE).getAllKeys();
+          req.onsuccess = () => resolve(new Set(Array.isArray(req.result) ? req.result : []));
+          req.onerror = () => resolve(new Set());
+        } catch {
+          resolve(new Set());
+        }
+      });
+    }
+
+    async function deleteVaultEntry(id) {
+      if (!id) return;
+      const db = await openVaultDb();
+      if (!db) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction([VAULT_META_STORE, VAULT_FILES_STORE], "readwrite");
+          tx.objectStore(VAULT_META_STORE).delete(id);
+          tx.objectStore(VAULT_FILES_STORE).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+
+    async function savePdfToVault(id, title, sizeBytes, pageTotal, payload, sampleKey = null, remoteUrl = null) {
       if (!id) return;
       try {
         const db = await openVaultDb();
         if (!db) return;
-        const existing = await new Promise((resolve) => {
-          try {
-            const tx = db.transaction(VAULT_META_STORE, "readonly");
-            const req = tx.objectStore(VAULT_META_STORE).get(id);
-            req.onsuccess = () => resolve(req.result || null);
-            req.onerror = () => resolve(null);
-          } catch {
-            resolve(null);
-          }
-        });
-        const meta = {
-          id,
-          title,
-          sizeBytes,
-          pageCount: pageTotal,
-          openedAt: Date.now(),
-          coverBlob: existing?.coverBlob || null,
-          hasBytes: Boolean(bufferCopy || existing?.hasBytes),
-          sampleKey: sampleKey || existing?.sampleKey || null,
-        };
-        const tx = db.transaction([VAULT_META_STORE, VAULT_FILES_STORE], "readwrite");
-        tx.objectStore(VAULT_META_STORE).put(meta);
-        if (bufferCopy) {
-          tx.objectStore(VAULT_FILES_STORE).put(bufferCopy, id);
+        const [existing, byteKeys] = await Promise.all([
+          new Promise((resolve) => {
+            try {
+              const tx = db.transaction(VAULT_META_STORE, "readonly");
+              const req = tx.objectStore(VAULT_META_STORE).get(id);
+              req.onsuccess = () => resolve(req.result || null);
+              req.onerror = () => resolve(null);
+            } catch {
+              resolve(null);
+            }
+          }),
+          listVaultByteKeys(),
+        ]);
+        const existingHasBytes = byteKeys.has(id);
+        const effSampleKey = sampleKey || existing?.sampleKey || null;
+        const effRemoteUrl = remoteUrl || existing?.remoteUrl || null;
+        // Never save an un-reopenable ghost card (no stored bytes, no sampleKey, no remoteUrl)
+        // which would only fail with "FILE NOT IN BYTE CACHE" when tapped!
+        if (!payload && !existingHasBytes && !effSampleKey && !effRemoteUrl) {
+          return;
         }
-        await new Promise((res) => {
-          tx.oncomplete = () => res();
-          tx.onerror = () => res();
-        });
+        const writeMetaAndBytes = async (withPayload) => {
+          const meta = {
+            id,
+            title,
+            sizeBytes,
+            pageCount: pageTotal,
+            openedAt: Date.now(),
+            coverBlob: existing?.coverBlob || null,
+            hasBytes: Boolean(withPayload || existingHasBytes),
+            sampleKey: effSampleKey,
+            remoteUrl: effRemoteUrl,
+          };
+          return new Promise((resolve) => {
+            try {
+              const tx = db.transaction([VAULT_META_STORE, VAULT_FILES_STORE], "readwrite");
+              tx.objectStore(VAULT_META_STORE).put(meta);
+              if (withPayload) {
+                tx.objectStore(VAULT_FILES_STORE).put(withPayload, id);
+              }
+              tx.oncomplete = () => resolve(true);
+              tx.onerror = () => resolve(false);
+              tx.onabort = () => resolve(false);
+            } catch {
+              resolve(false);
+            }
+          });
+        };
+
+        let ok = await writeMetaAndBytes(payload || null);
+        // If iOS/mobile IndexedDB quota rejected a large PDF, evict the oldest cached item once and retry
+        if (!ok && payload) {
+          const allNow = await listVaultEntries();
+          const oldest = allNow.reverse().find((it) => it.id !== id);
+          if (oldest) {
+            await deleteVaultEntry(oldest.id);
+            ok = await writeMetaAndBytes(payload);
+          }
+          // If still over quota and we can re-stream via sampleKey/remoteUrl, keep metadata only;
+          // otherwise skip saving a broken uncached entry.
+          if (!ok && (effSampleKey || effRemoteUrl)) {
+            await writeMetaAndBytes(null);
+          }
+        }
         // Prune oldest entries past MAX_VAULT_ITEMS so local storage stays bounded
         const all = await listVaultEntries();
         if (all.length > MAX_VAULT_ITEMS) {
@@ -3441,16 +3509,29 @@
     async function readVaultPdfBytes(id) {
       const db = await openVaultDb();
       if (!db) return null;
-      return new Promise((resolve) => {
+      const raw = await new Promise((resolve) => {
         try {
           const tx = db.transaction(VAULT_FILES_STORE, "readonly");
           const req = tx.objectStore(VAULT_FILES_STORE).get(id);
-          req.onsuccess = () => resolve(req.result instanceof ArrayBuffer ? req.result : null);
+          req.onsuccess = () => resolve(req.result || null);
           req.onerror = () => resolve(null);
         } catch {
           resolve(null);
         }
       });
+      if (!raw) return null;
+      if (raw instanceof ArrayBuffer) return raw;
+      if (raw instanceof Blob) {
+        try {
+          return await raw.arrayBuffer();
+        } catch {
+          return null;
+        }
+      }
+      if (ArrayBuffer.isView(raw)) {
+        return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+      }
+      return null;
     }
 
     async function purgeAllLocalCaches() {
@@ -3485,7 +3566,18 @@
     async function renderSecretVault() {
       if (vaultVersion) vaultVersion.textContent = `reader-core ${APP_VERSION}`;
       revokeVaultUrls();
-      const items = await listVaultEntries();
+      const [rawItems, cachedKeys] = await Promise.all([listVaultEntries(), listVaultByteKeys()]);
+      const items = [];
+      for (const it of rawItems) {
+        const hasStoredBytes = cachedKeys.has(it.id);
+        const canReopen = hasStoredBytes || Boolean((it.sampleKey && SAMPLES[it.sampleKey]) || it.remoteUrl);
+        if (canReopen) {
+          items.push({ ...it, hasBytes: hasStoredBytes });
+        } else {
+          // Silently prune stale ghost entries whose bytes were never cached or evicted by the browser
+          void deleteVaultEntry(it.id);
+        }
+      }
       const totalMb = items.reduce((sum, it) => sum + (it.hasBytes ? (it.sizeBytes || 0) : 0), 0) / 1048576;
       vaultMeta.textContent = items.length
         ? `${items.length} ${items.length === 1 ? "SHEET" : "SHEETS"} · ${totalMb.toFixed(1)} MB`
@@ -3548,16 +3640,21 @@
             const shortT = (item.title || "PDF").toUpperCase();
             showCinemaLoading(`OPENING ${shortT}…`, `OPENING ${shortT}…`, null);
             await new Promise((r) => requestAnimationFrame(r));
-            await openPdfBytes(buf, item.title || "Cached.pdf", item.sampleKey || null);
+            await openPdfBytes(buf, item.title || "Cached.pdf", item.sampleKey || null, null, item.remoteUrl || null);
           } else if (item.sampleKey && SAMPLES[item.sampleKey]) {
             closeSecretVault();
             await loadSample(item.sampleKey, null);
+          } else if (item.remoteUrl) {
+            closeSecretVault();
+            await loadRemotePdfUrl(item.remoteUrl);
           } else {
+            await deleteVaultEntry(item.id);
+            await renderSecretVault();
             showBayerFloatingHint("vault", {
               className: "desk-hint",
               position: "top-center",
               holdMs: 2200,
-              html: `<span>FILE NOT IN BYTE CACHE &middot; DROP PDF AGAIN TO OPEN</span>`,
+              html: `<span>CACHED BYTES EVICTED BY BROWSER &middot; RE-OPEN PDF</span>`,
             });
           }
         });
@@ -6370,7 +6467,7 @@
         });
     }
 
-    async function openPdfBytes(buffer, title, sampleKey = null) {
+    async function openPdfBytes(buffer, title, sampleKey = null, sourceBlob = null, remoteUrl = null) {
       if (activeBgStreamAbort) {
         activeBgStreamAbort.abort();
         activeBgStreamAbort = null;
@@ -6382,8 +6479,11 @@
       wasmHint.classList.remove("visible");
       docWhisper.textContent = "— OPENING...";
       const docBytes = buffer.byteLength;
-      // Preserve a background copy for the secret local vault before transferring `buffer` to WASM workers
-      const vaultCopy = docBytes <= MAX_VAULT_BYTES ? buffer.slice(0) : null;
+      // Prefer disk-backed File/Blob (0 extra RAM copy!) when caching in IndexedDB, else Blob copy if <= MAX_VAULT_BYTES
+      const vaultPayload =
+        docBytes <= MAX_VAULT_BYTES
+          ? (sourceBlob instanceof Blob ? sourceBlob : new Blob([buffer], { type: "application/pdf" }))
+          : null;
       const poolSize = computePoolSize(docBytes);
       ensurePoolSize(poolSize);
       for (const rec of workerPool) rec.ready = false;
@@ -6452,7 +6552,7 @@
           ? Math.min(IS_MOBILE_DEVICE ? 160 : 256, res.embeddedThumbEdge || 160)
           : (pageCount <= 120 ? 160 : 144);
         vaultCoverCapturedForDoc = -1;
-        void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultCopy, sampleKey);
+        void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultPayload, sampleKey, remoteUrl);
         pushLog(
           "OPEN",
           `${docName} (${pageCount}p, ${(docBytes / 1048576).toFixed(1)} MB) · ${workerPool.length} workers${docHasEmbeddedThumbs ? " · PDF /Thumb" : ""}`,
@@ -6505,7 +6605,7 @@
       // Yield 1 paint frame so the radial dithered veil + opaque spinner pill appear immediately before reading large files!
       await new Promise((r) => requestAnimationFrame(r));
       const buf = await file.arrayBuffer();
-      await openPdfBytes(buf, file.name);
+      await openPdfBytes(buf, file.name, null, file);
     }
 
     // Active cancellable transfer registry (click again to cancel; hover shows "Stop")
@@ -6785,7 +6885,7 @@
     async function hotSwapStreamedPdfToWasm(buffer, myDocGen, spec, sampleKey) {
       if (myDocGen !== docGen) return;
       const docBytes = buffer.byteLength;
-      const vaultCopy = docBytes <= MAX_VAULT_BYTES ? buffer.slice(0) : null;
+      const vaultPayload = docBytes <= MAX_VAULT_BYTES ? new Blob([buffer], { type: "application/pdf" }) : null;
       const poolSize = computePoolSize(docBytes);
       ensurePoolSize(poolSize);
       for (const rec of workerPool) rec.ready = false;
@@ -6819,7 +6919,7 @@
       activeRangePdf = null;
       cancelStreamPageFetches();
       updateBgStreamPill("", false, 100);
-      void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultCopy, sampleKey);
+      void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultPayload, sampleKey, spec?.url || null);
       pushLog("STREAM", `full WASM engine hot-swapped (${(docBytes / 1048576).toFixed(1)} MB · 350 DPI + OCR + 64x zoom)`);
       if (mode === "page") {
         renderSinglePage(true);
@@ -6935,6 +7035,9 @@
         docFingerprint = `${docName}:${info.fileSize}`;
         docOverviewEdge = 512;
         vaultCoverCapturedForDoc = -1;
+        if (sampleKey || url) {
+          void savePdfToVault(docFingerprint, docName, info.fileSize, pageCount, null, sampleKey, url);
+        }
 
         for (const item of decodedThumbs) {
           if (!item?.bitmap) continue;
@@ -7247,7 +7350,7 @@
       }
       try {
         const buf = await fetchPdfWithProgress(url, title, 0, null);
-        await openPdfBytes(buf, title, null);
+        await openPdfBytes(buf, title, null, null, url);
       } catch (err) {
         hideLoadingWheel();
         const msg = err instanceof Error ? err.message : String(err);
