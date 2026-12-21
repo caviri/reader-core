@@ -7137,6 +7137,72 @@ fn try_render_massive_flate_pipelined(
         return Ok(None);
     };
 
+    // Fast O(16 KiB) prefix pre-check before launching multi-threaded parallel
+    // inflate: if the start of stream 0 already uses an unmodelled operator or
+    // a non-axis-aligned/curved clip (`W n` / `W* n`), decline in < 0.1 ms
+    // instead of decompressing tens of megabytes only to bail at replay time.
+    {
+        let (first_raw, first_is_flate) = &raw_streams[0];
+        let mut prefix_buf = [0u8; 16 * 1024];
+        let filled = if *first_is_flate {
+            use std::io::Read;
+            let mut dec = flate2::read::ZlibDecoder::new(first_raw.as_ref());
+            let mut n_read = 0usize;
+            while n_read < prefix_buf.len() {
+                match dec.read(&mut prefix_buf[n_read..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n_read += n,
+                }
+            }
+            n_read
+        } else {
+            let n = first_raw.len().min(prefix_buf.len());
+            prefix_buf[..n].copy_from_slice(&first_raw[..n]);
+            n
+        };
+        if filled > 0 {
+            let probe_end = if filled == prefix_buf.len() {
+                find_safe_pdf_op_split(&prefix_buf[..filled]).unwrap_or(0)
+            } else {
+                filled
+            };
+            if probe_end > 0 {
+                let probe = parse_massive_chunk_parallel(
+                    &prefix_buf[..probe_end],
+                    base_transform,
+                    w_u16,
+                    h_u16,
+                );
+                if !probe.ok {
+                    return Ok(None);
+                }
+                let mut p_ctm = base_transform;
+                let mut p_stack: Vec<Affine> = Vec::new();
+                for draw in &probe.draws {
+                    match draw {
+                        ChunkDrawOp::SaveState => p_stack.push(p_ctm),
+                        ChunkDrawOp::RestoreState => {
+                            if let Some(prev) = p_stack.pop() {
+                                p_ctm = prev;
+                            }
+                        }
+                        ChunkDrawOp::ConcatMatrix(m) => p_ctm *= *m,
+                        ChunkDrawOp::ClipRect {
+                            op_start, op_len, ..
+                        } => {
+                            let ops = &probe.ops_arena
+                                [*op_start as usize..(*op_start + *op_len) as usize];
+                            if extract_axis_aligned_clip_rect(ops, p_ctm).is_none() {
+                                return Ok(None);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     let total_decompressed = AtomicU64::new(0);
     let budget_exceeded = AtomicBool::new(false);
     let any_bail = AtomicBool::new(false);
