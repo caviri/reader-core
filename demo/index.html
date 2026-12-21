@@ -1597,7 +1597,7 @@
 
     @keyframes gloveNudgeRight {
       0%, 100% { transform: translate(0px, 0px) rotate(0deg); }
-      50% { transform: translate(4px, -2px) rotate(8deg); }
+      50% { transform: translate(4px, -2px) rotate(11deg); }
     }
 
     @keyframes gloveNudgeLeft {
@@ -1606,7 +1606,7 @@
     }
 
     .archivist-glove[data-state="turn-right"] svg {
-      transform-origin: 20px 18px;
+      transform-origin: 24px 31px;
       animation: gloveNudgeRight 0.92s ease-in-out infinite;
     }
 
@@ -1697,8 +1697,8 @@
     }
 
     .archivist-glove[data-state="turn-right-press"] svg {
-      transform-origin: 18px 22px;
-      transform: translate(5px, -2px) scale(0.92) rotate(12deg);
+      transform-origin: 24px 31px;
+      transform: translate(5px, -2px) scale(0.92) rotate(14deg);
     }
 
     .archivist-glove[data-state="turn-left"] svg {
@@ -8491,22 +8491,29 @@
             <path fill="none" stroke-width="0.8" stroke-dasharray="1.5 1.4" d="M17.9 35.1 Q23.2 34.4 28.5 35.1" />
           </g>
 
-          <!-- Pose 5: Animated Right Page Turn — Relaxed Slightly-Turned Archivist Hand with Gently Angled Thumb Pointing Right -->
+          <!-- Pose 5: Animated Right Page Turn — Palmar Archivist Fist with Diagonal Thumb Hitchhiking Right -->
           <g class="glove-pose glove-pose-turn-right" stroke="#111110" stroke-linejoin="round" stroke-linecap="round">
-            <path fill="#F5F1E6" stroke-width="1.65"
-              d="M7.2 28.4 L6.4 20.6 C6.0 18.6 7.2 17.0 8.9 16.8 C10.1 16.7 11.2 17.3 11.8 18.2
-                 C11.8 16.4 13.0 15.0 14.7 14.9 C16.0 14.8 17.1 15.6 17.7 16.7
-                 L20.4 13.4 C22.8 10.6 25.8 8.4 28.6 7.8 C30.4 7.4 31.8 8.5 31.6 10.3
-                 C31.3 12.2 29.5 14.2 26.8 16.4 L23.0 19.6
-                 C23.5 21.0 23.2 22.8 22.2 24.4 C21.2 26.0 19.6 27.2 18.0 28.1
-                 L19.0 34.4 L6.8 34.8 L7.2 28.4 Z" />
-            <!-- Soft turned-palm finger folds + thumb crease + stitched cuff & dorsal ribs -->
-            <path fill="none" stroke-width="1.2" d="M11.8 18.2 C12.4 20.6 12.8 22.4 12.6 23.8 M17.7 16.7 C18.2 19.2 18.0 21.6 17.2 23.6" />
-            <path fill="none" stroke-width="1.1" d="M22.8 19.6 C20.6 20.4 18.9 21.6 17.6 23.3" />
-            <path fill="none" stroke-width="0.95" d="M25.6 10.4 C26.6 11.4 27.1 12.8 26.8 14.0" />
-            <path fill="none" stroke-width="1.2" d="M7.0 30.5 Q13.0 29.6 18.7 30.3" />
-            <path fill="none" stroke-width="0.85" stroke-dasharray="1.6 1.5" d="M6.9 32.5 Q13.0 31.7 18.9 32.3" />
-            <path fill="none" stroke-width="0.95" d="M10.4 24.8 L10.8 28.4 M13.4 24.6 L13.5 28.4 M16.1 25.0 L15.9 28.4" />
+            <!-- Main palm + diagonal wrist entering from bottom-right + thumb pointing up-right -->
+            <path fill="#F5F1E6" stroke-width="1.6"
+              d="M23.2 38.4 L18.2 33.4 C13.2 30.8 9.2 28.0 6.8 25.0
+                 C6.0 21.8 7.8 15.6 13.8 11.4 C17.6 11.2 20.6 12.8 22.4 15.0
+                 L25.0 9.4 C26.4 6.4 28.8 4.2 31.2 3.3 C32.8 2.8 34.0 4.0 33.4 5.6
+                 C32.4 8.0 30.5 10.6 29.8 13.6 L29.2 17.8 C28.8 21.4 28.0 24.8 27.2 27.6
+                 L32.4 33.6 L23.2 38.4 Z" />
+            <!-- 4 curled fingers stacked diagonally (pinky -> ring -> middle -> index) tucked into the palm -->
+            <path fill="#F5F1E6" stroke-width="1.5"
+              d="M15.6 23.0 C14.6 24.4 12.6 25.6 10.4 25.2 L5.0 23.8 C3.4 23.3 2.8 21.8 3.6 20.5 C4.4 19.2 6.0 18.8 7.6 19.4 L14.4 21.6" />
+            <path fill="#F5F1E6" stroke-width="1.5"
+              d="M17.8 19.6 C16.8 21.2 14.8 22.2 12.6 21.6 L6.2 19.4 C4.6 18.8 4.0 17.1 5.0 15.7 C5.9 14.4 7.6 14.1 9.2 14.9 L16.4 18.0" />
+            <path fill="#F5F1E6" stroke-width="1.5"
+              d="M20.2 16.4 C19.2 18.0 17.2 18.8 15.0 18.0 L8.4 15.0 C6.8 14.2 6.4 12.4 7.4 11.1 C8.4 9.8 10.2 9.7 11.8 10.6 L18.8 14.4" />
+            <path fill="#F5F1E6" stroke-width="1.5"
+              d="M22.2 14.4 C21.2 15.8 19.4 16.2 17.4 15.1 L11.4 11.6 C9.9 10.7 9.6 9.0 10.8 7.9 C12.0 6.8 13.9 7.0 15.4 8.1 L21.4 12.4 C22.3 13.0 22.6 13.8 22.2 14.4 Z" />
+            <!-- Palm thenar crease + thumb joint line + diagonal stitched cotton cuff -->
+            <path fill="none" stroke-width="1.15" d="M22.2 15.4 C19.4 19.2 18.6 23.8 20.2 27.6" />
+            <path fill="none" stroke-width="0.95" d="M26.8 10.4 Q28.6 11.2 29.8 10.6" />
+            <path fill="none" stroke-width="1.2" d="M20.0 34.8 Q24.8 32.6 29.2 29.4" />
+            <path fill="none" stroke-width="0.85" stroke-dasharray="1.6 1.5" d="M21.4 36.5 Q26.2 34.2 30.6 31.0" />
           </g>
 
           <!-- Pose 6: Animated Left Page Turn — Classic Manicule Glove with INDEX Finger Pointing Left -->
@@ -8554,8 +8561,8 @@
         press: { x: 13, y: 4 },
         grab: { x: 16, y: 14 },
         lens: { x: 14, y: 13 },
-        "turn-right": { x: 29, y: 10 },
-        "turn-right-press": { x: 29, y: 10 },
+        "turn-right": { x: 31, y: 5 },
+        "turn-right-press": { x: 31, y: 5 },
         "turn-left": { x: 4, y: 15 },
         "turn-left-press": { x: 4, y: 15 },
         pinch: { x: 6, y: 15 },
