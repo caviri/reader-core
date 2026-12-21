@@ -55,7 +55,7 @@ use hayro::vello_cpu::peniko::{
     Fill as VelloFill, ImageQuality, ImageSampler, Mix as PenikoMix,
 };
 use hayro::vello_cpu::{
-    Image as VelloImage, ImageSource, PaintType, Pixmap, RenderContext, RenderMode,
+    Image as VelloImage, ImageSource, PaintType, Pixmap, RenderMode,
     RenderSettings as VelloSettings,
 };
 use hayro::RenderSettings;
@@ -87,6 +87,7 @@ where
 use crate::error::{ReaderError, Result};
 use crate::ps_vm::CompiledPsFn;
 use crate::raster::Raster;
+use crate::settled::SettledContext;
 
 /// Threshold (segments in a single filled path) above which we switch to the
 /// parallel strip-based analytical area-coverage rasteriser.
@@ -132,7 +133,7 @@ pub struct FastPersistentState {
     form_raster_cache: HashMap<FormCacheKey, FormCacheEntry>,
     safe_res_ptrs: HashSet<usize>,
     safe_xobj_ptrs: HashSet<usize>,
-    reusable_ctx: Option<(u16, u16, RenderContext, hayro::vello_cpu::Resources)>,
+    reusable_ctx: Option<(u16, u16, SettledContext, hayro::vello_cpu::Resources)>,
     /// Resource dictionaries already inspected by
     /// [`resources_need_general_renderer`], and what it found.
     general_res: HashMap<usize, bool>,
@@ -476,7 +477,7 @@ impl FastPdf {
                             vsettings.num_threads = avail.saturating_sub(1).clamp(1, 12) as u16;
                         }
                         (
-                            RenderContext::new_with(w_u16, h_u16, vsettings),
+                            SettledContext::new(w_u16, h_u16, vsettings),
                             hayro::vello_cpu::Resources::new(),
                         )
                     }
@@ -1105,7 +1106,7 @@ fn interpret_page_with_form_cache<'a, 'c>(
                                                     vsettings.num_threads = 0;
                                                     let empty_deep = HashMap::new();
                                                     let mut sub_dev = DeepPatternDevice {
-                                                        ctx: RenderContext::new_with(
+                                                        ctx: SettledContext::new(
                                                             bw as u16,
                                                             bh as u16,
                                                             vsettings,
@@ -2800,7 +2801,7 @@ fn to_peniko_blend(bm: BlendMode) -> PenikoBlendMode {
 /// tiling patterns with `f64` 4×4 supersampled LOD strictly inside each
 /// painted path's geometry and active clip region.
 struct DeepPatternDevice<'d> {
-    ctx: RenderContext,
+    ctx: SettledContext,
     width: u32,
     height: u32,
     base_transform: Affine,
@@ -2818,7 +2819,7 @@ impl<'d> DeepPatternDevice<'d> {
         base_transform: Affine,
         deep_patterns: &'d HashMap<u128, DeepTilingEntry>,
     ) -> Self {
-        let mut ctx = RenderContext::new_with(width, height, VelloSettings::default());
+        let mut ctx = SettledContext::new(width, height, VelloSettings::default());
         ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 255, 255, 255)));
         ctx.fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
         Self {
@@ -2835,7 +2836,7 @@ impl<'d> DeepPatternDevice<'d> {
     }
 
     fn from_reusable(
-        mut ctx: RenderContext,
+        mut ctx: SettledContext,
         width: u16,
         height: u16,
         base_transform: Affine,
@@ -2862,7 +2863,7 @@ impl<'d> DeepPatternDevice<'d> {
         mut res: hayro::vello_cpu::Resources,
         render: bool,
     ) -> (
-        RenderContext,
+        SettledContext,
         HashMap<u128, Rc<BezPath>>,
         hayro::vello_cpu::Resources,
         Option<Raster>,
@@ -3009,7 +3010,7 @@ impl<'d> DeepPatternDevice<'d> {
                         let cell_xform = Affine::scale_non_uniform(xs, ys)
                             * Affine::translate((-t.bbox.x0, -t.bbox.y0));
                         let mut sub = DeepPatternDevice {
-                            ctx: RenderContext::new_with(pw, ph, VelloSettings::default()),
+                            ctx: SettledContext::new(pw, ph, VelloSettings::default()),
                             width: pw as u32,
                             height: ph as u32,
                             base_transform: cell_xform,

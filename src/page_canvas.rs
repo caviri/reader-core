@@ -34,6 +34,7 @@ use rayon::prelude::*;
 
 use crate::crowded_fill;
 use crate::raster::Raster;
+use crate::settled::SettledContext;
 
 /// A mark whose box, stroke included, fits in this many pixels each way is
 /// composited by area. At that size it touches at most four pixels.
@@ -188,7 +189,7 @@ pub(crate) struct PageCanvas {
     width: u32,
     height: u32,
     /// What `vello_cpu` has been handed since it was last laid down.
-    ctx: RenderContext,
+    ctx: SettledContext,
     resources: hayro::vello_cpu::Resources,
     pending: bool,
     /// Whether what `vello_cpu` holds begins with the blank page. It does
@@ -208,7 +209,7 @@ pub(crate) struct PageCanvas {
 impl PageCanvas {
     pub(crate) fn new(width: u16, height: u16) -> Self {
         let pixels = usize::from(width) * usize::from(height);
-        let mut ctx = RenderContext::new_with(width, height, VelloSettings::default());
+        let mut ctx = SettledContext::new(width, height, VelloSettings::default());
         ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 255, 255, 255)));
         ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
         Self {
@@ -582,7 +583,7 @@ impl PageCanvas {
         // Rasterise what the clips leave of a full page.
         self.clip_masks += 1;
         let (w, h) = (self.width as u16, self.height as u16);
-        let mut ctx = RenderContext::new_with(w, h, VelloSettings::default());
+        let mut ctx = SettledContext::new(w, h, VelloSettings::default());
         ctx.set_transform(Affine::IDENTITY);
         for clip in &self.clips {
             ctx.set_fill_rule(clip.rule);

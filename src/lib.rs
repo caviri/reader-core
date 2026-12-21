@@ -28,6 +28,7 @@ pub mod pdf_stream;
 pub mod pdf_thumb;
 pub mod ps_vm;
 pub mod raster;
+mod settled;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
