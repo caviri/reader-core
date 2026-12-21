@@ -522,6 +522,28 @@ fn an_image_drawn_smaller_than_it_is_matches_hayro() {
     );
 }
 
+/// Pages commonly share one resource dictionary. What it lists and this page
+/// never names is another page's business.
+#[test]
+fn a_mask_the_page_never_uses_does_not_take_it_off_the_device() {
+    let pdf = one_page(
+        SQUARE,
+        "<< /ExtGState << /GS 5 0 R >> >>",
+        "0 0 1 rg 0 0 200 200 re f",
+        vec![
+            b"<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >>".to_vec(),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200] \
+                 /Group << /S /Transparency /CS /DeviceGray >>",
+                b"0.5 g 0 0 200 200 re f",
+            ),
+        ],
+    );
+    let drawn = draw(&pdf, 600);
+    assert_eq!(drawn.path, Some(RenderPath::Device));
+    assert_near(drawn.at((100.0, 100.0), SQUARE), BLUE, "the unmasked fill");
+}
+
 #[test]
 fn a_page_with_a_soft_mask_is_not_started_on_the_device() {
     let pdf = one_page(

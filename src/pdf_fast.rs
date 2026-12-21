@@ -553,42 +553,70 @@ impl FastPdf {
     }
 }
 
-/// Whether a page's resources name something the session device does not
-/// draw: a soft mask, a blend mode other than Normal, or a shading.
+/// Whether a page uses something the session device does not draw: a soft
+/// mask, a blend mode other than Normal, or a shading.
 ///
-/// It reads dictionaries and never a content stream, so it is cheap enough to
-/// ask of every page, and it errs towards `hayro::render`: a resource that is
-/// listed and never used sends an ordinary page there, which costs that page
-/// the session's caches and nothing else.
+/// It reads dictionaries, and the names in the page's content, and never
+/// interprets anything, so it is cheap enough to ask of every page. Only the
+/// resources the page's own content names are looked at: the pages of a
+/// document commonly share one resource dictionary, and a mask that page 40
+/// uses is no reason to take page 1 away from the device. Below the page, in
+/// forms and patterns, everything listed counts, which errs towards
+/// `hayro::render` and costs such a page the session's caches and nothing else.
 fn page_needs_general_renderer(page: &Page<'_>, seen: &mut HashMap<usize, bool>) -> bool {
     let Some(res) = page.raw().get::<Dict<'_>>(keys::RESOURCES) else {
         return false;
     };
-    let ptr = res.data().as_ptr() as usize;
-    if let Some(&known) = seen.get(&ptr) {
-        return known;
-    }
+    // `None` when a name is written with a `#` escape, or there is no stream
+    // to read: then every resource counts, and the answer is the dictionary's.
+    let used = page.page_stream().and_then(collect_stream_names);
     let mut visited = HashSet::new();
-    let needs = resources_need_general_renderer(&res, 0, &mut visited);
-    seen.insert(ptr, needs);
-    needs
+    resources_need_general_renderer(&res, used.as_ref(), 0, &mut visited, seen)
 }
 
 fn resources_need_general_renderer(
     res: &Dict<'_>,
+    used: Option<&HashSet<&[u8]>>,
     depth: usize,
     visited: &mut HashSet<usize>,
+    seen: &mut HashMap<usize, bool>,
 ) -> bool {
-    if depth > 8 || !visited.insert(res.data().as_ptr() as usize) {
+    let ptr = res.data().as_ptr() as usize;
+    // An answer for the whole dictionary holds for any page; one for the
+    // names a page uses holds for that page.
+    if used.is_none() {
+        if let Some(&known) = seen.get(&ptr) {
+            return known;
+        }
+    }
+    if depth > 8 || !visited.insert(ptr) {
         return false;
     }
+    let needs = dictionary_needs_general_renderer(res, used, depth, visited, seen);
+    if used.is_none() {
+        seen.insert(ptr, needs);
+    }
+    needs
+}
+
+fn dictionary_needs_general_renderer(
+    res: &Dict<'_>,
+    used: Option<&HashSet<&[u8]>>,
+    depth: usize,
+    visited: &mut HashSet<usize>,
+    seen: &mut HashMap<usize, bool>,
+) -> bool {
+    let wanted = |key: &[u8]| used.is_none_or(|names| names.contains(key));
     if let Some(shadings) = res.get::<Dict<'_>>(keys::SHADING) {
-        if shadings.keys().next().is_some() {
+        if shadings.keys().any(|key| wanted(key.as_ref())) {
             return true;
         }
     }
     if let Some(states) = res.get::<Dict<'_>>(b"ExtGState") {
         for key in states.keys() {
+            if !wanted(key.as_ref()) {
+                continue;
+            }
             let Some(state) = states.get::<Dict<'_>>(key.as_ref()) else {
                 continue;
             };
@@ -605,12 +633,15 @@ fn resources_need_general_renderer(
     }
     if let Some(patterns) = res.get::<Dict<'_>>(keys::PATTERN) {
         for key in patterns.keys() {
+            if !wanted(key.as_ref()) {
+                continue;
+            }
             match patterns.get::<Object<'_>>(key.as_ref()) {
                 // A shading pattern is a plain dictionary; a tiling one is a stream.
                 Some(Object::Dict(_)) => return true,
                 Some(Object::Stream(s)) => {
                     if let Some(child) = s.dict().get::<Dict<'_>>(keys::RESOURCES) {
-                        if resources_need_general_renderer(&child, depth + 1, visited) {
+                        if resources_need_general_renderer(&child, None, depth + 1, visited, seen) {
                             return true;
                         }
                     }
@@ -621,11 +652,14 @@ fn resources_need_general_renderer(
     }
     if let Some(xobjects) = res.get::<Dict<'_>>(keys::XOBJECT) {
         for key in xobjects.keys() {
+            if !wanted(key.as_ref()) {
+                continue;
+            }
             let Some(Object::Stream(s)) = xobjects.get::<Object<'_>>(key.as_ref()) else {
                 continue;
             };
             if let Some(child) = s.dict().get::<Dict<'_>>(keys::RESOURCES) {
-                if resources_need_general_renderer(&child, depth + 1, visited) {
+                if resources_need_general_renderer(&child, None, depth + 1, visited, seen) {
                     return true;
                 }
             }
