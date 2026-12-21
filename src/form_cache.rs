@@ -4,8 +4,11 @@
 //! thousands to millions of repeated vector/shaded motifs with transparency
 //! groups, blend modes, and soft masks) explode single-pass painters.
 //!
-//! This module implements a 100% general-purpose, ISO 32000-1 compliant
-//! bottom-up Form XObject texture cache:
+//! This module is a bottom-up Form XObject texture cache for one shape of
+//! page: forms that do nothing but place other forms, down to leaves made of
+//! paths, device colours and shadings. A form holding anything else — text,
+//! an image, a pattern, paint of its own beside its children — is not left
+//! out of the texture: baking is abandoned and the page handed back.
 //! 1. **Leaf Form XObjects** (paths, clips, fills, strokes, Type 1 PS shadings)
 //!    are rasterised once at a quantised resolution into premultiplied RGBA.
 //! 2. **Interior Form XObjects** compose their children in parallel with
@@ -14,7 +17,13 @@
 //!    and quantised resolution.
 //! 3. **Page assembly** blits baked heavy Form XObjects onto the page canvas
 //!    in exact paint order while rendering non-heavy content (such as page text
-//!    and labels) through `hayro_interpret` with full font fidelity.
+//!    and labels) through `hayro_interpret` with full font fidelity, laid over
+//!    the finished canvas — so only when all of it comes after the last baked
+//!    form.
+//!
+//! A texture is resampled once for every level of form above it. Detail finer
+//! than a pixel survives that as its tone; detail a reader could see does not
+//! come through as sharp as it was drawn.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -33,7 +42,7 @@ use hayro::hayro_syntax::object::{Array, Dict, Name, Object, Rect as PdfRect, St
 use hayro::hayro_syntax::page::{Page, Resources};
 use hayro::hayro_syntax::xref::XRef;
 use hayro::vello_cpu::color::AlphaColor;
-use hayro::vello_cpu::kurbo::{Affine, BezPath, Point, Rect, Shape, Stroke};
+use hayro::vello_cpu::kurbo::{Affine, BezPath, Cap, Join, Point, Rect, Shape, Stroke};
 use hayro::vello_cpu::peniko::Fill as VelloFill;
 use hayro::vello_cpu::{PaintType, Pixmap, RenderContext, RenderSettings as VelloSettings};
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,8 +50,8 @@ use rayon::prelude::*;
 
 use crate::error::Result;
 use crate::pdf_fast::{
-    affine_from_pdf_array, count_form_nodes, max_scale_factor, parse_ps_shading,
-    render_shadings_into,
+    affine_from_pdf_array, cmyk_to_rgb, count_form_nodes, device_components_to_rgb,
+    is_device_color_space, max_scale_factor, parse_ps_shading, render_shadings_into,
 };
 use crate::raster::Raster;
 
@@ -78,8 +87,10 @@ enum PdfBlendMode {
 }
 
 impl PdfBlendMode {
-    fn from_name(name: &[u8]) -> Self {
-        match name {
+    /// `None` for a name that is not a blend mode this compositor has.
+    fn from_name(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"Normal" | b"Compatible" => Self::Normal,
             b"Multiply" => Self::Multiply,
             b"Screen" => Self::Screen,
             b"Overlay" => Self::Overlay,
@@ -95,8 +106,8 @@ impl PdfBlendMode {
             b"Saturation" => Self::Saturation,
             b"Color" => Self::Color,
             b"Luminosity" => Self::Luminosity,
-            _ => Self::Normal,
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -114,6 +125,18 @@ struct ActiveSMask {
     bc: [f32; 3],
     /// Transform mapping destination texture pixels -> SMask form bbox coordinates.
     inv_ctm: Affine,
+}
+
+/// Baked textures, and whether baking them met something it does not draw.
+///
+/// The interpreters below read a form as paths, device colours, shadings
+/// and child forms. Anything else they would leave out of the texture, so
+/// they say so here, and the page is handed back whole rather than drawn
+/// without it.
+#[derive(Default)]
+struct BakeCache {
+    textures: HashMap<(u64, u32, u32), Arc<BakedTex>>,
+    declined: bool,
 }
 
 /// Premultiplied RGBA texture baked from a Form XObject's `/BBox`.
@@ -232,6 +255,8 @@ pub(crate) fn try_render_form_dag(
             }
             TypedInstruction::ShowText(_)
             | TypedInstruction::ShowTexts(_)
+            | TypedInstruction::NextLineAndShowText(_)
+            | TypedInstruction::ShowTextWithParameters(_)
             | TypedInstruction::FillPathNonZero(_)
             | TypedInstruction::FillPathNonZeroCompatibility(_)
             | TypedInstruction::FillPathEvenOdd(_)
@@ -272,22 +297,54 @@ pub(crate) fn try_render_form_dag(
     let w = width as usize;
     let h = height as usize;
     let mut canvas = vec![[1.0f32, 1.0, 1.0, 1.0]; w * h];
-    let mut tex_cache: HashMap<(u64, u32, u32), Arc<BakedTex>> = HashMap::new();
+    let mut tex_cache = BakeCache::default();
 
     let mut state = CompGState {
         ctm: base_transform,
         ..CompGState::default()
     };
     let mut gstack: Vec<CompGState> = Vec::new();
+    // What the page's own stream sets up around a baked form. A texture is
+    // blitted whole and unclipped, and the page's other content is laid over
+    // the finished canvas, so both a clip in force and anything painted
+    // *before* a baked form put the page beyond this compositor.
+    let mut clipped = false;
+    let mut clip_stack: Vec<bool> = Vec::new();
+    let mut painted_before = false;
 
     let mut piter = TypedIter::new(page_stream);
     while let Some(inst) = piter.next() {
         match inst {
-            TypedInstruction::SaveState(_) => gstack.push(state.clone()),
+            TypedInstruction::SaveState(_) => {
+                gstack.push(state.clone());
+                clip_stack.push(clipped);
+            }
             TypedInstruction::RestoreState(_) => {
                 if let Some(prev) = gstack.pop() {
                     state = prev;
                 }
+                if let Some(prev) = clip_stack.pop() {
+                    clipped = prev;
+                }
+            }
+            TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
+                clipped = true;
+            }
+            TypedInstruction::ShowText(_)
+            | TypedInstruction::ShowTexts(_)
+            | TypedInstruction::NextLineAndShowText(_)
+            | TypedInstruction::ShowTextWithParameters(_)
+            | TypedInstruction::FillPathNonZero(_)
+            | TypedInstruction::FillPathNonZeroCompatibility(_)
+            | TypedInstruction::FillPathEvenOdd(_)
+            | TypedInstruction::StrokePath(_)
+            | TypedInstruction::CloseAndStrokePath(_)
+            | TypedInstruction::FillAndStrokeNonZero(_)
+            | TypedInstruction::FillAndStrokeEvenOdd(_)
+            | TypedInstruction::CloseFillAndStrokeNonZero(_)
+            | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
+            | TypedInstruction::InlineImage(_) => {
+                painted_before = true;
             }
             TypedInstruction::Transform(t) => {
                 state.ctm *= Affine::new([
@@ -311,7 +368,9 @@ pub(crate) fn try_render_form_dag(
                 );
             }
             TypedInstruction::Shading(sh) => {
-                if let Ok(Some(parsed)) = parse_ps_shading(page.resources(), &sh.0, state.ctm) {
+                let parsed = parse_ps_shading(page.resources(), &sh.0, state.ctm);
+                tex_cache.declined |= clipped || !matches!(parsed, Ok(Some(_)));
+                if let Ok(Some(parsed)) = parsed {
                     let mut sh_rgba = vec![0u8; w * h * 4];
                     render_shadings_into(&[parsed], width, height, &mut sh_rgba);
                     for (dst, src) in canvas.iter_mut().zip(sh_rgba.chunks_exact(4)) {
@@ -332,11 +391,13 @@ pub(crate) fn try_render_form_dag(
             TypedInstruction::XObject(x) => {
                 if !heavy_names.contains(x.0.as_ref()) {
                     has_non_heavy_draw = true;
+                    painted_before = true;
                     continue;
                 }
                 let Some(xstream) = page.resources().get_x_object(&x.0) else {
                     continue;
                 };
+                tex_cache.declined |= clipped || painted_before;
                 if let Some(baked) = bake_form_for_ctm(
                     &xstream,
                     page.resources(),
@@ -392,12 +453,17 @@ pub(crate) fn try_render_form_dag(
             &mut ctx,
             &mut device,
         );
+        tex_cache.declined |= device.undrawn;
         let overlay = device.finish_premul();
         for (dst, src) in canvas.iter_mut().zip(overlay.iter()) {
             if src[3] > 1e-5 {
                 *dst = composite_premul(*dst, *src, PdfBlendMode::Normal);
             }
         }
+    }
+
+    if tex_cache.declined {
+        return Ok(None);
     }
 
     // Convert premultiplied floats over opaque white to final u8 RGBA.
@@ -472,7 +538,7 @@ fn bake_form_for_ctm<'a>(
     ctm: Affine,
     dst_w: u32,
     dst_h: u32,
-    cache: &mut HashMap<(u64, u32, u32), Arc<BakedTex>>,
+    cache: &mut BakeCache,
     depth: usize,
 ) -> Option<Arc<BakedTex>> {
     if depth > 32 {
@@ -534,7 +600,7 @@ fn bake_form_at_size<'a>(
     bbox: Rect,
     tw: u32,
     th: u32,
-    cache: &mut HashMap<(u64, u32, u32), Arc<BakedTex>>,
+    cache: &mut BakeCache,
     depth: usize,
 ) -> Option<Arc<BakedTex>> {
     if depth > 32 {
@@ -547,9 +613,20 @@ fn bake_form_at_size<'a>(
         .map(|d| Resources::from_parent(d, parent_res.clone()))
         .unwrap_or_else(|| parent_res.clone());
 
-    let hash = fnv1a_hash(&decoded, bbox);
-    if let Some(hit) = cache.get(&(hash, tw, th)) {
+    // The same bytes under other resources are another picture, so the form
+    // itself is part of the key, not only what its stream says.
+    let hash = fnv1a_hash(&decoded, bbox) ^ (dict.data().as_ptr() as u64).rotate_left(17);
+    if let Some(hit) = cache.textures.get(&(hash, tw, th)) {
         return Some(Arc::clone(hit));
+    }
+    // A knockout group composites each element against the group's backdrop
+    // rather than against the ones before it.
+    if dict
+        .get::<Dict<'_>>(b"Group")
+        .and_then(|g| g.get::<bool>(b"K"))
+        .unwrap_or(false)
+    {
+        cache.declined = true;
     }
 
     // Detect whether this Form invokes any child Form XObjects.
@@ -571,7 +648,7 @@ fn bake_form_at_size<'a>(
     let premul = if has_child_forms {
         bake_interior_form(&decoded, &child_res, bbox, tw, th, cache, depth)
     } else {
-        bake_leaf_form(&decoded, &child_res, bbox, tw, th)
+        bake_leaf_form(&decoded, &child_res, bbox, tw, th, &mut cache.declined)
     };
 
     let tex = Arc::new(BakedTex {
@@ -580,8 +657,28 @@ fn bake_form_at_size<'a>(
         bbox,
         premul,
     });
-    cache.insert((hash, tw, th), Arc::clone(&tex));
+    cache.textures.insert((hash, tw, th), Arc::clone(&tex));
     Some(tex)
+}
+
+fn is_form(stream: &Stream<'_>) -> bool {
+    stream.dict().get::<Name<'_>>(keys::SUBTYPE).as_deref() == Some(b"Form")
+}
+
+/// Operators that paint nothing and change nothing a texture shows.
+fn is_inert(inst: &TypedInstruction<'_, '_>) -> bool {
+    matches!(
+        inst,
+        TypedInstruction::RenderingIntent(_)
+            | TypedInstruction::FlatnessTolerance(_)
+            | TypedInstruction::BeginCompatibility(_)
+            | TypedInstruction::EndCompatibility(_)
+            | TypedInstruction::MarkedContentPoint(_)
+            | TypedInstruction::MarkedContentPointWithProperties(_)
+            | TypedInstruction::BeginMarkedContent(_)
+            | TypedInstruction::BeginMarkedContentWithProperties(_)
+            | TypedInstruction::EndMarkedContent(_)
+    )
 }
 
 fn form_bbox_to_tex_affine(bbox: Rect, tw: u32, th: u32) -> Affine {
@@ -596,7 +693,7 @@ fn bake_interior_form<'a>(
     bbox: Rect,
     tw: u32,
     th: u32,
-    cache: &mut HashMap<(u64, u32, u32), Arc<BakedTex>>,
+    cache: &mut BakeCache,
     depth: usize,
 ) -> Vec<[f32; 4]> {
     let mut canvas = vec![[0.0f32; 4]; (tw as usize) * (th as usize)];
@@ -633,6 +730,10 @@ fn bake_interior_form<'a>(
                 let Some(xstream) = res.get_x_object(&x.0) else {
                     continue;
                 };
+                if !is_form(&xstream) {
+                    cache.declined = true;
+                    continue;
+                }
                 if let Some(child_tex) =
                     bake_form_for_ctm(&xstream, res, state.ctm, tw, th, cache, depth + 1)
                 {
@@ -654,7 +755,10 @@ fn bake_interior_form<'a>(
                     );
                 }
             }
-            _ => {}
+            // Anything else an interior form holds — paths, clips, text,
+            // colours and line state its children would inherit — is not
+            // in the texture.
+            other => cache.declined |= !is_inert(&other),
         }
     }
 
@@ -667,7 +771,7 @@ fn apply_ext_gstate<'a>(
     state: &mut CompGState,
     dst_w: u32,
     dst_h: u32,
-    cache: &mut HashMap<(u64, u32, u32), Arc<BakedTex>>,
+    cache: &mut BakeCache,
     depth: usize,
 ) {
     let Some(dict) = res.get_ext_g_state(name) else {
@@ -676,12 +780,25 @@ fn apply_ext_gstate<'a>(
     if let Some(ca) = dict.get::<f32>(b"ca") {
         state.fill_alpha = ca.clamp(0.0, 1.0);
     }
-    if let Some(bm) = dict.get::<Name<'_>>(b"BM") {
-        state.blend_mode = PdfBlendMode::from_name(bm.as_ref());
-    } else if let Some(arr) = dict.get::<Array<'_>>(b"BM") {
-        if let Some(first) = arr.iter::<Name<'_>>().next() {
-            state.blend_mode = PdfBlendMode::from_name(first.as_ref());
+    let blend_name = dict
+        .get::<Name<'_>>(b"BM")
+        .map(|n| n.as_ref().to_vec())
+        .or_else(|| {
+            let first = dict.get::<Array<'_>>(b"BM")?.iter::<Name<'_>>().next()?;
+            Some(first.as_ref().to_vec())
+        });
+    if let Some(name) = blend_name {
+        match PdfBlendMode::from_name(&name) {
+            Some(mode) => state.blend_mode = mode,
+            None => cache.declined = true,
         }
+    }
+    // A transfer function reshapes the mask; none is applied here.
+    if dict
+        .get::<Dict<'_>>(b"SMask")
+        .is_some_and(|m| !matches!(m.get::<Object<'_>>(b"TR"), None | Some(Object::Name(_))))
+    {
+        cache.declined = true;
     }
     if let Some(smask_name) = dict.get::<Name<'_>>(b"SMask") {
         if smask_name.as_ref() == b"None" {
@@ -730,6 +847,7 @@ fn bake_leaf_form<'a>(
     bbox: Rect,
     tw: u32,
     th: u32,
+    declined: &mut bool,
 ) -> Vec<[f32; 4]> {
     let w = tw as usize;
     let h = th as usize;
@@ -747,8 +865,15 @@ fn bake_leaf_form<'a>(
         fill_alpha: f32,
         stroke_alpha: f32,
         line_width: f64,
+        cap: Cap,
+        join: Join,
+        miter_limit: f64,
+        dashes: Vec<f64>,
+        dash_offset: f64,
         clips: Vec<(BezPath, VelloFill)>,
     }
+    // The stroke parameters a content stream starts with (ISO 32000-1
+    // table 52), which are not the ones `kurbo` starts with.
     let mut st = LeafState {
         ctm: base,
         fill_rgb: [0.0, 0.0, 0.0],
@@ -756,6 +881,11 @@ fn bake_leaf_form<'a>(
         fill_alpha: 1.0,
         stroke_alpha: 1.0,
         line_width: 1.0,
+        cap: Cap::Butt,
+        join: Join::Miter,
+        miter_limit: 10.0,
+        dashes: Vec::new(),
+        dash_offset: 0.0,
         clips: Vec::new(),
     };
     let mut gstack: Vec<LeafState> = Vec::new();
@@ -784,15 +914,65 @@ fn bake_leaf_form<'a>(
                 ]);
             }
             TypedInstruction::LineWidth(lw) => st.line_width = lw.0.as_f64(),
+            TypedInstruction::LineCap(c) => {
+                st.cap = match c.0.as_f64() as i32 {
+                    1 => Cap::Round,
+                    2 => Cap::Square,
+                    _ => Cap::Butt,
+                };
+            }
+            TypedInstruction::LineJoin(j) => {
+                st.join = match j.0.as_f64() as i32 {
+                    1 => Join::Round,
+                    2 => Join::Bevel,
+                    _ => Join::Miter,
+                };
+            }
+            TypedInstruction::MiterLimit(m) => st.miter_limit = m.0.as_f64(),
+            TypedInstruction::DashPattern(d) => {
+                st.dashes = d.0.iter::<f64>().collect();
+                st.dash_offset = d.1.as_f64();
+            }
             TypedInstruction::SetGraphicsState(gs) => {
-                if let Some(dict) = res.get_ext_g_state(&gs.0) {
-                    if let Some(ca) = dict.get::<f32>(b"ca") {
-                        st.fill_alpha = ca.clamp(0.0, 1.0);
-                    }
-                    if let Some(ca_s) = dict.get::<f32>(b"CA") {
-                        st.stroke_alpha = ca_s.clamp(0.0, 1.0);
-                    }
+                let Some(dict) = res.get_ext_g_state(&gs.0) else {
+                    *declined = true;
+                    continue;
+                };
+                // Constant alpha is drawn. Inside a leaf, a mask or a blend
+                // mode is not.
+                let masked = !matches!(
+                    dict.get::<Object<'_>>(b"SMask"),
+                    None | Some(Object::Name(_))
+                );
+                let blended = match dict.get::<Object<'_>>(b"BM") {
+                    None => false,
+                    Some(Object::Name(n)) => !matches!(n.as_ref(), b"Normal" | b"Compatible"),
+                    Some(_) => true,
+                };
+                *declined |= masked || blended;
+                if let Some(ca) = dict.get::<f32>(b"ca") {
+                    st.fill_alpha = ca.clamp(0.0, 1.0);
                 }
+                if let Some(ca_s) = dict.get::<f32>(b"CA") {
+                    st.stroke_alpha = ca_s.clamp(0.0, 1.0);
+                }
+                if let Some(lw) = dict.get::<f64>(b"LW") {
+                    st.line_width = lw;
+                }
+            }
+            TypedInstruction::ColorSpaceStroke(cs) => *declined |= !is_device_color_space(cs.0),
+            TypedInstruction::ColorSpaceNonStroke(cs) => {
+                *declined |= !is_device_color_space(cs.0);
+            }
+            TypedInstruction::NonStrokeColorCmyk(c) => {
+                st.fill_rgb =
+                    cmyk_to_rgb(c.0.as_f64(), c.1.as_f64(), c.2.as_f64(), c.3.as_f64())
+                        .map(|v| v as f32);
+            }
+            TypedInstruction::StrokeColorCmyk(c) => {
+                st.stroke_rgb =
+                    cmyk_to_rgb(c.0.as_f64(), c.1.as_f64(), c.2.as_f64(), c.3.as_f64())
+                        .map(|v| v as f32);
             }
             TypedInstruction::NonStrokeColorDeviceRgb(c) => {
                 st.fill_rgb = [c.0.as_f32(), c.1.as_f32(), c.2.as_f32()];
@@ -809,35 +989,32 @@ fn bake_leaf_form<'a>(
                 st.stroke_rgb = [g, g, g];
             }
             TypedInstruction::NonStrokeColor(c) => {
-                if c.0.len() == 3 {
-                    st.fill_rgb = [c.0[0].as_f32(), c.0[1].as_f32(), c.0[2].as_f32()];
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f32();
-                    st.fill_rgb = [g, g, g];
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                match device_components_to_rgb(&comps) {
+                    Some(rgb) => st.fill_rgb = rgb.map(|v| v as f32),
+                    None => *declined = true,
                 }
             }
             TypedInstruction::NonStrokeColorNamed(c) => {
-                if c.0.len() == 3 {
-                    st.fill_rgb = [c.0[0].as_f32(), c.0[1].as_f32(), c.0[2].as_f32()];
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f32();
-                    st.fill_rgb = [g, g, g];
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                // A name here is a pattern, which is not a colour to fill with.
+                match device_components_to_rgb(&comps).filter(|_| c.1.is_none()) {
+                    Some(rgb) => st.fill_rgb = rgb.map(|v| v as f32),
+                    None => *declined = true,
                 }
             }
             TypedInstruction::StrokeColor(c) => {
-                if c.0.len() == 3 {
-                    st.stroke_rgb = [c.0[0].as_f32(), c.0[1].as_f32(), c.0[2].as_f32()];
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f32();
-                    st.stroke_rgb = [g, g, g];
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                match device_components_to_rgb(&comps) {
+                    Some(rgb) => st.stroke_rgb = rgb.map(|v| v as f32),
+                    None => *declined = true,
                 }
             }
             TypedInstruction::StrokeColorNamed(c) => {
-                if c.0.len() == 3 {
-                    st.stroke_rgb = [c.0[0].as_f32(), c.0[1].as_f32(), c.0[2].as_f32()];
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f32();
-                    st.stroke_rgb = [g, g, g];
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                match device_components_to_rgb(&comps).filter(|_| c.1.is_none()) {
+                    Some(rgb) => st.stroke_rgb = rgb.map(|v| v as f32),
+                    None => *declined = true,
                 }
             }
             TypedInstruction::MoveTo(m) => {
@@ -945,7 +1122,14 @@ fn bake_leaf_form<'a>(
                         ctx.push_clip_path(cp);
                     }
                     ctx.set_transform(st.ctm);
-                    ctx.set_stroke(Stroke::new(st.line_width));
+                    let mut stroke = Stroke::new(st.line_width)
+                        .with_caps(st.cap)
+                        .with_join(st.join)
+                        .with_miter_limit(st.miter_limit);
+                    if !st.dashes.is_empty() {
+                        stroke = stroke.with_dashes(st.dash_offset, st.dashes.clone());
+                    }
+                    ctx.set_stroke(stroke);
                     ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
                         (st.stroke_rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                         (st.stroke_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
@@ -976,6 +1160,9 @@ fn bake_leaf_form<'a>(
                 } else if let Some(buf) = render_axial_or_radial_shading(res, &sh.0, st.ctm, tw, th)
                 {
                     sh_rgba = Some(buf);
+                } else {
+                    // A mesh, a sampled function, a colour space with a profile.
+                    *declined = true;
                 }
                 if let Some(sh_rgba) = sh_rgba {
                     // Rasterise active clip stack (if any) into an anti-aliased alpha mask.
@@ -1029,7 +1216,9 @@ fn bake_leaf_form<'a>(
                     }
                 }
             }
-            _ => {}
+            // Text, images, fill-and-stroke: what a leaf holds beyond paths
+            // and shadings is not in the texture.
+            other => *declined |= !is_inert(&other),
         }
     }
 
@@ -1734,6 +1923,8 @@ struct OverlayDevice {
     height: u16,
     outline_cache: HashMap<u128, Rc<BezPath>>,
     clip_depth: usize,
+    /// Set when the page asked for something this device leaves out.
+    undrawn: bool,
 }
 
 impl OverlayDevice {
@@ -1744,6 +1935,7 @@ impl OverlayDevice {
             height,
             outline_cache: HashMap::new(),
             clip_depth: 0,
+            undrawn: false,
         }
     }
 
@@ -1769,8 +1961,12 @@ impl OverlayDevice {
 }
 
 impl<'a> Device<'a> for OverlayDevice {
-    fn set_soft_mask(&mut self, _mask: Option<SoftMask<'a>>) {}
-    fn set_blend_mode(&mut self, _blend_mode: BlendMode) {}
+    fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
+        self.undrawn |= mask.is_some();
+    }
+    fn set_blend_mode(&mut self, blend_mode: BlendMode) {
+        self.undrawn |= blend_mode != BlendMode::Normal;
+    }
 
     fn draw_path(
         &mut self,
@@ -1780,6 +1976,7 @@ impl<'a> Device<'a> for OverlayDevice {
         draw_mode: &PathDrawMode,
     ) {
         let Paint::Color(color) = paint else {
+            self.undrawn = true;
             return;
         };
         let rgba8 = color.to_rgba().to_rgba8();
@@ -1834,10 +2031,11 @@ impl<'a> Device<'a> for OverlayDevice {
 
     fn push_transparency_group(
         &mut self,
-        _opacity: f32,
-        _mask: Option<SoftMask<'a>>,
-        _blend_mode: BlendMode,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend_mode: BlendMode,
     ) {
+        self.undrawn |= opacity < 1.0 || mask.is_some() || blend_mode != BlendMode::Normal;
     }
 
     fn pop_transparency_group(&mut self) {}
@@ -1851,12 +2049,15 @@ impl<'a> Device<'a> for OverlayDevice {
         draw_mode: &GlyphDrawMode,
     ) {
         let GlyphDrawMode::Fill = draw_mode else {
+            self.undrawn |= !matches!(draw_mode, GlyphDrawMode::Invisible);
             return;
         };
         let Glyph::Outline(o) = glyph else {
+            self.undrawn = true;
             return;
         };
         let Paint::Color(color) = paint else {
+            self.undrawn = true;
             return;
         };
         let rgba8 = color.to_rgba().to_rgba8();
@@ -1878,5 +2079,7 @@ impl<'a> Device<'a> for OverlayDevice {
         self.ctx.fill_path(outline.as_ref());
     }
 
-    fn draw_image(&mut self, _image: InterpretImage<'a, '_>, _transform: Affine) {}
+    fn draw_image(&mut self, _image: InterpretImage<'a, '_>, _transform: Affine) {
+        self.undrawn = true;
+    }
 }

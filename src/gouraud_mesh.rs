@@ -63,8 +63,10 @@ enum MeshBlendMode {
 }
 
 impl MeshBlendMode {
-    fn from_name(n: &[u8]) -> Self {
-        match n {
+    /// `None` for a blend mode this compositor does not have.
+    fn from_name(n: &[u8]) -> Option<Self> {
+        Some(match n {
+            b"Normal" | b"Compatible" => Self::Normal,
             b"Multiply" => Self::Multiply,
             b"Screen" => Self::Screen,
             b"Overlay" => Self::Overlay,
@@ -74,8 +76,8 @@ impl MeshBlendMode {
             b"Saturation" => Self::Saturation,
             b"Color" => Self::Color,
             b"Luminosity" => Self::Luminosity,
-            _ => Self::Normal,
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -862,15 +864,29 @@ pub(crate) fn try_render_gouraud_mesh_page(
                     if let Some(ca) = gdict.get::<f32>(keys::CA_NS) {
                         gs.ca = ca;
                     }
-                    if let Some(bm) = gdict.get::<Name<'_>>(keys::BM) {
-                        gs.bm = MeshBlendMode::from_name(bm.as_ref());
+                    match gdict.get::<Object<'_>>(keys::BM) {
+                        None => {}
+                        Some(Object::Name(bm)) => match MeshBlendMode::from_name(bm.as_ref()) {
+                            Some(mode) => gs.bm = mode,
+                            None => return Ok(None),
+                        },
+                        Some(_) => return Ok(None),
                     }
                     if let Some(sm) = gdict.get::<Dict<'_>>(keys::SMASK) {
+                        // A transfer function reshapes the mask; none is applied here.
+                        if !matches!(sm.get::<Object<'_>>(b"TR"), None | Some(Object::Name(_))) {
+                            return Ok(None);
+                        }
                         let kind = match sm.get::<Name<'_>>(keys::S).as_ref().map(|n| n.as_ref()) {
                             Some(b"Alpha") => SMaskKind::Alpha,
                             _ => SMaskKind::Luminosity,
                         };
-                        if let Some(Object::Stream(form)) = sm.get::<Object<'_>>(keys::G) {
+                        // The mask is whatever its group draws; without the
+                        // group there is no mask to apply.
+                        let Some(Object::Stream(form)) = sm.get::<Object<'_>>(keys::G) else {
+                            return Ok(None);
+                        };
+                        {
                             let form_mat = form
                                 .dict()
                                 .get::<Array<'_>>(keys::MATRIX)
@@ -907,17 +923,25 @@ pub(crate) fn try_render_gouraud_mesh_page(
                     smask_form_ptr: sm_ref,
                 });
             }
+            // Each mesh is composited over the whole page, so a page that
+            // clips one, or paints anything else, is not a page of meshes.
             TypedInstruction::ShowText(_)
             | TypedInstruction::ShowTexts(_)
+            | TypedInstruction::NextLineAndShowText(_)
+            | TypedInstruction::ShowTextWithParameters(_)
             | TypedInstruction::XObject(_)
             | TypedInstruction::InlineImage(_)
+            | TypedInstruction::ClipNonZero(_)
+            | TypedInstruction::ClipEvenOdd(_)
             | TypedInstruction::FillPathNonZero(_)
             | TypedInstruction::FillPathNonZeroCompatibility(_)
             | TypedInstruction::FillPathEvenOdd(_)
             | TypedInstruction::StrokePath(_)
             | TypedInstruction::CloseAndStrokePath(_)
             | TypedInstruction::FillAndStrokeNonZero(_)
-            | TypedInstruction::FillAndStrokeEvenOdd(_) => {
+            | TypedInstruction::FillAndStrokeEvenOdd(_)
+            | TypedInstruction::CloseFillAndStrokeNonZero(_)
+            | TypedInstruction::CloseFillAndStrokeEvenOdd(_) => {
                 return Ok(None);
             }
             _ => {}
@@ -972,9 +996,15 @@ pub(crate) fn try_render_gouraud_mesh_page(
                 } else {
                     None
                 };
-                if let Some(Object::Stream(mstream)) = sh_obj {
-                    let mspec = parse_type5_spec(mstream.dict())
-                        .ok_or_else(|| crate::error::ReaderError::Pdf("invalid smask mesh".into()))?;
+                // A mask that is not itself an eligible mesh is still a
+                // mask: the page goes to a renderer that can draw one.
+                let Some(Object::Stream(mstream)) = sh_obj else {
+                    return Ok(None);
+                };
+                {
+                    let Some(mspec) = parse_type5_spec(mstream.dict()) else {
+                        return Ok(None);
+                    };
                     let mkey = (
                         mstream.raw_data().as_ptr() as usize,
                         sm_ctm.as_coeffs().map(f64::to_bits),
@@ -984,8 +1014,6 @@ pub(crate) fn try_render_gouraud_mesh_page(
                         .or_insert_with(|| rasterise_type5_shading(&mstream, &mspec, *sm_ctm, w, h))
                         .clone();
                     Some((*kind, mbuf))
-                } else {
-                    None
                 }
             } else {
                 None

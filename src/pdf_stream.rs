@@ -23,7 +23,7 @@ use hayro::hayro_syntax::content::TypedIter;
 use hayro::vello_cpu::kurbo::Affine;
 
 use crate::error::{ReaderError, Result};
-use crate::pdf_fast::FastPdf;
+use crate::pdf_fast::{FastPdf, FastSessionCache, RenderPath};
 use crate::raster::Raster;
 
 /// Threshold (uncompressed image bytes) above which an `/Image` XObject is
@@ -105,6 +105,7 @@ pub struct StreamingPdf {
     objstm_lru: VecDeque<u32>,
     last_located: Option<(usize, u32, RawObj, InheritedProps)>,
     length_depth: u32,
+    last_path: Option<RenderPath>,
 }
 
 impl StreamingPdf {
@@ -130,6 +131,7 @@ impl StreamingPdf {
             objstm_lru: VecDeque::new(),
             last_located: None,
             length_depth: 0,
+            last_path: None,
         };
 
         let catalog = pdf.read_object(root_id)?;
@@ -183,7 +185,15 @@ impl StreamingPdf {
             HUGE_IMAGE_RAW_BYTES,
         )?;
         let fast = FastPdf::open(standalone_bytes)?;
-        fast.render_fit(0, side)
+        let mut session = FastSessionCache::new();
+        let raster = fast.render_fit_with_session(0, side, &mut session);
+        self.last_path = session.last_path();
+        raster
+    }
+
+    /// Which renderer drew the last page.
+    pub fn last_path(&self) -> Option<RenderPath> {
+        self.last_path
     }
 
     /// Iterative zero-recursion walker down `/Pages` to 0-based `target`.

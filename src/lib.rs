@@ -9,8 +9,8 @@
 //!   (`pdf_stream`, native targets).
 //! - Native PostScript Type 4 shading function VM (`ps_vm`).
 //! - Form XObject DAG memoizer & offscreen tile/texture cache (`form_cache`).
-//! - Multi-threaded Type 4/5/6/7 Gouraud, Coons & Tensor-product patch mesh rasterizer
-//!   (`gouraud_mesh`).
+//! - Multi-threaded Type 5 (lattice-form Gouraud) mesh rasterizer (`gouraud_mesh`).
+//!   Free-form, Coons and tensor-product meshes are drawn by `hayro`.
 
 pub mod error;
 mod form_cache;
@@ -31,7 +31,7 @@ pub mod wasm;
 use std::path::Path;
 
 pub use crate::error::{ReaderError, Result};
-pub use crate::pdf_fast::FastPdf;
+pub use crate::pdf_fast::{FastPdf, RenderPath};
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::pdf_stream::StreamingPdf;
 pub use crate::raster::Raster;
@@ -155,6 +155,15 @@ impl<'a> EngineSession<'a> {
             Self::InMemory(d, cache) => d.render_fit_with_session(index, max_side_px, cache),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streaming(d) => d.render_fit(index, max_side_px),
+        }
+    }
+
+    /// Which renderer drew the last page this session rendered.
+    pub fn last_path(&self) -> Option<RenderPath> {
+        match self {
+            Self::InMemory(_, cache) => cache.last_path(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(d) => d.last_path(),
         }
     }
 }
