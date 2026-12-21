@@ -16,40 +16,24 @@ pub(crate) fn opaque_pixmap_to_rgba(pixmap: &Pixmap) -> Vec<u8> {
     pixmap.data_as_u8_slice().to_vec()
 }
 
-/// Open a `Pdf` with automatic comment sanitization for small/medium files
-/// (`<= 4 MiB`) and lazy fallback for larger files, plus a fast pre-flight
-/// guard against degenerate `/Pages` trees (`> 2,000` `/Type /Pages` nodes).
-pub(crate) fn open_pdf_with_lazy_sanitize(mut data: Vec<u8>) -> Result<Arc<Pdf>> {
+/// Open a `Pdf`, with comments inside dictionaries and arrays blanked first
+/// and a pre-flight guard against degenerate `/Pages` trees (`> 2,000`
+/// `/Type /Pages` nodes).
+///
+/// The blanking is done for every file, whatever its size. It used to be
+/// skipped above 4 MiB unless the file then failed to open — but a comment
+/// inside one reference does not fail the file, it fails that reference, and
+/// the page is drawn without whatever the reference named: a mask, a font, a
+/// shading. One pass over the bytes costs about a third of a millisecond per
+/// megabyte.
+pub(crate) fn open_pdf(mut data: Vec<u8>) -> Result<Arc<Pdf>> {
     if crate::pdf_fast::has_deep_page_tree(&data, 2_000) {
         return Err(ReaderError::Pdf(
             "page tree node count exceeds safe in-memory limit".into(),
         ));
     }
-    if data.len() <= 4 * 1024 * 1024 {
-        crate::pdf_fast::sanitize_pdf_ref_comments(&mut data);
-        let shared = Arc::new(data);
-        return Pdf::new(shared)
-            .map(Arc::new)
-            .map_err(|e| ReaderError::Pdf(format!("{e:?}")));
-    }
-    let shared = Arc::new(data);
-    match Pdf::new(Arc::clone(&shared)) {
-        Ok(pdf) if !pdf.pages().is_empty() => Ok(Arc::new(pdf)),
-        first_res => {
-            let first_err = match first_res {
-                Ok(pdf) => {
-                    drop(pdf);
-                    None
-                }
-                Err(e) => Some(e),
-            };
-            let mut raw = Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone());
-            crate::pdf_fast::sanitize_pdf_ref_comments(&mut raw);
-            let shared2 = Arc::new(raw);
-            match Pdf::new(shared2) {
-                Ok(pdf) => Ok(Arc::new(pdf)),
-                Err(e) => Err(ReaderError::Pdf(format!("{:?}", first_err.unwrap_or(e)))),
-            }
-        }
-    }
+    crate::pdf_fast::sanitize_pdf_ref_comments(&mut data);
+    Pdf::new(Arc::new(data))
+        .map(Arc::new)
+        .map_err(|e| ReaderError::Pdf(format!("{e:?}")))
 }

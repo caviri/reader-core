@@ -643,6 +643,7 @@ dependencies = [
  "blake3",
  "flate2",
  "hayro",
+ "pic-scale",
  "rayon",
  "thiserror",
  "vello_cpu",

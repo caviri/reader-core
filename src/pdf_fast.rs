@@ -21,6 +21,14 @@
 //! 5. **Recursive Form XObject Viewport & Sub-Pixel Culling**: prunes off-screen
 //!    and sub-pixel Form XObjects before expanding exponential XObject DAGs.
 //!
+//! Each of these replaces `hayro::render` for the pages it takes, and each
+//! draws less than `hayro` does. The contract they share is that a path
+//! which meets something it does not draw returns `None` and the page goes
+//! on to the next renderer; it never returns a page with that thing missing.
+//! [`RenderPath`] records which renderer drew a page, `examples/difftest.rs`
+//! compares a corpus against stock `hayro` with it, and `tests/against_hayro.rs`
+//! holds, for each path, a page it must take and one it must not.
+//!
 //! Any page outside these fast paths falls straight through to `hayro::render`.
 
 use std::collections::{HashMap, HashSet};
@@ -32,7 +40,7 @@ use hayro::hayro_interpret::pattern::Pattern;
 use hayro::hayro_interpret::{
     interpret_page, BlendMode, CacheKey, ClipPath, Context as InterpretContext, Device, FillRule,
     GlyphDrawMode, Image as InterpretImage, ImageData, InterpreterCache, InterpreterSettings,
-    Paint, PathDrawMode, SoftMask,
+    LumaData, Paint, PathDrawMode, RgbData, SoftMask,
 };
 use hayro::hayro_syntax::content::ops::TypedInstruction;
 use hayro::hayro_syntax::content::TypedIter;
@@ -51,6 +59,9 @@ use hayro::vello_cpu::{
     RenderSettings as VelloSettings,
 };
 use hayro::RenderSettings;
+use pic_scale::{
+    ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
@@ -122,6 +133,13 @@ pub struct FastPersistentState {
     safe_res_ptrs: HashSet<usize>,
     safe_xobj_ptrs: HashSet<usize>,
     reusable_ctx: Option<(u16, u16, RenderContext, hayro::vello_cpu::Resources)>,
+    /// Resource dictionaries already inspected by
+    /// [`resources_need_general_renderer`], and what it found.
+    general_res: HashMap<usize, bool>,
+    /// Pages the session device started and could not finish. A second visit
+    /// goes straight to `hayro::render`.
+    device_declined: HashSet<usize>,
+    last_path: Option<RenderPath>,
 }
 
 impl FastPersistentState {
@@ -135,7 +153,15 @@ impl FastPersistentState {
             safe_res_ptrs: HashSet::new(),
             safe_xobj_ptrs: HashSet::new(),
             reusable_ctx: None,
+            general_res: HashMap::new(),
+            device_declined: HashSet::new(),
+            last_path: None,
         }
+    }
+
+    /// The renderer that drew the last page rendered with this state.
+    pub fn last_path(&self) -> Option<RenderPath> {
+        self.last_path
     }
 }
 
@@ -143,6 +169,33 @@ impl Default for FastPersistentState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Which renderer drew a page.
+///
+/// Every accelerated path stands in for `hayro::render` on the pages it
+/// accepts, so the only way to know one was right to accept a page is to know
+/// that it did. A session records the answer for the last page it rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderPath {
+    /// Chunked parser over a very large Flate content stream.
+    MassiveFlate,
+    /// Coverage device over a very large decoded content stream.
+    TrueCoverage,
+    /// Compiled Type 4 function shading, evaluated per pixel.
+    PsShading,
+    /// Lattice-form Gouraud mesh rasteriser.
+    GouraudMesh,
+    /// Level-of-detail sampler for deeply nested tiling patterns.
+    NestedTiling,
+    /// Texture cache over a deep Form XObject graph.
+    FormDag,
+    /// Sub-pixel dashes and giant paths.
+    FastVector,
+    /// The session's own `vello_cpu` device.
+    Device,
+    /// `hayro::render`, which draws everything.
+    Hayro,
 }
 
 /// Reusable multi-page rendering cache holding persistent `hayro::RenderCache`,
@@ -162,6 +215,11 @@ impl<'a> FastSessionCache<'a> {
             persistent: FastPersistentState::new(),
         }
     }
+
+    /// The renderer that drew the last page of this session.
+    pub fn last_path(&self) -> Option<RenderPath> {
+        self.persistent.last_path
+    }
 }
 
 impl Default for FastSessionCache<'_> {
@@ -178,7 +236,7 @@ pub struct FastPdf {
 
 impl FastPdf {
     pub fn open(data: Vec<u8>) -> Result<Self> {
-        let pdf = crate::pdf::open_pdf_with_lazy_sanitize(data)?;
+        let pdf = crate::pdf::open_pdf(data)?;
         Ok(Self { pdf })
     }
 
@@ -302,10 +360,13 @@ impl FastPdf {
 
     /// Render a page into exact `(width, height)` output dimensions, reusing
     /// persistent session caches & `vello_cpu` buffers.
+    ///
+    /// The page is stretched to those dimensions on each axis, so `_scale`
+    /// has nothing left to decide; it is kept for the callers that pass it.
     pub fn render_exact_with_session<'a>(
         &'a self,
         index: usize,
-        scale: f32,
+        _scale: f32,
         width: u32,
         height: u32,
         session: &mut FastSessionCache<'a>,
@@ -335,6 +396,7 @@ impl FastPdf {
             width,
             height,
         )? {
+            session.persistent.last_path = Some(RenderPath::MassiveFlate);
             return Ok(raster);
         }
 
@@ -345,7 +407,7 @@ impl FastPdf {
             Some(&mut session.persistent.safe_xobj_ptrs),
         )?;
 
-        if let Some(raster) = try_render_page_fast_with_session(
+        if let Some((raster, path)) = try_render_page_fast_with_session(
             page,
             self.pdf.xref(),
             base_transform,
@@ -356,6 +418,7 @@ impl FastPdf {
             Some(&mut session.persistent.res_xobj_summaries),
             Some(&mut session.persistent.no_deep_pat_res),
         )? {
+            session.persistent.last_path = Some(path);
             return Ok(raster);
         }
 
@@ -365,11 +428,18 @@ impl FastPdf {
         // Uses single-threaded dispatch on wasm32 & <1M px native pages (avoiding
         // thread-pool spawn/barrier overhead during rapid scrolling) and multi-threaded
         // dispatch across CPU cores for high-resolution native pages (e.g. 4000 px zoom).
+        //
+        // The device draws no soft masks, no blend modes and no shadings. A
+        // page whose resources name one, or that the device has already given
+        // up on, is not interpreted here only to be interpreted again below.
         #[cfg(target_arch = "wasm32")]
         let min_vello_pixels: u64 = 12_000;
         #[cfg(not(target_arch = "wasm32"))]
         let min_vello_pixels: u64 = 200_000;
-        if (width as u64) * (height as u64) >= min_vello_pixels {
+        if (width as u64) * (height as u64) >= min_vello_pixels
+            && !session.persistent.device_declined.contains(&index)
+            && !page_needs_general_renderer(page, &mut session.persistent.general_res)
+        {
             if let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) {
                 let pixels = (width as u64) * (height as u64);
                 let empty_deep = HashMap::new();
@@ -450,15 +520,21 @@ impl FastPdf {
                     session.persistent.outline_cache.clear();
                 }
                 if let Some(r) = raster {
+                    session.persistent.last_path = Some(RenderPath::Device);
                     return Ok(r);
                 }
+                session.persistent.device_declined.insert(index);
             }
         }
 
         // Fallback: full general-purpose `hayro` rasteriser (reusing `hayro_cache`!).
+        // The same mapping every path above draws with: the page stretched to
+        // exactly `width x height`. Rounding the size to whole pixels makes
+        // the two axes differ by a fraction of a percent, and an image
+        // sampled at two slightly different scales is two different pictures.
         let settings = RenderSettings {
-            x_scale: scale,
-            y_scale: scale,
+            x_scale: sx as f32,
+            y_scale: sy as f32,
             width: u16::try_from(width).ok(),
             height: u16::try_from(height).ok(),
             bg_color: AlphaColor::from_rgba8(0xFF, 0xFF, 0xFF, 0xFF),
@@ -472,8 +548,124 @@ impl FastPdf {
         let pw = pixmap.width() as u32;
         let ph = pixmap.height() as u32;
         let rgba = crate::pdf::opaque_pixmap_to_rgba(&pixmap);
+        session.persistent.last_path = Some(RenderPath::Hayro);
         Ok(Raster::from_rgba(pw, ph, rgba))
     }
+}
+
+/// Whether a page uses something the session device does not draw: a soft
+/// mask, a blend mode other than Normal, or a shading.
+///
+/// It reads dictionaries, and the names in the page's content, and never
+/// interprets anything, so it is cheap enough to ask of every page. Only the
+/// resources the page's own content names are looked at: the pages of a
+/// document commonly share one resource dictionary, and a mask that page 40
+/// uses is no reason to take page 1 away from the device. Below the page, in
+/// forms and patterns, everything listed counts, which errs towards
+/// `hayro::render` and costs such a page the session's caches and nothing else.
+fn page_needs_general_renderer(page: &Page<'_>, seen: &mut HashMap<usize, bool>) -> bool {
+    let Some(res) = page.raw().get::<Dict<'_>>(keys::RESOURCES) else {
+        return false;
+    };
+    // `None` when a name is written with a `#` escape, or there is no stream
+    // to read: then every resource counts, and the answer is the dictionary's.
+    let used = page.page_stream().and_then(collect_stream_names);
+    let mut visited = HashSet::new();
+    resources_need_general_renderer(&res, used.as_ref(), 0, &mut visited, seen)
+}
+
+fn resources_need_general_renderer(
+    res: &Dict<'_>,
+    used: Option<&HashSet<&[u8]>>,
+    depth: usize,
+    visited: &mut HashSet<usize>,
+    seen: &mut HashMap<usize, bool>,
+) -> bool {
+    let ptr = res.data().as_ptr() as usize;
+    // An answer for the whole dictionary holds for any page; one for the
+    // names a page uses holds for that page.
+    if used.is_none() {
+        if let Some(&known) = seen.get(&ptr) {
+            return known;
+        }
+    }
+    if depth > 8 || !visited.insert(ptr) {
+        return false;
+    }
+    let needs = dictionary_needs_general_renderer(res, used, depth, visited, seen);
+    if used.is_none() {
+        seen.insert(ptr, needs);
+    }
+    needs
+}
+
+fn dictionary_needs_general_renderer(
+    res: &Dict<'_>,
+    used: Option<&HashSet<&[u8]>>,
+    depth: usize,
+    visited: &mut HashSet<usize>,
+    seen: &mut HashMap<usize, bool>,
+) -> bool {
+    let wanted = |key: &[u8]| used.is_none_or(|names| names.contains(key));
+    if let Some(shadings) = res.get::<Dict<'_>>(keys::SHADING) {
+        if shadings.keys().any(|key| wanted(key.as_ref())) {
+            return true;
+        }
+    }
+    if let Some(states) = res.get::<Dict<'_>>(b"ExtGState") {
+        for key in states.keys() {
+            if !wanted(key.as_ref()) {
+                continue;
+            }
+            let Some(state) = states.get::<Dict<'_>>(key.as_ref()) else {
+                continue;
+            };
+            match state.get::<Object<'_>>(b"SMask") {
+                None | Some(Object::Name(_)) => {}
+                Some(_) => return true,
+            }
+            match state.get::<Object<'_>>(b"BM") {
+                None => {}
+                Some(Object::Name(n)) if matches!(n.as_ref(), b"Normal" | b"Compatible") => {}
+                Some(_) => return true,
+            }
+        }
+    }
+    if let Some(patterns) = res.get::<Dict<'_>>(keys::PATTERN) {
+        for key in patterns.keys() {
+            if !wanted(key.as_ref()) {
+                continue;
+            }
+            match patterns.get::<Object<'_>>(key.as_ref()) {
+                // A shading pattern is a plain dictionary; a tiling one is a stream.
+                Some(Object::Dict(_)) => return true,
+                Some(Object::Stream(s)) => {
+                    if let Some(child) = s.dict().get::<Dict<'_>>(keys::RESOURCES) {
+                        if resources_need_general_renderer(&child, None, depth + 1, visited, seen) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(xobjects) = res.get::<Dict<'_>>(keys::XOBJECT) {
+        for key in xobjects.keys() {
+            if !wanted(key.as_ref()) {
+                continue;
+            }
+            let Some(Object::Stream(s)) = xobjects.get::<Object<'_>>(key.as_ref()) else {
+                continue;
+            };
+            if let Some(child) = s.dict().get::<Dict<'_>>(keys::RESOURCES) {
+                if resources_need_general_renderer(&child, None, depth + 1, visited, seen) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Push the page's intersected CropBox clip onto `device` ONLY when the
@@ -1223,7 +1415,7 @@ fn try_render_page_fast_with_stream(
     height: u32,
     predecoded_stream: Option<&[u8]>,
 ) -> Result<Option<Raster>> {
-    try_render_page_fast_with_session(
+    let drawn = try_render_page_fast_with_session(
         page,
         xref,
         base_transform,
@@ -1233,7 +1425,8 @@ fn try_render_page_fast_with_stream(
         None,
         None,
         None,
-    )
+    )?;
+    Ok(drawn.map(|(raster, _)| raster))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1247,7 +1440,7 @@ fn try_render_page_fast_with_session(
     mut form_cache: Option<&mut HashMap<usize, FormSummary>>,
     res_xobj_cache: Option<&mut HashMap<usize, (u64, bool)>>,
     no_deep_pat_res: Option<&mut HashSet<usize>>,
-) -> Result<Option<Raster>> {
+) -> Result<Option<(Raster, RenderPath)>> {
     // Fast-Path 0: Massive vector/text pages (> 32 MB decoded content stream,
     // e.g. dense CAD/GIS blueprints with millions of sub-pixel strokes & labels).
     // Runs first so we don't scan a 400 MB stream three times before rendering,
@@ -1260,7 +1453,7 @@ fn try_render_page_fast_with_session(
         height,
         predecoded_stream,
     )? {
-        return Ok(Some(raster));
+        return Ok(Some((raster, RenderPath::TrueCoverage)));
     }
 
     // O(1) resource-dictionary gating: avoid scanning content streams with
@@ -1297,14 +1490,14 @@ fn try_render_page_fast_with_session(
     if has_shading {
         // Fast-Path 1: Compiled Parallel PostScript Type 4 Shading (ShadingType 1).
         if let Some(raster) = try_render_ps_shading(page, base_transform, width, height)? {
-            return Ok(Some(raster));
+            return Ok(Some((raster, RenderPath::PsShading)));
         }
 
         // Fast-Path 1b: Streaming Type 5 Lattice-Form Gouraud triangle meshes.
         if let Some(raster) =
             crate::gouraud_mesh::try_render_gouraud_mesh_page(page, base_transform, width, height)?
         {
-            return Ok(Some(raster));
+            return Ok(Some((raster, RenderPath::GouraudMesh)));
         }
     }
 
@@ -1318,7 +1511,7 @@ fn try_render_page_fast_with_session(
             height,
             no_deep_pat_res,
         )? {
-            return Ok(Some(raster));
+            return Ok(Some((raster, RenderPath::NestedTiling)));
         }
     }
 
@@ -1329,7 +1522,7 @@ fn try_render_page_fast_with_session(
         if let Some(raster) =
             crate::form_cache::try_render_form_dag(page, xref, base_transform, width, height)?
         {
-            return Ok(Some(raster));
+            return Ok(Some((raster, RenderPath::FormDag)));
         }
     }
 
@@ -1341,7 +1534,7 @@ fn try_render_page_fast_with_session(
             .is_some_and(|s| s.len() >= 160_000 || has_dash_operator_bytes(s));
     if maybe_fast_vector {
         if let Some(raster) = try_render_fast_vector(page, base_transform, width, height)? {
-            return Ok(Some(raster));
+            return Ok(Some((raster, RenderPath::FastVector)));
         }
     }
 
@@ -1679,7 +1872,8 @@ fn preflight_page_safety_with_session(
 ) -> Result<Option<Vec<u8>>> {
     let mut predecoded: Option<Vec<u8>> = None;
 
-    // 1. Bounded Flate check on page `/Contents` streams (catches `bomba_flate`).
+    // 1. Bounded Flate check on page `/Contents` streams: a few kilobytes that
+    //    inflate to gigabytes.
     if let Some(contents_obj) = page.raw().get::<Object<'_>>(keys::CONTENTS) {
         match contents_obj {
             Object::Stream(s) => {
@@ -1724,7 +1918,8 @@ fn preflight_page_safety_with_session(
         }
     }
 
-    // 2. XObject image dimensions & nested Form stream checks (catches `ancho_gigante`).
+    // 2. XObject image dimensions & nested Form stream checks: an image whose
+    //    stated size could not be held.
     if let Some(res_dict) = page.raw().get::<Dict<'_>>(keys::RESOURCES) {
         let rptr = res_dict.data().as_ptr() as usize;
         let already_checked = safe_res_ptrs
@@ -1772,7 +1967,8 @@ fn preflight_page_safety_with_session(
         }
     }
 
-    // 3. Graphics state (`q`/`Q`) nesting depth guard (catches `clip_hondo`).
+    // 3. Graphics state (`q`/`Q`) nesting depth guard: saves that are never
+    //    restored, each carrying a clip.
     // Fast mathematical lower bound: if the stream has fewer than `MAX_SAFE_Q_DEPTH`
     // raw `'q'` bytes in total (or < 8 KiB total), `q` nesting depth cannot
     // possibly exceed `MAX_SAFE_Q_DEPTH`, skipping `TypedIter` on ordinary pages.
@@ -1808,12 +2004,6 @@ fn preflight_page_safety_with_session(
 }
 
 pub(crate) fn sanitize_pdf_ref_comments(data: &mut [u8]) {
-    // Skip very large multi-hundred-MB files where scanning the raw file isn't
-    // worthwhile (standard xref/stream generators don't inject dict comments).
-    if data.len() > 64 * 1024 * 1024 {
-        return;
-    }
-
     let len = data.len();
     let mut i = 0usize;
     let mut dict_depth = 0usize;
@@ -1822,8 +2012,10 @@ pub(crate) fn sanitize_pdf_ref_comments(data: &mut [u8]) {
     while i < len {
         let b = data[i];
         match b {
-            // Literal string `(...)`: skip with balanced parentheses & backslash escapes.
-            b'(' if dict_depth + arr_depth > 0 => {
+            // Literal string `(...)`: skip with balanced parentheses & backslash
+            // escapes, wherever it stands. An object that is nothing but a
+            // string may hold a `[` or a `<<` as well as any dictionary can.
+            b'(' => {
                 i += 1;
                 let mut pdepth = 1usize;
                 while i < len && pdepth > 0 {
@@ -1856,21 +2048,16 @@ pub(crate) fn sanitize_pdf_ref_comments(data: &mut [u8]) {
                         j += 1;
                     }
                     if data[j..].starts_with(b"stream") {
-                        let k = j + 6;
-                        if k < len && (data[k] == b'\n' || data[k] == b'\r') {
-                            // Jump past the stream body to `endstream`.
-                            i = if data[k] == b'\r' && k + 1 < len && data[k + 1] == b'\n' {
-                                k + 2
-                            } else {
-                                k + 1
-                            };
-                            while i + 9 <= len {
-                                if &data[i..i + 9] == b"endstream" {
-                                    i += 9;
-                                    break;
-                                }
-                                i += 1;
+                        // Jump past the stream body to `endstream`, whatever
+                        // follows the keyword: the body is binary, and none
+                        // of it may be read as dictionaries and comments.
+                        i = j + 6;
+                        while i + 9 <= len {
+                            if &data[i..i + 9] == b"endstream" {
+                                i += 9;
+                                break;
                             }
+                            i += 1;
                         }
                     }
                 }
@@ -1887,6 +2074,21 @@ pub(crate) fn sanitize_pdf_ref_comments(data: &mut [u8]) {
                 // Blank comment bytes up to (but not including) CR/LF.
                 while i < len && data[i] != b'\n' && data[i] != b'\r' {
                     data[i] = b' ';
+                    i += 1;
+                }
+            }
+            // Objects do not nest, so whatever was left open at `endobj` was
+            // never a dictionary or an array. Starting again from nothing
+            // keeps one misread object from deciding how the rest is read.
+            b'e' if data[i..].starts_with(b"endobj") => {
+                dict_depth = 0;
+                arr_depth = 0;
+                i += 6;
+            }
+            // A comment between objects is left as it is, and stepped over:
+            // a `<<` or a `[` inside one opens nothing.
+            b'%' => {
+                while i < len && data[i] != b'\n' && data[i] != b'\r' {
                     i += 1;
                 }
             }
@@ -1986,9 +2188,10 @@ fn try_render_ps_shading(
     width: u32,
     height: u32,
 ) -> Result<Option<Raster>> {
-    // Scan page operations: trigger if the page paints a Function-Based
-    // Type 4 shading (and does not mix in complex non-shading graphics that
-    // would require full compositing).
+    // This path writes each shading straight over the whole page, opaque and
+    // unclipped. That is the page only when the page is nothing but `sh`
+    // under a transform: anything painted beside it, and anything that would
+    // clip, fade or mask it, belongs to a renderer that composites.
     let mut stack = vec![base_transform];
     let mut ctm = base_transform;
     let mut shadings: Vec<ParsedPsShading> = Vec::new();
@@ -2031,8 +2234,14 @@ fn try_render_ps_shading(
             | TypedInstruction::CloseFillAndStrokeNonZero(_)
             | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
             | TypedInstruction::XObject(_)
+            | TypedInstruction::InlineImage(_)
             | TypedInstruction::ShowText(_)
-            | TypedInstruction::ShowTexts(_) => {
+            | TypedInstruction::ShowTexts(_)
+            | TypedInstruction::NextLineAndShowText(_)
+            | TypedInstruction::ShowTextWithParameters(_)
+            | TypedInstruction::ClipNonZero(_)
+            | TypedInstruction::ClipEvenOdd(_)
+            | TypedInstruction::SetGraphicsState(_) => {
                 has_other_drawing = true;
             }
             _ => {}
@@ -2043,8 +2252,6 @@ fn try_render_ps_shading(
         return Ok(None);
     }
 
-    // Only engage fast path if at least one function is non-trivial or uses
-    // our compiled VM cleanly.
     let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
     let w_usize = width as usize;
 
@@ -2140,6 +2347,10 @@ pub(crate) fn parse_ps_shading(
     if dict.get::<i32>(keys::SHADING_TYPE) != Some(1) {
         return Ok(None);
     }
+    // `/BBox` clips the shading in its own space, and nothing here clips.
+    if dict.get::<Object<'_>>(keys::BBOX).is_some() {
+        return Ok(None);
+    }
 
     let color_components = match dict.get::<Name<'_>>(keys::COLORSPACE) {
         Some(cs) if cs.as_ref() == b"DeviceRGB" => 3,
@@ -2211,11 +2422,12 @@ fn compile_type4_stream(stream: &Stream<'_>) -> Result<Option<CompiledPsFn>> {
         .get::<Array<'_>>(keys::RANGE)
         .map(|a| f64_vec_from_array(&a))
         .unwrap_or_default();
-    let decoded = stream
-        .decoded()
-        .map_err(|e| ReaderError::Pdf(format!("failed to decode PS function stream: {e:?}")))?;
-    let compiled = CompiledPsFn::compile(&decoded, domain, range)?;
-    Ok(Some(compiled))
+    // A function this compiler cannot take is not a broken page: the general
+    // renderer has an interpreter of its own, and gets the page instead.
+    let Ok(decoded) = stream.decoded() else {
+        return Ok(None);
+    };
+    Ok(CompiledPsFn::compile(&decoded, domain, range).ok())
 }
 
 #[inline]
@@ -2278,6 +2490,11 @@ struct TilingPatternNode {
     ops: Vec<PatternRectOp>,
     /// Bottom-up memoised exact area-weighted average RGB colour of one cell.
     avg_rgb: [f64; 3],
+    /// Whether the cell is painted everywhere, by a solid colour or by a
+    /// pattern that is itself opaque. The sampler returns a colour for every
+    /// point, so a cell with a gap in it has no place to put what shows
+    /// through, and a pattern holding one is left to the general renderer.
+    opaque: bool,
 }
 
 struct DeepTilingEntry {
@@ -2322,6 +2539,13 @@ fn collect_deep_tiling_patterns_filtered<'a>(
             if out.contains_key(&ck) {
                 return;
             }
+            // Three levels of nesting need three levels of `/Pattern`
+            // dictionaries, and those can be counted without decoding a
+            // stream. A document's patterns are almost never nested at all.
+            let mut depths = HashMap::new();
+            if tiling_nesting_depth(stream.dict(), &mut depths) < DEEP_TILING_LEVELS {
+                return;
+            }
             let mut nodes = Vec::new();
             let mut cache = HashMap::new();
             let mut max_depth = 0usize;
@@ -2334,9 +2558,12 @@ fn collect_deep_tiling_patterns_filtered<'a>(
                 &mut nodes,
                 &mut cache,
             ) {
-                if max_depth >= 3 {
+                if max_depth >= DEEP_TILING_LEVELS {
                     let mut computed = vec![false; nodes.len()];
                     compute_pattern_avg(root_id, &mut nodes, &mut computed);
+                    if !nodes.iter().all(|n| n.opaque) {
+                        return;
+                    }
                     let has_extreme_matrix = affine_has_extreme_coeffs(nodes[root_id].matrix);
                     out.insert(
                         ck,
@@ -2405,6 +2632,41 @@ fn collect_deep_tiling_patterns<'a>(
     form_depth: usize,
 ) {
     collect_deep_tiling_patterns_filtered(res_dict, resources, None, visited_res, out, form_depth);
+}
+
+/// Levels of tiling pattern below the one a page paints with, past which
+/// drawing a cell means drawing cells of cells of cells.
+const DEEP_TILING_LEVELS: usize = 3;
+
+/// How many levels of tiling pattern are reachable below `pattern` through
+/// `/Resources /Pattern`, counted up to [`DEEP_TILING_LEVELS`].
+///
+/// This reads dictionaries only. It is an upper bound on what the content
+/// actually uses, which is all a reason to look no further needs to be.
+fn tiling_nesting_depth(pattern: &Dict<'_>, known: &mut HashMap<usize, usize>) -> usize {
+    let ptr = pattern.data().as_ptr() as usize;
+    if let Some(&depth) = known.get(&ptr) {
+        return depth;
+    }
+    // Entered and not yet left: a pattern that contains itself adds no level.
+    known.insert(ptr, 0);
+    let mut depth = 0usize;
+    if let Some(children) = pattern
+        .get::<Dict<'_>>(keys::RESOURCES)
+        .and_then(|r| r.get::<Dict<'_>>(keys::PATTERN))
+    {
+        for key in children.keys() {
+            let Some(Object::Stream(child)) = children.get::<Object<'_>>(key.as_ref()) else {
+                continue;
+            };
+            depth = depth.max(1 + tiling_nesting_depth(child.dict(), known));
+            if depth >= DEEP_TILING_LEVELS {
+                break;
+            }
+        }
+    }
+    known.insert(ptr, depth);
+    depth
 }
 
 fn try_render_nested_tiling_pattern_cached(
@@ -2963,136 +3225,228 @@ impl<'a> Device<'a> for DeepPatternDevice<'_> {
     }
 
     fn draw_image(&mut self, image: InterpretImage<'a, '_>, transform: Affine) {
+        // What the image will cover on the device. The decoder may use it to
+        // hand back a reduced version, which is most of the cost of a scan.
+        let target = (
+            (transform * Point::new(f64::from(image.width()), 0.0))
+                .to_vec2()
+                .length()
+                .ceil() as u32,
+            (transform * Point::new(0.0, f64::from(image.height())))
+                .to_vec2()
+                .length()
+                .ceil() as u32,
+        );
         match image {
             InterpretImage::Raster(r) => {
-                let mut unsupported = false;
                 r.with_rgba(
-                    |img_data, alpha_data| {
-                        let (iw, ih, rgba_pixels): (u32, u32, Vec<PremulRgba8>) = match img_data {
-                            ImageData::Rgb(rgb) => {
-                                if let Some(a) = &alpha_data {
-                                    if a.width != rgb.width || a.height != rgb.height {
-                                        unsupported = true;
-                                        return;
-                                    }
-                                }
-                                let count = (rgb.width as usize) * (rgb.height as usize);
-                                let mut out = Vec::with_capacity(count);
-                                let same_alpha = alpha_data.as_ref();
-                                for (idx, px) in rgb.data.chunks_exact(3).enumerate() {
-                                    let a = same_alpha
-                                        .and_then(|al| al.data.get(idx).copied())
-                                        .unwrap_or(255);
-                                    let r_p = ((u16::from(px[0]) * u16::from(a) + 127) / 255) as u8;
-                                    let g_p = ((u16::from(px[1]) * u16::from(a) + 127) / 255) as u8;
-                                    let b_p = ((u16::from(px[2]) * u16::from(a) + 127) / 255) as u8;
-                                    out.push(PremulRgba8::from_u8_array([r_p, g_p, b_p, a]));
-                                }
-                                (rgb.width, rgb.height, out)
-                            }
-                            ImageData::Luma(luma) => {
-                                if let Some(a) = &alpha_data {
-                                    if a.width != luma.width || a.height != luma.height {
-                                        unsupported = true;
-                                        return;
-                                    }
-                                }
-                                let count = (luma.width as usize) * (luma.height as usize);
-                                let mut out = Vec::with_capacity(count);
-                                let same_alpha = alpha_data.as_ref();
-                                for (idx, &v) in luma.data.iter().enumerate() {
-                                    let a = same_alpha
-                                        .and_then(|al| al.data.get(idx).copied())
-                                        .unwrap_or(255);
-                                    let p = ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
-                                    out.push(PremulRgba8::from_u8_array([p, p, p, a]));
-                                }
-                                (luma.width, luma.height, out)
-                            }
-                        };
-                        if let (Ok(pw), Ok(ph)) = (u16::try_from(iw), u16::try_from(ih)) {
-                            if pw > 0 && ph > 0 {
-                                let pix = Pixmap::from_parts(rgba_pixels, pw, ph);
-                                self.ctx.set_transform(transform);
-                                self.ctx.set_paint_transform(Affine::IDENTITY);
-                                self.ctx.set_paint(PaintType::Image(VelloImage {
-                                    image: ImageSource::Pixmap(Arc::new(pix)),
-                                    sampler: ImageSampler {
-                                        x_extend: PenikoExtend::Pad,
-                                        y_extend: PenikoExtend::Pad,
-                                        quality: ImageQuality::Medium,
-                                        alpha: 1.0,
-                                    },
-                                }));
-                                self.ctx.fill_rect(&Rect::new(
-                                    0.0,
-                                    0.0,
-                                    f64::from(pw),
-                                    f64::from(ph),
-                                ));
-                            }
-                        }
+                    |image, alpha| {
+                        let (sx, sy) = image.scale_factors();
+                        let transform =
+                            transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
+                        self.draw_samples(image, alpha, transform);
                     },
-                    None,
+                    Some(target),
                 );
-                if unsupported {
-                    self.hit_unsupported = true;
-                }
             }
             InterpretImage::Stencil(s) => {
-                let mut unsupported = false;
                 s.with_stencil(
-                    |luma, paint| {
+                    |stencil, paint| {
+                        // A stencil painted with a pattern needs a mask layer.
                         let Paint::Color(color) = paint else {
-                            unsupported = true;
+                            self.hit_unsupported = true;
                             return;
                         };
-                        let [cr, cg, cb, ca] = color.to_rgba().to_rgba8();
-                        if let (Ok(pw), Ok(ph)) =
-                            (u16::try_from(luma.width), u16::try_from(luma.height))
-                        {
-                            if pw > 0 && ph > 0 {
-                                let pixels: Vec<PremulRgba8> = luma
-                                    .data
-                                    .iter()
-                                    .map(|&m| {
-                                        let a =
-                                            ((u16::from(m) * u16::from(ca) + 127) / 255) as u8;
-                                        let rp = ((u16::from(cr) * u16::from(a) + 127) / 255) as u8;
-                                        let gp = ((u16::from(cg) * u16::from(a) + 127) / 255) as u8;
-                                        let bp = ((u16::from(cb) * u16::from(a) + 127) / 255) as u8;
-                                        PremulRgba8::from_u8_array([rp, gp, bp, a])
-                                    })
-                                    .collect();
-                                let pix = Pixmap::from_parts(pixels, pw, ph);
-                                self.ctx.set_transform(transform);
-                                self.ctx.set_paint_transform(Affine::IDENTITY);
-                                self.ctx.set_paint(PaintType::Image(VelloImage {
-                                    image: ImageSource::Pixmap(Arc::new(pix)),
-                                    sampler: ImageSampler {
-                                        x_extend: PenikoExtend::Pad,
-                                        y_extend: PenikoExtend::Pad,
-                                        quality: ImageQuality::Low,
-                                        alpha: 1.0,
-                                    },
-                                }));
-                                self.ctx.fill_rect(&Rect::new(
-                                    0.0,
-                                    0.0,
-                                    f64::from(pw),
-                                    f64::from(ph),
-                                ));
-                            }
+                        let [r, g, b, a] = color.to_rgba().to_rgba8();
+                        if a != 255 {
+                            self.hit_unsupported = true;
+                            return;
                         }
+                        let (sx, sy) = stencil.scale_factors;
+                        let transform =
+                            transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
+                        let ink = RgbData {
+                            data: [r, g, b].repeat(stencil.data.len()),
+                            width: stencil.width,
+                            height: stencil.height,
+                            interpolate: stencil.interpolate,
+                            scale_factors: stencil.scale_factors,
+                        };
+                        self.draw_samples(ImageData::Rgb(ink), Some(stencil), transform);
                     },
-                    None,
+                    Some(target),
                 );
-                if unsupported {
-                    self.hit_unsupported = true;
-                }
             }
         }
     }
+}
+
+impl DeepPatternDevice<'_> {
+    /// Paint decoded samples the way `hayro::render` does: an image larger
+    /// than the pixels it lands on is resampled down to them first. Sampling
+    /// a scan directly at a third of its size skips two pixels in three, and
+    /// halftones and small type turn to grain.
+    fn draw_samples(&mut self, image: ImageData, alpha: Option<LumaData>, transform: Affine) {
+        let (width, height) = (image.width(), image.height());
+        let interpolate = image.interpolate();
+        if let Some(a) = &alpha {
+            // A mask at another resolution is composited as a layer.
+            if a.width != width || a.height != height || a.interpolate != interpolate {
+                self.hit_unsupported = true;
+                return;
+            }
+        }
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        let c = transform.as_coeffs();
+        let x_scale = c[0].hypot(c[1]);
+        let y_scale = c[2].hypot(c[3]);
+        let shrink = x_scale < 1.0 || y_scale < 1.0;
+        let limit = f64::from(u16::MAX / 2);
+        let (new_w, new_h) = if shrink {
+            (
+                (f64::from(width) * x_scale).ceil().clamp(1.0, limit) as u32,
+                (f64::from(height) * y_scale).ceil().clamp(1.0, limit) as u32,
+            )
+        } else {
+            (width, height)
+        };
+        let (Ok(pix_w), Ok(pix_h)) = (u16::try_from(new_w), u16::try_from(new_h)) else {
+            self.hit_unsupported = true;
+            return;
+        };
+
+        let size = (width as usize, height as usize);
+        let new_size = (new_w as usize, new_h as usize);
+        let has_alpha = alpha.is_some();
+        let resampled: Option<Vec<u8>> = match (image, alpha) {
+            (ImageData::Luma(luma), None) => {
+                let gray = if shrink {
+                    resample::<1>(&luma.data, size, new_size, |s, a, b| {
+                        s.plan_planar_resampling(a, b)
+                    })
+                } else {
+                    Some(luma.data)
+                };
+                gray.map(|g| g.iter().flat_map(|&g| [g, g, g, 255]).collect())
+            }
+            (ImageData::Rgb(rgb), None) => {
+                let rgb = if shrink {
+                    resample::<3>(&rgb.data, size, new_size, |s, a, b| {
+                        s.plan_rgb_resampling(a, b)
+                    })
+                } else {
+                    Some(rgb.data)
+                };
+                rgb.map(|rgb| {
+                    rgb.chunks_exact(3)
+                        .flat_map(|p| [p[0], p[1], p[2], 255])
+                        .collect()
+                })
+            }
+            (image, Some(alpha)) => {
+                let straight: Vec<u8> = match image {
+                    ImageData::Rgb(rgb) => rgb
+                        .data
+                        .chunks_exact(3)
+                        .zip(&alpha.data)
+                        .flat_map(|(p, &a)| [p[0], p[1], p[2], a])
+                        .collect(),
+                    ImageData::Luma(luma) => luma
+                        .data
+                        .iter()
+                        .zip(&alpha.data)
+                        .flat_map(|(&g, &a)| [g, g, g, a])
+                        .collect(),
+                };
+                let straight = if shrink {
+                    resample::<4>(&straight, size, new_size, |s, a, b| {
+                        s.plan_rgba_resampling(a, b, true)
+                    })
+                } else {
+                    Some(straight)
+                };
+                straight.map(|mut straight| {
+                    for px in straight.chunks_exact_mut(4) {
+                        let a = u16::from(px[3]);
+                        px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+                        px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+                        px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+                    }
+                    straight
+                })
+            }
+        };
+        let Some(rgba) = resampled else {
+            self.hit_unsupported = true;
+            return;
+        };
+        if rgba.len() != new_size.0 * new_size.1 * 4 {
+            self.hit_unsupported = true;
+            return;
+        }
+        let pixels: Vec<PremulRgba8> = rgba
+            .chunks_exact(4)
+            .map(|p| PremulRgba8::from_u8_array([p[0], p[1], p[2], p[3]]))
+            .collect();
+        let pixmap = Pixmap::from_parts_with_opacity(pixels, pix_w, pix_h, has_alpha);
+
+        let fitted = transform
+            * Affine::scale_non_uniform(
+                f64::from(width) / f64::from(new_w),
+                f64::from(height) / f64::from(new_h),
+            );
+        // An image's edge belongs to the image: antialiasing it leaves a
+        // seam between the strips a scanned page is usually cut into.
+        self.ctx.set_aliasing_threshold(Some(1));
+        self.ctx.set_transform(fitted);
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+        self.ctx.set_paint(PaintType::Image(VelloImage {
+            image: ImageSource::Pixmap(Arc::new(pixmap)),
+            sampler: ImageSampler {
+                x_extend: PenikoExtend::Pad,
+                y_extend: PenikoExtend::Pad,
+                quality: if interpolate {
+                    ImageQuality::Medium
+                } else {
+                    ImageQuality::Low
+                },
+                alpha: 1.0,
+            },
+        }));
+        self.ctx
+            .fill_rect(&Rect::new(0.0, 0.0, f64::from(new_w), f64::from(new_h)));
+        self.ctx.set_aliasing_threshold(None);
+    }
+}
+
+/// Resample `N` interleaved 8-bit channels with the filter `hayro::render`
+/// uses, so a page drawn by the session device and one drawn by `hayro` hold
+/// the same picture of the same image.
+fn resample<const N: usize>(
+    data: &[u8],
+    from: (usize, usize),
+    to: (usize, usize),
+    plan: impl FnOnce(
+        &Scaler,
+        ImageSize,
+        ImageSize,
+    ) -> std::result::Result<Arc<Resampling<u8, N>>, PicScaleError>,
+) -> Option<Vec<u8>> {
+    let scaler = Scaler::new(ResamplingFunction::CatmullRom);
+    let plan = plan(
+        &scaler,
+        ImageSize::new(from.0, from.1),
+        ImageSize::new(to.0, to.1),
+    )
+    .ok()?;
+    let mut out = vec![0u8; to.0 * to.1 * N];
+    let src = ImageStore::<u8, N>::from_slice(data, from.0, from.1).ok()?;
+    let mut dst = ImageStoreMut::<u8, N>::from_slice(&mut out, to.0, to.1).ok()?;
+    plan.resample(&src, &mut dst).ok()?;
+    Some(out)
 }
 
 fn parse_tiling_pattern_dag<'a>(
@@ -3133,6 +3487,11 @@ fn parse_tiling_pattern_dag_dict<'a>(
     if dict.get::<i32>(b"PatternType") != Some(1) {
         return None;
     }
+    // An uncoloured pattern takes its colour from each use; the model holds
+    // one colour per rectangle.
+    if dict.get::<i32>(b"PaintType").unwrap_or(1) != 1 {
+        return None;
+    }
 
     let bbox_rect = dict.get::<PdfRect>(keys::BBOX)?;
     let bbox = [bbox_rect.x0, bbox_rect.y0, bbox_rect.x1, bbox_rect.y1];
@@ -3142,6 +3501,15 @@ fn parse_tiling_pattern_dag_dict<'a>(
     let x_step = xs.abs();
     let y_step = ys.abs();
     if x_step <= 0.0 || y_step <= 0.0 {
+        return None;
+    }
+    // The sampler wraps a point into one cell and looks at that cell alone.
+    // That is the whole picture only when cells neither overlap nor leave
+    // gaps, which is when the step is the size of the box.
+    let tiles_exactly = |step: f64, size: f64| (step - size).abs() <= 1e-6 * step.max(size);
+    if !tiles_exactly(x_step, (bbox[2] - bbox[0]).abs())
+        || !tiles_exactly(y_step, (bbox[3] - bbox[1]).abs())
+    {
         return None;
     }
     let matrix = dict
@@ -3181,25 +3549,45 @@ fn parse_tiling_pattern_dag_dict<'a>(
         inv_scale,
         ops: Vec::new(),
         avg_rgb: [1.0, 1.0, 1.0],
+        opaque: false,
     });
     cache.insert(key, my_id);
 
-    // Parse rectangular fills and stroked rectangular frames in this pattern's stream.
+    // Read the cell as what this model can hold: axis-aligned rectangles,
+    // filled with a device colour or a child pattern, or stroked as frames.
+    // Anything else in the stream is something the sampler would not draw,
+    // so the pattern is refused rather than drawn without it.
     let mut cur_paint = PatternPaint::Solid([0.0, 0.0, 0.0]);
-    let mut cur_stroke = PatternPaint::Solid([0.0, 0.0, 0.0]);
+    let mut cur_stroke = Some([0.0, 0.0, 0.0]);
     let mut line_width = 1.0f64;
     let mut ctm = Affine::IDENTITY;
-    let mut ctm_stack: Vec<(Affine, PatternPaint, PatternPaint, f64)> = Vec::new();
-    let mut pending_rects: Vec<[f64; 4]> = Vec::new();
-    let mut cur_pt: Option<(f64, f64)> = None;
+    let mut ctm_stack: Vec<(Affine, PatternPaint, Option<[f64; 3]>, f64)> = Vec::new();
+    // Finished subpaths of the current path: the rectangle, and whether it
+    // was closed (an open one strokes as three sides, not a frame).
+    let mut pending_rects: Vec<([f64; 4], bool)> = Vec::new();
     let mut poly_pts: Vec<(f64, f64)> = Vec::new();
+    let mut plain_stroke = true;
     let mut ops = Vec::new();
+
+    // Close off the polyline being built. `None` if it is not a rectangle.
+    fn finish_subpath(
+        poly_pts: &mut Vec<(f64, f64)>,
+        pending_rects: &mut Vec<([f64; 4], bool)>,
+        closed: bool,
+    ) -> Option<()> {
+        // A lone `m` paints nothing.
+        if poly_pts.len() > 1 {
+            pending_rects.push((polygon_as_rect(poly_pts)?, closed));
+        }
+        poly_pts.clear();
+        Some(())
+    }
 
     let mut iter = TypedIter::new(&decoded);
     while let Some(inst) = iter.next() {
         match inst {
             TypedInstruction::SaveState(_) => {
-                ctm_stack.push((ctm, cur_paint.clone(), cur_stroke.clone(), line_width));
+                ctm_stack.push((ctm, cur_paint.clone(), cur_stroke, line_width));
             }
             TypedInstruction::RestoreState(_) => {
                 if let Some((m, p, s, lw)) = ctm_stack.pop() {
@@ -3207,42 +3595,6 @@ fn parse_tiling_pattern_dag_dict<'a>(
                     cur_paint = p;
                     cur_stroke = s;
                     line_width = lw;
-                }
-            }
-            TypedInstruction::LineWidth(w) => {
-                line_width = w.0.as_f64();
-            }
-            TypedInstruction::StrokeColorDeviceRgb(c) => {
-                cur_stroke = PatternPaint::Solid([c.0.as_f64(), c.1.as_f64(), c.2.as_f64()]);
-            }
-            TypedInstruction::StrokeColorDeviceGray(c) => {
-                let g = c.0.as_f64();
-                cur_stroke = PatternPaint::Solid([g, g, g]);
-            }
-            TypedInstruction::StrokeColorCmyk(c) => {
-                let (cc, mm, yy, kk) = (c.0.as_f64(), c.1.as_f64(), c.2.as_f64(), c.3.as_f64());
-                cur_stroke = PatternPaint::Solid([
-                    (1.0 - cc) * (1.0 - kk),
-                    (1.0 - mm) * (1.0 - kk),
-                    (1.0 - yy) * (1.0 - kk),
-                ]);
-            }
-            TypedInstruction::StrokeColor(c) => {
-                if c.0.len() == 3 {
-                    cur_stroke =
-                        PatternPaint::Solid([c.0[0].as_f64(), c.0[1].as_f64(), c.0[2].as_f64()]);
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f64();
-                    cur_stroke = PatternPaint::Solid([g, g, g]);
-                }
-            }
-            TypedInstruction::StrokeColorNamed(n) => {
-                if n.0.len() == 3 {
-                    cur_stroke =
-                        PatternPaint::Solid([n.0[0].as_f64(), n.0[1].as_f64(), n.0[2].as_f64()]);
-                } else if n.0.len() == 1 {
-                    let g = n.0[0].as_f64();
-                    cur_stroke = PatternPaint::Solid([g, g, g]);
                 }
             }
             TypedInstruction::Transform(t) => {
@@ -3255,44 +3607,81 @@ fn parse_tiling_pattern_dag_dict<'a>(
                     t.5.as_f64(),
                 ]);
             }
+            TypedInstruction::LineWidth(w) => {
+                line_width = w.0.as_f64();
+            }
+            // A frame's corners are square only with a mitre join, and its
+            // sides whole only without dashes.
+            TypedInstruction::LineJoin(j) => {
+                plain_stroke &= j.0.as_f64() == 0.0;
+            }
+            TypedInstruction::MiterLimit(m) => {
+                plain_stroke &= m.0.as_f64() >= 1.5;
+            }
+            TypedInstruction::DashPattern(d) => {
+                plain_stroke &= d.0.iter::<f64>().next().is_none();
+            }
+
+            TypedInstruction::ColorSpaceNonStroke(cs) => {
+                if !is_device_color_space(cs.0) && cs.0.as_ref() != b"Pattern" {
+                    return None;
+                }
+            }
+            TypedInstruction::ColorSpaceStroke(cs) => {
+                if !is_device_color_space(cs.0) {
+                    return None;
+                }
+            }
+            TypedInstruction::StrokeColorDeviceRgb(c) => {
+                cur_stroke = Some([c.0.as_f64(), c.1.as_f64(), c.2.as_f64()]);
+            }
+            TypedInstruction::StrokeColorDeviceGray(c) => {
+                cur_stroke = Some([c.0.as_f64(); 3]);
+            }
+            TypedInstruction::StrokeColorCmyk(c) => {
+                cur_stroke = Some(cmyk_to_rgb(
+                    c.0.as_f64(),
+                    c.1.as_f64(),
+                    c.2.as_f64(),
+                    c.3.as_f64(),
+                ));
+            }
+            TypedInstruction::StrokeColor(c) => {
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                cur_stroke = Some(device_components_to_rgb(&comps)?);
+            }
+            TypedInstruction::StrokeColorNamed(n) => {
+                // A frame stroked with a pattern is not a rectangle of colour.
+                if n.1.is_some() {
+                    return None;
+                }
+                let comps: Vec<f64> = n.0.iter().map(|n| n.as_f64()).collect();
+                cur_stroke = Some(device_components_to_rgb(&comps)?);
+            }
             TypedInstruction::NonStrokeColorDeviceRgb(c) => {
                 cur_paint = PatternPaint::Solid([c.0.as_f64(), c.1.as_f64(), c.2.as_f64()]);
             }
             TypedInstruction::NonStrokeColorDeviceGray(c) => {
-                let g = c.0.as_f64();
-                cur_paint = PatternPaint::Solid([g, g, g]);
+                cur_paint = PatternPaint::Solid([c.0.as_f64(); 3]);
             }
             TypedInstruction::NonStrokeColorCmyk(c) => {
-                let (cc, mm, yy, kk) = (c.0.as_f64(), c.1.as_f64(), c.2.as_f64(), c.3.as_f64());
-                cur_paint = PatternPaint::Solid([
-                    (1.0 - cc) * (1.0 - kk),
-                    (1.0 - mm) * (1.0 - kk),
-                    (1.0 - yy) * (1.0 - kk),
-                ]);
+                cur_paint = PatternPaint::Solid(cmyk_to_rgb(
+                    c.0.as_f64(),
+                    c.1.as_f64(),
+                    c.2.as_f64(),
+                    c.3.as_f64(),
+                ));
             }
             TypedInstruction::NonStrokeColor(c) => {
-                if c.0.len() == 3 {
-                    cur_paint =
-                        PatternPaint::Solid([c.0[0].as_f64(), c.0[1].as_f64(), c.0[2].as_f64()]);
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f64();
-                    cur_paint = PatternPaint::Solid([g, g, g]);
-                } else if c.0.len() == 4 {
-                    let (cc, mm, yy, kk) = (
-                        c.0[0].as_f64(),
-                        c.0[1].as_f64(),
-                        c.0[2].as_f64(),
-                        c.0[3].as_f64(),
-                    );
-                    cur_paint = PatternPaint::Solid([
-                        (1.0 - cc) * (1.0 - kk),
-                        (1.0 - mm) * (1.0 - kk),
-                        (1.0 - yy) * (1.0 - kk),
-                    ]);
-                }
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                cur_paint = PatternPaint::Solid(device_components_to_rgb(&comps)?);
             }
             TypedInstruction::NonStrokeColorNamed(n) => {
                 if let Some(child_name) = n.1 {
+                    // Components beside the name mean an uncoloured pattern.
+                    if !n.0.is_empty() {
+                        return None;
+                    }
                     let child_id = parse_tiling_pattern_dag_dict(
                         pat_dict.as_ref(),
                         resources,
@@ -3303,94 +3692,48 @@ fn parse_tiling_pattern_dag_dict<'a>(
                         cache,
                     )?;
                     cur_paint = PatternPaint::Child(child_id);
-                } else if n.0.len() == 3 {
-                    cur_paint =
-                        PatternPaint::Solid([n.0[0].as_f64(), n.0[1].as_f64(), n.0[2].as_f64()]);
-                } else if n.0.len() == 1 {
-                    let g = n.0[0].as_f64();
-                    cur_paint = PatternPaint::Solid([g, g, g]);
+                } else {
+                    let comps: Vec<f64> = n.0.iter().map(|n| n.as_f64()).collect();
+                    cur_paint = PatternPaint::Solid(device_components_to_rgb(&comps)?);
                 }
             }
+
             TypedInstruction::RectPath(r) => {
-                let x = r.0.as_f64();
-                let y = r.1.as_f64();
-                let w = r.2.as_f64();
-                let h = r.3.as_f64();
-                let p0 = ctm * Point::new(x, y);
-                let p1 = ctm * Point::new(x + w, y + h);
-                pending_rects.push([
-                    p0.x.min(p1.x),
-                    p0.y.min(p1.y),
-                    p0.x.max(p1.x),
-                    p0.y.max(p1.y),
-                ]);
+                finish_subpath(&mut poly_pts, &mut pending_rects, false)?;
+                let (x, y) = (r.0.as_f64(), r.1.as_f64());
+                let (w, h) = (r.2.as_f64(), r.3.as_f64());
+                let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+                    .map(|(px, py)| ctm * Point::new(px, py))
+                    .map(|p| (p.x, p.y));
+                pending_rects.push((polygon_as_rect(&corners)?, true));
             }
             TypedInstruction::MoveTo(m) => {
-                if poly_pts.len() >= 4 {
-                    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-                        f64::INFINITY,
-                        f64::INFINITY,
-                        f64::NEG_INFINITY,
-                        f64::NEG_INFINITY,
-                    );
-                    for &(px, py) in &poly_pts {
-                        min_x = min_x.min(px);
-                        min_y = min_y.min(py);
-                        max_x = max_x.max(px);
-                        max_y = max_y.max(py);
-                    }
-                    pending_rects.push([min_x, min_y, max_x, max_y]);
-                }
+                finish_subpath(&mut poly_pts, &mut pending_rects, false)?;
                 let p = ctm * Point::new(m.0.as_f64(), m.1.as_f64());
-                cur_pt = Some((p.x, p.y));
-                poly_pts.clear();
                 poly_pts.push((p.x, p.y));
             }
             TypedInstruction::LineTo(l) => {
+                // A line with no current point starts nothing.
+                if poly_pts.is_empty() {
+                    return None;
+                }
                 let p = ctm * Point::new(l.0.as_f64(), l.1.as_f64());
-                cur_pt = Some((p.x, p.y));
                 poly_pts.push((p.x, p.y));
             }
             TypedInstruction::ClosePath(_) => {
-                if poly_pts.len() >= 4 {
-                    // Axis-aligned rectangle built via m/l/l/l/h.
-                    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-                        f64::INFINITY,
-                        f64::INFINITY,
-                        f64::NEG_INFINITY,
-                        f64::NEG_INFINITY,
-                    );
-                    for &(px, py) in &poly_pts {
-                        min_x = min_x.min(px);
-                        min_y = min_y.min(py);
-                        max_x = max_x.max(px);
-                        max_y = max_y.max(py);
-                    }
-                    pending_rects.push([min_x, min_y, max_x, max_y]);
-                }
-                poly_pts.clear();
-                let _ = cur_pt;
+                finish_subpath(&mut poly_pts, &mut pending_rects, true)?;
             }
             TypedInstruction::FillPathNonZero(_)
             | TypedInstruction::FillPathNonZeroCompatibility(_)
             | TypedInstruction::FillPathEvenOdd(_) => {
-                if poly_pts.len() >= 4 {
-                    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-                        f64::INFINITY,
-                        f64::INFINITY,
-                        f64::NEG_INFINITY,
-                        f64::NEG_INFINITY,
-                    );
-                    for &(px, py) in &poly_pts {
-                        min_x = min_x.min(px);
-                        min_y = min_y.min(py);
-                        max_x = max_x.max(px);
-                        max_y = max_y.max(py);
-                    }
-                    pending_rects.push([min_x, min_y, max_x, max_y]);
-                    poly_pts.clear();
+                // Filling closes every subpath.
+                finish_subpath(&mut poly_pts, &mut pending_rects, true)?;
+                // Where two subpaths overlap, the fill rule decides between
+                // paint and a hole. Apart, both rules paint them all.
+                if !rects_are_disjoint(&pending_rects) {
+                    return None;
                 }
-                for r in pending_rects.drain(..) {
+                for (r, _) in pending_rects.drain(..) {
                     ops.push(PatternRectOp {
                         x0: r[0],
                         y0: r[1],
@@ -3405,69 +3748,114 @@ fn parse_tiling_pattern_dag_dict<'a>(
                 poly_pts.clear();
             }
             TypedInstruction::StrokePath(_) | TypedInstruction::CloseAndStrokePath(_) => {
-                if poly_pts.len() >= 4 {
-                    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-                        f64::INFINITY,
-                        f64::INFINITY,
-                        f64::NEG_INFINITY,
-                        f64::NEG_INFINITY,
-                    );
-                    for &(px, py) in &poly_pts {
-                        min_x = min_x.min(px);
-                        min_y = min_y.min(py);
-                        max_x = max_x.max(px);
-                        max_y = max_y.max(py);
-                    }
-                    pending_rects.push([min_x, min_y, max_x, max_y]);
-                    poly_pts.clear();
+                let closes = matches!(inst, TypedInstruction::CloseAndStrokePath(_));
+                finish_subpath(&mut poly_pts, &mut pending_rects, closes)?;
+                let color = cur_stroke?;
+                if !plain_stroke || pending_rects.iter().any(|(_, closed)| !closed) {
+                    return None;
                 }
                 let hw = 0.5 * line_width * max_scale_factor(ctm);
-                for r in pending_rects.drain(..) {
-                    // Expand a stroked axis-aligned rectangle into its 4 exact border rects.
+                for (r, _) in pending_rects.drain(..) {
+                    // A stroked rectangle is its four border rectangles.
                     let [x0, y0, x1, y1] = r;
-                    ops.push(PatternRectOp {
-                        x0: x0 - hw,
-                        y0: y0 - hw,
-                        x1: x1 + hw,
-                        y1: y0 + hw,
-                        paint: cur_stroke.clone(),
-                    });
-                    ops.push(PatternRectOp {
-                        x0: x0 - hw,
-                        y0: y1 - hw,
-                        x1: x1 + hw,
-                        y1: y1 + hw,
-                        paint: cur_stroke.clone(),
-                    });
-                    ops.push(PatternRectOp {
-                        x0: x0 - hw,
-                        y0: y0 - hw,
-                        x1: x0 + hw,
-                        y1: y1 + hw,
-                        paint: cur_stroke.clone(),
-                    });
-                    ops.push(PatternRectOp {
-                        x0: x1 - hw,
-                        y0: y0 - hw,
-                        x1: x1 + hw,
-                        y1: y1 + hw,
-                        paint: cur_stroke.clone(),
-                    });
+                    for [bx0, by0, bx1, by1] in [
+                        [x0 - hw, y0 - hw, x1 + hw, y0 + hw],
+                        [x0 - hw, y1 - hw, x1 + hw, y1 + hw],
+                        [x0 - hw, y0 - hw, x0 + hw, y1 + hw],
+                        [x1 - hw, y0 - hw, x1 + hw, y1 + hw],
+                    ] {
+                        ops.push(PatternRectOp {
+                            x0: bx0,
+                            y0: by0,
+                            x1: bx1,
+                            y1: by1,
+                            paint: PatternPaint::Solid(color),
+                        });
+                    }
                 }
             }
-            TypedInstruction::CubicTo(_)
-            | TypedInstruction::CubicStartTo(_)
-            | TypedInstruction::CubicEndTo(_)
-            | TypedInstruction::XObject(_) => {
-                // Non-rectangular pattern content: bail cleanly to hayro.
-                return None;
-            }
-            _ => {}
+
+            // State that changes nothing a rectangle of colour shows.
+            TypedInstruction::LineCap(_)
+            | TypedInstruction::RenderingIntent(_)
+            | TypedInstruction::FlatnessTolerance(_)
+            | TypedInstruction::BeginCompatibility(_)
+            | TypedInstruction::EndCompatibility(_)
+            | TypedInstruction::MarkedContentPoint(_)
+            | TypedInstruction::MarkedContentPointWithProperties(_)
+            | TypedInstruction::BeginMarkedContent(_)
+            | TypedInstruction::BeginMarkedContentWithProperties(_)
+            | TypedInstruction::EndMarkedContent(_) => {}
+
+            // Curves, clips, text, images, shadings, forms, transparency,
+            // fill-and-stroke, and any operator not named above.
+            _ => return None,
         }
     }
 
     nodes[my_id].ops = ops;
     Some(my_id)
+}
+
+/// The axis-aligned rectangle a closed polyline traces, as `[x0, y0, x1, y1]`,
+/// or `None` when it traces anything else. A rectangle is four corners (a
+/// fifth may repeat the first) whose sides run along the axes; a triangle, a
+/// rotated square and a bow-tie all have a bounding box and none of them is it.
+fn polygon_as_rect(pts: &[(f64, f64)]) -> Option<[f64; 4]> {
+    let pts = match pts {
+        [first, .., last] if pts.len() == 5 && first == last => &pts[..4],
+        _ => pts,
+    };
+    let [a, b, c, d] = pts else {
+        return None;
+    };
+    let span = pts
+        .iter()
+        .fold(0.0f64, |m, p| m.max(p.0.abs()).max(p.1.abs()));
+    let eps = 1e-9 * span.max(1.0);
+    let same = |u: f64, v: f64| (u - v).abs() <= eps;
+    let horizontal_first =
+        same(a.1, b.1) && same(b.0, c.0) && same(c.1, d.1) && same(d.0, a.0);
+    let vertical_first = same(a.0, b.0) && same(b.1, c.1) && same(c.0, d.0) && same(d.1, a.1);
+    if !horizontal_first && !vertical_first {
+        return None;
+    }
+    let (x0, x1) = (a.0.min(c.0), a.0.max(c.0));
+    let (y0, y1) = (a.1.min(c.1), a.1.max(c.1));
+    (x1 - x0 > eps && y1 - y0 > eps).then_some([x0, y0, x1, y1])
+}
+
+/// Whether no two of these rectangles share interior.
+fn rects_are_disjoint(rects: &[([f64; 4], bool)]) -> bool {
+    // Quadratic, and a cell has a handful of pieces. A path with more than
+    // this is not a cell this model was meant for.
+    if rects.len() > 256 {
+        return false;
+    }
+    rects.iter().enumerate().all(|(i, (a, _))| {
+        rects[i + 1..]
+            .iter()
+            .all(|(b, _)| a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1])
+    })
+}
+
+pub(crate) fn is_device_color_space(name: &Name<'_>) -> bool {
+    matches!(name.as_ref(), b"DeviceRGB" | b"DeviceGray" | b"DeviceCMYK")
+}
+
+pub(crate) fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
+    [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)]
+}
+
+/// Components of a device colour space as RGB: one is gray, three RGB, four
+/// CMYK. Any other count belongs to a colour space this is not.
+pub(crate) fn device_components_to_rgb(comps: &[f64]) -> Option<[f64; 3]> {
+    match *comps {
+        [g] => Some([g, g, g]),
+        [r, g, b] => Some([r, g, b]),
+        [c, m, y, k] => Some(cmyk_to_rgb(c, m, y, k)),
+        _ => None,
+    }
 }
 
 /// Compute exact area-weighted average RGB colour of a pattern cell using a
@@ -3509,6 +3897,7 @@ fn compute_pattern_avg(id: usize, nodes: &mut [TilingPatternNode], computed: &mu
     ys.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
 
     let mut sum = [0.0f64; 3];
+    let mut opaque = true;
     for yi in 0..ys.len().saturating_sub(1) {
         let cy = 0.5 * (ys[yi] + ys[yi + 1]);
         let dy = ys[yi + 1] - ys[yi];
@@ -3523,15 +3912,18 @@ fn compute_pattern_avg(id: usize, nodes: &mut [TilingPatternNode], computed: &mu
             }
             let area = dx * dy;
             let mut rgb = [1.0, 1.0, 1.0];
+            let mut painted = false;
             for op in node.ops.iter().rev() {
                 if cx >= op.x0 && cx <= op.x1 && cy >= op.y0 && cy <= op.y1 {
-                    rgb = match op.paint {
-                        PatternPaint::Solid(c) => c,
-                        PatternPaint::Child(c) => nodes[c].avg_rgb,
+                    (rgb, painted) = match op.paint {
+                        PatternPaint::Solid(c) => (c, true),
+                        // A child not yet computed is its own ancestor.
+                        PatternPaint::Child(c) => (nodes[c].avg_rgb, nodes[c].opaque),
                     };
                     break;
                 }
             }
+            opaque &= painted;
             sum[0] += rgb[0] * area;
             sum[1] += rgb[1] * area;
             sum[2] += rgb[2] * area;
@@ -3543,6 +3935,7 @@ fn compute_pattern_avg(id: usize, nodes: &mut [TilingPatternNode], computed: &mu
         sum[1] / total_area,
         sum[2] / total_area,
     ];
+    nodes[id].opaque = opaque;
 }
 
 #[inline]
@@ -3712,6 +4105,8 @@ fn try_render_fast_vector(
             }
             TypedInstruction::ShowText(_)
             | TypedInstruction::ShowTexts(_)
+            | TypedInstruction::NextLineAndShowText(_)
+            | TypedInstruction::ShowTextWithParameters(_)
             | TypedInstruction::Shading(_)
             | TypedInstruction::InlineImage(_)
             | TypedInstruction::ClipNonZero(_)
@@ -3722,13 +4117,14 @@ fn try_render_fast_vector(
         }
     }
 
-    // Check if XObjects form an exponential Form DAG (like `fractal`).
+    // Whether the XObjects fan out into an exponential graph of forms.
     let has_deep_forms =
         !form_names.is_empty() && estimate_form_fanout(page.resources(), &form_names) > 20_000;
 
-    if (!has_subpixel_dash && !has_giant_path && !has_deep_forms)
-        || (has_unsupported && !has_deep_forms)
-    {
+    // The interpreter below draws paths in device colours and descends into
+    // forms; it has no text, no clip and no image. A page holding one of those
+    // is not its page, however many forms it also holds.
+    if (!has_subpixel_dash && !has_giant_path && !has_deep_forms) || has_unsupported {
         return Ok(None);
     }
 
@@ -3741,7 +4137,7 @@ fn try_render_fast_vector(
     ctx.fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
 
     let mut giant_overlays: Vec<GiantFill> = Vec::new();
-    let mut bg_shadings: Vec<ParsedPsShading> = Vec::new();
+    let mut declined = false;
     let mut form_cache: HashMap<(usize, Vec<u8>), Vec<u8>> = HashMap::new();
     let mut state = GState {
         ctm: base_transform,
@@ -3760,32 +4156,23 @@ fn try_render_fast_vector(
         &mut gstack,
         &mut ctx,
         &mut giant_overlays,
-        &mut bg_shadings,
+        &mut declined,
         &mut form_cache,
         viewport,
         0,
     );
+    // The scan above read the page's own stream. What its forms hold is only
+    // known once they have been walked.
+    if declined {
+        return Ok(None);
+    }
 
-    // If a background shading was painted, render it first and composite the
-    // vector foreground over it (or render straight into pixmap).
     let mut pixmap = Pixmap::new(w_u16, h_u16);
     let mut vello_res = hayro::vello_cpu::Resources::new();
     ctx.flush();
     ctx.render_to_pixmap(&mut vello_res, &mut pixmap);
 
     let mut rgba: Vec<u8> = crate::pdf::opaque_pixmap_to_rgba(&pixmap);
-
-    // If any background shadings were recorded on a deep-form page, paint them
-    // onto any untouched white pixels underneath.
-    if !bg_shadings.is_empty() {
-        let mut bg_rgba = vec![255u8; (width as usize) * (height as usize) * 4];
-        render_shadings_into(&bg_shadings, width, height, &mut bg_rgba);
-        for (fg, bg) in rgba.chunks_exact_mut(4).zip(bg_rgba.chunks_exact(4)) {
-            if fg[0] == 255 && fg[1] == 255 && fg[2] == 255 {
-                fg.copy_from_slice(bg);
-            }
-        }
-    }
 
     // Composite any giant paths rasterised by the parallel analytic engine.
     for giant in giant_overlays {
@@ -3877,6 +4264,15 @@ pub(crate) fn count_form_nodes<'a>(
     if dict.get::<Name<'_>>(keys::SUBTYPE).as_deref() != Some(b"Form") {
         return 1;
     }
+    // A form that brings its own resources and lists no XObject among them
+    // can invoke none, so there is nothing in its stream to count.
+    if dict
+        .get::<Dict<'_>>(keys::RESOURCES)
+        .is_some_and(|r| r.get::<Dict<'_>>(keys::XOBJECT).is_none())
+    {
+        memo.insert(key, 1);
+        return 1;
+    }
     let Ok(decoded) = stream.decoded() else {
         return 1;
     };
@@ -3908,12 +4304,12 @@ fn exec_fast_vector_stream<'a>(
     gstack: &mut Vec<GState>,
     ctx: &mut RenderContext,
     giant_overlays: &mut Vec<GiantFill>,
-    bg_shadings: &mut Vec<ParsedPsShading>,
+    declined: &mut bool,
     form_cache: &mut HashMap<(usize, Vec<u8>), Vec<u8>>,
     viewport: Rect,
     depth: usize,
 ) {
-    if depth > 32 {
+    if depth > 32 || *declined {
         return;
     }
     let mut path = BezPath::new();
@@ -3961,14 +4357,43 @@ fn exec_fast_vector_stream<'a>(
                 state.dash_offset = d.1.as_f64();
             }
             TypedInstruction::SetGraphicsState(gs) => {
-                if let Some(dict) = resources.get_ext_g_state(&gs.0) {
-                    if let Some(ca) = dict.get::<f32>(b"ca") {
-                        state.fill_alpha = ca.clamp(0.0, 1.0);
-                    }
-                    if let Some(ca_s) = dict.get::<f32>(b"CA") {
-                        state.stroke_alpha = ca_s.clamp(0.0, 1.0);
-                    }
+                let Some(dict) = resources.get_ext_g_state(&gs.0) else {
+                    *declined = true;
+                    return;
+                };
+                // Constant alpha is drawn. A mask or a blend mode is not.
+                let masked = !matches!(
+                    dict.get::<Object<'_>>(b"SMask"),
+                    None | Some(Object::Name(_))
+                );
+                let blended = match dict.get::<Object<'_>>(b"BM") {
+                    None => false,
+                    Some(Object::Name(n)) => !matches!(n.as_ref(), b"Normal" | b"Compatible"),
+                    Some(_) => true,
+                };
+                if masked || blended {
+                    *declined = true;
+                    return;
                 }
+                if let Some(ca) = dict.get::<f32>(b"ca") {
+                    state.fill_alpha = ca.clamp(0.0, 1.0);
+                }
+                if let Some(ca_s) = dict.get::<f32>(b"CA") {
+                    state.stroke_alpha = ca_s.clamp(0.0, 1.0);
+                }
+                if let Some(lw) = dict.get::<f64>(b"LW") {
+                    state.line_width = lw;
+                }
+            }
+            // Colour operands are read by their count, which is only their
+            // meaning in a device colour space.
+            TypedInstruction::ColorSpaceStroke(cs) if !is_device_color_space(cs.0) => {
+                *declined = true;
+                return;
+            }
+            TypedInstruction::ColorSpaceNonStroke(cs) if !is_device_color_space(cs.0) => {
+                *declined = true;
+                return;
             }
             TypedInstruction::StrokeColorDeviceRgb(c) => {
                 state.stroke_rgb = [c.0.as_f32(), c.1.as_f32(), c.2.as_f32()];
@@ -3977,41 +4402,58 @@ fn exec_fast_vector_stream<'a>(
                 state.fill_rgb = [c.0.as_f32(), c.1.as_f32(), c.2.as_f32()];
             }
             TypedInstruction::StrokeColor(c) => {
-                if c.0.len() == 3 {
-                    state.stroke_rgb = [c.0[0].as_f32(), c.0[1].as_f32(), c.0[2].as_f32()];
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f32();
-                    state.stroke_rgb = [g, g, g];
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                match device_components_to_rgb(&comps) {
+                    Some(rgb) => state.stroke_rgb = rgb.map(|v| v as f32),
+                    None => {
+                        *declined = true;
+                        return;
+                    }
                 }
             }
             TypedInstruction::NonStrokeColor(c) => {
-                if c.0.len() == 3 {
-                    state.fill_rgb = [c.0[0].as_f32(), c.0[1].as_f32(), c.0[2].as_f32()];
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f32();
-                    state.fill_rgb = [g, g, g];
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                match device_components_to_rgb(&comps) {
+                    Some(rgb) => state.fill_rgb = rgb.map(|v| v as f32),
+                    None => {
+                        *declined = true;
+                        return;
+                    }
                 }
             }
             TypedInstruction::StrokeColorNamed(c) => {
-                if c.0.len() == 3 {
-                    state.stroke_rgb = [c.0[0].as_f32(), c.0[1].as_f32(), c.0[2].as_f32()];
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f32();
-                    state.stroke_rgb = [g, g, g];
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                // A name here is a pattern, which is not a colour to stroke with.
+                match device_components_to_rgb(&comps).filter(|_| c.1.is_none()) {
+                    Some(rgb) => state.stroke_rgb = rgb.map(|v| v as f32),
+                    None => {
+                        *declined = true;
+                        return;
+                    }
                 }
             }
             TypedInstruction::NonStrokeColorNamed(c) => {
-                if c.0.len() == 3 {
-                    state.fill_rgb = [c.0[0].as_f32(), c.0[1].as_f32(), c.0[2].as_f32()];
-                } else if c.0.len() == 1 {
-                    let g = c.0[0].as_f32();
-                    state.fill_rgb = [g, g, g];
+                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
+                match device_components_to_rgb(&comps).filter(|_| c.1.is_none()) {
+                    Some(rgb) => state.fill_rgb = rgb.map(|v| v as f32),
+                    None => {
+                        *declined = true;
+                        return;
+                    }
                 }
             }
-            TypedInstruction::Shading(sh) => {
-                if let Ok(Some(parsed)) = parse_ps_shading(resources, &sh.0, state.ctm) {
-                    bg_shadings.push(parsed);
-                }
+            // Text, clips, images and shadings: nothing below draws them, at
+            // any depth of form.
+            TypedInstruction::Shading(_)
+            | TypedInstruction::InlineImage(_)
+            | TypedInstruction::ClipNonZero(_)
+            | TypedInstruction::ClipEvenOdd(_)
+            | TypedInstruction::ShowText(_)
+            | TypedInstruction::ShowTexts(_)
+            | TypedInstruction::NextLineAndShowText(_)
+            | TypedInstruction::ShowTextWithParameters(_) => {
+                *declined = true;
+                return;
             }
             TypedInstruction::StrokeColorDeviceGray(c) => {
                 let g = c.0.as_f32();
@@ -4141,8 +4583,14 @@ fn exec_fast_vector_stream<'a>(
                     continue;
                 };
                 let dict = xstream.dict();
-                if dict.get::<Name<'_>>(keys::SUBTYPE).as_deref() != Some(b"Form") {
-                    continue;
+                // An image, or a form that is a transparency group or an
+                // optional-content layer, is drawn by a renderer that has those.
+                if dict.get::<Name<'_>>(keys::SUBTYPE).as_deref() != Some(b"Form")
+                    || dict.get::<Dict<'_>>(b"Group").is_some()
+                    || dict.get::<Object<'_>>(b"OC").is_some()
+                {
+                    *declined = true;
+                    return;
                 }
                 let form_matrix = dict
                     .get::<Array<'_>>(keys::MATRIX)
@@ -4209,7 +4657,7 @@ fn exec_fast_vector_stream<'a>(
                     gstack,
                     ctx,
                     giant_overlays,
-                    bg_shadings,
+                    declined,
                     form_cache,
                     viewport,
                     depth + 1,
