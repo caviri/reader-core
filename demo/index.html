@@ -1318,7 +1318,13 @@
       pointer-events: auto;
       cursor: pointer;
     }
-    .cinema-load-anchor.cancelable:hover {
+    @media (hover: hover) and (pointer: fine) {
+      .cinema-load-anchor.cancelable:hover {
+        background: var(--accent);
+        color: var(--paper);
+      }
+    }
+    .cinema-load-anchor.stop-armed {
       background: var(--accent);
       color: var(--paper);
     }
@@ -1632,7 +1638,13 @@
       );
     }
 
-    .ink-btn.is-downloading:hover {
+    @media (hover: hover) and (pointer: fine) {
+      .ink-btn.is-downloading:hover {
+        background: var(--accent);
+        color: var(--paper);
+      }
+    }
+    .ink-btn.is-downloading.stop-armed {
       background: var(--accent);
       color: var(--paper);
     }
@@ -2993,13 +3005,23 @@
       cinemaVeil.style.setProperty("--vy", `${cy}px`);
     }
 
+    const CAN_TRUE_HOVER = Boolean(window.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches);
     let cinemaCancelHandler = null;
     let cinemaAnchorHovered = false;
+    let cinemaAnchorArmed = false;
+    let cinemaAnchorArmTimer = 0;
     let cinemaAnchorLastShort = "";
+
+    function clearCinemaAnchorArm() {
+      clearTimeout(cinemaAnchorArmTimer);
+      cinemaAnchorArmTimer = 0;
+      cinemaAnchorArmed = false;
+      cinemaLoadAnchor?.classList.remove("stop-armed");
+    }
 
     function renderCinemaAnchorLabel() {
       if (!cinemaLoadAnchor) return;
-      if (cinemaCancelHandler && cinemaAnchorHovered) {
+      if (cinemaCancelHandler && (cinemaAnchorHovered || cinemaAnchorArmed)) {
         cinemaLoadAnchor.innerHTML = `<span>Stop</span>`;
       } else {
         const html = `<span class="btn-dither-spin" aria-hidden="true"></span><span>${cinemaAnchorLastShort.replace(/</g, "&lt;")}</span>`;
@@ -3007,11 +3029,13 @@
       }
     }
 
-    cinemaLoadAnchor?.addEventListener("pointerenter", () => {
+    cinemaLoadAnchor?.addEventListener("pointerenter", (e) => {
+      if (!CAN_TRUE_HOVER || e.pointerType === "touch") return;
       cinemaAnchorHovered = true;
       if (cinemaCancelHandler) renderCinemaAnchorLabel();
     });
-    cinemaLoadAnchor?.addEventListener("pointerleave", () => {
+    cinemaLoadAnchor?.addEventListener("pointerleave", (e) => {
+      if (e.pointerType === "touch") return;
       cinemaAnchorHovered = false;
       if (cinemaCancelHandler) renderCinemaAnchorLabel();
     });
@@ -3019,6 +3043,19 @@
       if (!cinemaCancelHandler) return;
       e.preventDefault();
       e.stopPropagation();
+      // On touch / mobile (no true hover), 1st tap reveals "Stop", 2nd tap confirms cancel!
+      if (!CAN_TRUE_HOVER && !cinemaAnchorArmed) {
+        cinemaAnchorArmed = true;
+        cinemaLoadAnchor.classList.add("stop-armed");
+        renderCinemaAnchorLabel();
+        clearTimeout(cinemaAnchorArmTimer);
+        cinemaAnchorArmTimer = setTimeout(() => {
+          clearCinemaAnchorArm();
+          renderCinemaAnchorLabel();
+        }, 3500);
+        return;
+      }
+      clearCinemaAnchorArm();
       const fn = cinemaCancelHandler;
       cinemaCancelHandler = null;
       fn();
@@ -3041,6 +3078,7 @@
     }
 
     function restoreActiveButton() {
+      clearCinemaAnchorArm();
       cinemaCancelHandler = null;
       cinemaAnchorHovered = false;
       cinemaAnchorLastShort = "";
@@ -6369,21 +6407,56 @@
       const origText = btn.dataset.origLabel || btn.textContent;
       btn.dataset.origLabel = origText;
       let finished = false;
-      const rec = { controller, origText, liveText: initialLiveText, hovered: btn.matches(":hover"), finish: null };
+      let armTimer = 0;
+      const rec = {
+        controller,
+        origText,
+        liveText: initialLiveText,
+        hovered: false,
+        armed: false,
+        finish: null,
+        armStop: null,
+      };
       activeTransfers.set(btn, rec);
       btn.classList.add("is-downloading");
       btn.style.setProperty("--stream-pct", "0%");
       const refresh = () => {
         if (finished || !activeTransfers.has(btn)) return;
-        btn.textContent = rec.hovered ? "Stop" : rec.liveText;
+        btn.textContent = rec.hovered || rec.armed ? "Stop" : rec.liveText;
       };
-      const onEnter = () => { rec.hovered = true; refresh(); };
-      const onLeave = () => { rec.hovered = false; refresh(); };
+      const clearArm = () => {
+        clearTimeout(armTimer);
+        armTimer = 0;
+        rec.armed = false;
+        btn.classList.remove("stop-armed");
+      };
+      rec.armStop = () => {
+        if (finished) return;
+        rec.armed = true;
+        btn.classList.add("stop-armed");
+        refresh();
+        clearTimeout(armTimer);
+        armTimer = setTimeout(() => {
+          clearArm();
+          refresh();
+        }, 3500);
+      };
+      const onEnter = (e) => {
+        if (!CAN_TRUE_HOVER || e.pointerType === "touch") return;
+        rec.hovered = true;
+        refresh();
+      };
+      const onLeave = (e) => {
+        if (e.pointerType === "touch") return;
+        rec.hovered = false;
+        refresh();
+      };
       btn.addEventListener("pointerenter", onEnter);
       btn.addEventListener("pointerleave", onLeave);
       const finish = () => {
         if (finished) return;
         finished = true;
+        clearArm();
         btn.removeEventListener("pointerenter", onEnter);
         btn.removeEventListener("pointerleave", onLeave);
         if (activeTransfers.get(btn) === rec) activeTransfers.delete(btn);
@@ -6539,29 +6612,54 @@
       return buf;
     }
 
-    // Live topbar background-stream pill with visual progress fill: hover shows "Stop", click cancels cleanly
+    // Live topbar background-stream pill with visual progress fill:
+    // Desktop: hover shows "Stop", click cancels cleanly.
+    // Mobile/touch: always shows progress; 1st tap reveals "Stop", 2nd tap cancels!
     let bgStreamHover = false;
+    let bgStreamArmed = false;
+    let bgStreamArmTimer = 0;
     let bgStreamLiveText = "Stream 0%";
+    function clearBgStreamArm() {
+      clearTimeout(bgStreamArmTimer);
+      bgStreamArmTimer = 0;
+      bgStreamArmed = false;
+      btnStreamStatus?.classList.remove("stop-armed");
+    }
     function updateBgStreamPill(text, visible = true, pct = null) {
       if (!btnStreamStatus) return;
       bgStreamLiveText = text;
       btnStreamStatus.classList.toggle("hidden", !visible);
+      if (!visible) clearBgStreamArm();
       if (typeof pct === "number" && Number.isFinite(pct)) {
         btnStreamStatus.style.setProperty("--stream-pct", `${Math.max(0, Math.min(100, pct))}%`);
       }
       if (visible) {
-        btnStreamStatus.textContent = bgStreamHover ? "Stop" : bgStreamLiveText;
+        btnStreamStatus.textContent = bgStreamHover || bgStreamArmed ? "Stop" : bgStreamLiveText;
       }
     }
-    btnStreamStatus?.addEventListener("pointerenter", () => {
+    btnStreamStatus?.addEventListener("pointerenter", (e) => {
+      if (!CAN_TRUE_HOVER || e.pointerType === "touch") return;
       bgStreamHover = true;
       if (!btnStreamStatus.classList.contains("hidden")) btnStreamStatus.textContent = "Stop";
     });
-    btnStreamStatus?.addEventListener("pointerleave", () => {
+    btnStreamStatus?.addEventListener("pointerleave", (e) => {
+      if (e.pointerType === "touch") return;
       bgStreamHover = false;
-      if (!btnStreamStatus.classList.contains("hidden")) btnStreamStatus.textContent = bgStreamLiveText;
+      if (!btnStreamStatus.classList.contains("hidden")) btnStreamStatus.textContent = bgStreamArmed ? "Stop" : bgStreamLiveText;
     });
     btnStreamStatus?.addEventListener("click", () => {
+      if (!CAN_TRUE_HOVER && !bgStreamArmed) {
+        bgStreamArmed = true;
+        btnStreamStatus.classList.add("stop-armed");
+        btnStreamStatus.textContent = "Stop";
+        clearTimeout(bgStreamArmTimer);
+        bgStreamArmTimer = setTimeout(() => {
+          clearBgStreamArm();
+          if (!btnStreamStatus.classList.contains("hidden")) btnStreamStatus.textContent = bgStreamLiveText;
+        }, 3500);
+        return;
+      }
+      clearBgStreamArm();
       if (activeBgStreamAbort) {
         activeBgStreamAbort.abort();
         activeBgStreamAbort = null;
@@ -6825,6 +6923,10 @@
       if (!spec) return;
       if (originEl && activeTransfers.has(originEl)) {
         const rec = activeTransfers.get(originEl);
+        if (!CAN_TRUE_HOVER && !rec.armed) {
+          rec.armStop?.();
+          return;
+        }
         rec.controller.abort();
         rec.finish?.();
         hideLoadingWheel();
@@ -6873,9 +6975,13 @@
     async function downloadSampleFile(key, btnEl = null) {
       const spec = SAMPLES[key];
       if (!spec) return;
-      // Clicking the Download button again while active cancels immediately & restores button!
+      // Clicking the Download button again while active cancels (on mobile: 1st tap shows Stop, 2nd tap cancels!)
       if (btnEl && activeTransfers.has(btnEl)) {
         const rec = activeTransfers.get(btnEl);
+        if (!CAN_TRUE_HOVER && !rec.armed) {
+          rec.armStop?.();
+          return;
+        }
         rec.controller.abort();
         rec.finish?.();
         pushLog("ABORT", "download canceled by user");
