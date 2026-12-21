@@ -440,7 +440,17 @@
 
     .cover-halo {
       position: relative;
+      z-index: 2;
       padding: 36px clamp(20px, 5vw, 60px) 28px;
+      background: transparent;
+    }
+
+    .cover-halo::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
       background: color-mix(in srgb, var(--bg) 82%, transparent);
       clip-path: polygon(
         1% 3%, 14% 0.5%, 33% 2%, 56% 0%, 78% 1.8%, 97% 0.6%, 99.5% 15%,
@@ -1640,19 +1650,19 @@
     }
 
     .cover-add-menu {
-      position: absolute;
-      top: calc(100% + 10px);
-      right: 0;
-      min-width: 280px;
-      padding: 10px;
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: min(300px, calc(100vw - 24px));
+      padding: 12px;
       background: var(--bg);
       border: 2px solid var(--ink);
       border-radius: 18px 220px 20px 210px / 200px 18px 210px 16px;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72), 0 0 0 3px var(--bg);
       display: none;
       flex-direction: column;
       gap: 8px;
-      z-index: 80;
+      z-index: 260;
       text-align: left;
     }
 
@@ -2266,6 +2276,7 @@
         downloadName: "Whole_Earth_Catalog_Fall_1968_Ultimate_OCG_Tiled_Linear.pdf",
         label: "Whole Earth 1968",
         approxMb: 431,
+        fileSize: 452279188,
       },
     };
     const APP_VERSION = "v0.1.1";
@@ -3040,7 +3051,11 @@
       if (!activeLoadBtn) return;
       activeLoadBtn.style.visibility = "";
       activeLoadBtn.classList.remove("is-loading");
-      activeLoadBtn.innerHTML = activeLoadBtnOrigHtml;
+      if (activeLoadBtn.dataset.origLabel) {
+        activeLoadBtn.textContent = activeLoadBtn.dataset.origLabel;
+      } else {
+        activeLoadBtn.innerHTML = activeLoadBtnOrigHtml;
+      }
       activeLoadBtn = null;
       activeLoadBtnOrigHtml = "";
     }
@@ -6350,33 +6365,49 @@
 
     function beginButtonTransfer(btn, initialLiveText) {
       const controller = new AbortController();
-      if (!btn) return { controller, update: () => {}, finish: () => {} };
+      if (!btn) return { controller, update: () => {}, finish: () => {}, abortNow: () => controller.abort() };
       const origText = btn.dataset.origLabel || btn.textContent;
       btn.dataset.origLabel = origText;
-      const rec = { controller, origText, liveText: initialLiveText, hovered: btn.matches(":hover") };
+      let finished = false;
+      const rec = { controller, origText, liveText: initialLiveText, hovered: btn.matches(":hover"), finish: null };
       activeTransfers.set(btn, rec);
       btn.classList.add("is-downloading");
+      btn.style.setProperty("--stream-pct", "0%");
       const refresh = () => {
-        if (!activeTransfers.has(btn)) return;
+        if (finished || !activeTransfers.has(btn)) return;
         btn.textContent = rec.hovered ? "Stop" : rec.liveText;
       };
       const onEnter = () => { rec.hovered = true; refresh(); };
       const onLeave = () => { rec.hovered = false; refresh(); };
       btn.addEventListener("pointerenter", onEnter);
       btn.addEventListener("pointerleave", onLeave);
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        btn.removeEventListener("pointerenter", onEnter);
+        btn.removeEventListener("pointerleave", onLeave);
+        if (activeTransfers.get(btn) === rec) activeTransfers.delete(btn);
+        btn.classList.remove("is-downloading");
+        btn.style.removeProperty("--stream-pct");
+        btn.textContent = origText;
+      };
+      rec.finish = finish;
       refresh();
       return {
         controller,
-        update(text) {
+        update(text, pct = null) {
+          if (finished) return;
           rec.liveText = text;
+          if (typeof pct === "number" && Number.isFinite(pct)) {
+            btn.style.setProperty("--stream-pct", `${Math.max(0, Math.min(100, pct))}%`);
+          }
           refresh();
         },
-        finish() {
-          btn.removeEventListener("pointerenter", onEnter);
-          btn.removeEventListener("pointerleave", onLeave);
-          activeTransfers.delete(btn);
-          btn.classList.remove("is-downloading");
-          btn.textContent = origText;
+        finish,
+        abortNow() {
+          controller.abort();
+          finish();
+          hideLoadingWheel();
         },
       };
     }
@@ -6401,7 +6432,7 @@
       // Fast HTTP Range streaming for Annex F Linearized PDFs (parallel 4-way 4 MiB Range chunks!)
       if (useRange) {
         try {
-          const probe = await fetch(url, { headers: { Range: "bytes=0-65535" }, signal });
+          const probe = await fetch(url, { mode: "cors", credentials: "omit", headers: { Range: "bytes=0-65535" }, signal });
           if (probe.status === 206) {
             const cr = probe.headers.get("content-range") || "";
             const m = cr.match(/bytes\s+\d+-\d+\/(\d+)/i);
@@ -6428,9 +6459,10 @@
                 while (nextIdx < ranges.length) {
                   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
                   const [start, end] = ranges[nextIdx++];
-                  const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+                  const r = await fetch(url, { mode: "cors", credentials: "omit", headers: { Range: `bytes=${start}-${end}` }, signal });
                   if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status} on Range ${start}-${end}`);
                   const part = new Uint8Array(await r.arrayBuffer());
+                  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
                   out.set(part.subarray(0, Math.min(part.byteLength, total - start)), start);
                   received += part.byteLength;
                   const pct = Math.min(99, Math.round((received / total) * 100));
@@ -6440,6 +6472,7 @@
                 }
               };
               await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, worker));
+              if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
               if (showCinema) {
                 docWhisper.textContent = `— OPENING ${upperLabel}...`;
                 showCinemaLoading(`OPENING ${upperLabel}…`, `OPENING…`);
@@ -6449,34 +6482,43 @@
             }
           }
         } catch (err) {
-          if (err?.name === "AbortError") throw err;
+          if (err?.name === "AbortError" || signal?.aborted) throw new DOMException("Aborted", "AbortError");
           pushLog("RANGE", `Range probe fallback to full stream (${err?.message || err})`);
         }
       }
 
-      const resp = await fetch(url, { signal });
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const resp = await fetch(url, { mode: "cors", credentials: "omit", signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
       const total = Number(resp.headers.get("content-length") || 0);
       const totalMb = total > 0 ? Math.max(1, Math.round(total / (1024 * 1024))) : approxMb;
       let buf;
       if (resp.body && (total > 1024 * 1024 || total === 0)) {
         const reader = resp.body.getReader();
+        const onAbort = () => { try { void reader.cancel(); } catch {} };
+        signal?.addEventListener("abort", onAbort, { once: true });
         const chunks = [];
         let received = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          received += value.byteLength;
-          const recvMb = Math.round(received / (1024 * 1024));
-          let compact;
-          if (total > 0) {
-            const pct = Math.min(99, Math.round((received / total) * 100));
-            compact = `${recvMb} / ${totalMb} MB · ${pct}%`;
-          } else {
-            compact = `${recvMb} MB…`;
+        try {
+          while (true) {
+            if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+            const { done, value } = await reader.read();
+            if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+            if (done) break;
+            chunks.push(value);
+            received += value.byteLength;
+            const recvMb = Math.round(received / (1024 * 1024));
+            let compact;
+            if (total > 0) {
+              const pct = Math.min(99, Math.round((received / total) * 100));
+              compact = `${recvMb} / ${totalMb} MB · ${pct}%`;
+            } else {
+              compact = `${recvMb} MB…`;
+            }
+            emit(compact);
           }
-          emit(compact);
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
         }
         const merged = new Uint8Array(received);
         let off = 0;
@@ -6589,7 +6631,7 @@
      *   3) Stream the full PDF in parallel 4 MiB Range chunks in the background with a live
      *      red progress bar in the topbar (`Stop` on hover) and hot-swap WASM when done!
      */
-    async function streamRemotePdfViaRange(url, label, { originEl = null, sampleKey = null } = {}) {
+    async function streamRemotePdfViaRange(url, label, { originEl = null, sampleKey = null, knownFileSize = 0 } = {}) {
       if (activeBgStreamAbort) {
         activeBgStreamAbort.abort();
         activeBgStreamAbort = null;
@@ -6601,10 +6643,11 @@
           `${label.toUpperCase()} · READING PDF INDEX VIA RANGE…`,
           `Indexing…`,
           originEl,
-          () => tx.controller.abort(),
+          () => tx.abortNow(),
         );
         const t0 = performance.now();
         const rpdf = new RemoteRangePdf(url, {
+          knownFileSize,
           onLog: (tag, msg) => pushLog(tag, msg),
         });
         const info = await rpdf.open(tx.controller.signal);
@@ -6617,12 +6660,12 @@
         // 1) Prioritize & WAIT for all embedded `/Thumb` images BEFORE entering Grid -> ZERO white pages!
         let decodedThumbs = [];
         if (info.hasThumbs) {
-          tx.update(`Thumbs 0%`);
+          tx.update(`Thumbs 0%`, 0);
           showCinemaLoading(
             `${label.toUpperCase()} · STREAMING ${info.pageCount} THUMBS…`,
             `Thumbs 0%`,
             originEl,
-            () => tx.controller.abort(),
+            () => tx.abortNow(),
           );
           decodedThumbs = await rpdf.streamAllThumbnails({
             signal: tx.controller.signal,
@@ -6630,7 +6673,7 @@
               const pct = Math.min(99, Math.round((doneCount / Math.max(1, totalCount)) * 100));
               const gotMb = (gotBytes / 1048576).toFixed(1);
               const totMb = (totalBytes / 1048576).toFixed(1);
-              tx.update(`Thumbs ${pct}%`);
+              tx.update(`Thumbs ${pct}%`, pct);
               showCinemaLoading(
                 `${label.toUpperCase()} · THUMBS ${doneCount}/${totalCount} (${gotMb}/${totMb} MB · ${pct}%)`,
                 `Thumbs ${pct}%`,
@@ -6737,7 +6780,7 @@
               while (nextIdx < ranges.length) {
                 if (signal.aborted || myDocGen !== docGen) throw new DOMException("Aborted", "AbortError");
                 const [start, end] = ranges[nextIdx++];
-                const r = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+                const r = await fetch(url, { mode: "cors", credentials: "omit", headers: { Range: `bytes=${start}-${end}` }, signal });
                 if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
                 const part = new Uint8Array(await r.arrayBuffer());
                 out.set(part.subarray(0, Math.min(part.byteLength, totalBytes - start)), start);
@@ -6781,12 +6824,19 @@
       const spec = SAMPLES[key];
       if (!spec) return;
       if (originEl && activeTransfers.has(originEl)) {
-        activeTransfers.get(originEl).controller.abort();
+        const rec = activeTransfers.get(originEl);
+        rec.controller.abort();
+        rec.finish?.();
+        hideLoadingWheel();
         return;
       }
       primePageRiffleSound();
       try {
-        const started = await streamRemotePdfViaRange(spec.url, spec.label, { originEl, sampleKey: key });
+        const started = await streamRemotePdfViaRange(spec.url, spec.label, {
+          originEl,
+          sampleKey: key,
+          knownFileSize: spec.fileSize || 0,
+        });
         if (started) return;
       } catch (err) {
         if (err?.name === "AbortError") return;
@@ -6798,10 +6848,10 @@
           signal: tx.controller.signal,
           useRange: true,
           showCinema: true,
-          onCancel: () => tx.controller.abort(),
+          onCancel: () => tx.abortNow(),
           onProgress: (compact) => {
-            const m = compact.match(/(\d+%)/);
-            tx.update(m ? `Streaming ${m[1]}` : `Streaming…`);
+            const m = compact.match(/(\d+)%/);
+            tx.update(m ? `Streaming ${m[1]}%` : `Streaming…`, m ? Number(m[1]) : null);
           },
         });
         tx.finish();
@@ -6823,9 +6873,12 @@
     async function downloadSampleFile(key, btnEl = null) {
       const spec = SAMPLES[key];
       if (!spec) return;
-      // Clicking the Download button again while active cancels the download!
+      // Clicking the Download button again while active cancels immediately & restores button!
       if (btnEl && activeTransfers.has(btnEl)) {
-        activeTransfers.get(btnEl).controller.abort();
+        const rec = activeTransfers.get(btnEl);
+        rec.controller.abort();
+        rec.finish?.();
+        pushLog("ABORT", "download canceled by user");
         return;
       }
       const tx = beginButtonTransfer(btnEl, `Downloading 0%`);
@@ -6835,10 +6888,14 @@
           useRange: true,
           showCinema: false,
           onProgress: (compact) => {
-            const m = compact.match(/(\d+%)/);
-            tx.update(m ? `Downloading ${m[1]}` : `Downloading…`);
+            const m = compact.match(/(\d+)%/);
+            tx.update(m ? `Downloading ${m[1]}%` : `Downloading…`, m ? Number(m[1]) : null);
           },
         });
+        if (tx.controller.signal.aborted) {
+          tx.finish();
+          return;
+        }
         tx.finish();
         const blob = new Blob([buf], { type: "application/pdf" });
         const objUrl = URL.createObjectURL(blob);
@@ -6852,7 +6909,7 @@
         pushLog("DL", `saved ${a.download}`);
       } catch (err) {
         tx.finish();
-        if (err?.name === "AbortError") {
+        if (err?.name === "AbortError" || tx.controller.signal.aborted) {
           pushLog("ABORT", "download canceled by user");
           return;
         }
@@ -6951,10 +7008,24 @@
     });
 
     // `+` Cover Dropdown Menu: Load Local PDF or Paste PDF URL to Stream
+    // Mounted directly on <body> with `position: fixed; z-index: 260` so neither
+    // `.cover-halo`'s clip-path nor `#dither-bg` can ever clip or cover it!
     const btnCoverAdd = document.getElementById("btn-cover-add");
     const coverAddMenu = document.getElementById("cover-add-menu");
     const coverUrlForm = document.getElementById("cover-url-form");
     const coverUrlInput = document.getElementById("cover-url-input");
+    if (coverAddMenu && coverAddMenu.parentElement !== document.body) {
+      document.body.appendChild(coverAddMenu);
+    }
+    const positionCoverAddMenu = () => {
+      if (!coverAddMenu || !btnCoverAdd) return;
+      const r = btnCoverAdd.getBoundingClientRect();
+      const menuW = Math.min(300, window.innerWidth - 24);
+      const left = Math.max(12, Math.min(window.innerWidth - menuW - 12, r.right - menuW));
+      const top = Math.min(window.innerHeight - 160, r.bottom + 10);
+      coverAddMenu.style.left = `${Math.round(left)}px`;
+      coverAddMenu.style.top = `${Math.round(top)}px`;
+    };
     const closeCoverAddMenu = () => {
       coverAddMenu?.classList.remove("open");
       btnCoverAdd?.setAttribute("aria-expanded", "false");
@@ -6962,9 +7033,13 @@
     btnCoverAdd?.addEventListener("click", (e) => {
       e.stopPropagation();
       const willOpen = !coverAddMenu.classList.contains("open");
+      if (willOpen) positionCoverAddMenu();
       coverAddMenu.classList.toggle("open", willOpen);
       btnCoverAdd.setAttribute("aria-expanded", String(willOpen));
       if (willOpen) setTimeout(() => coverUrlInput?.focus(), 20);
+    });
+    window.addEventListener("resize", () => {
+      if (coverAddMenu?.classList.contains("open")) positionCoverAddMenu();
     });
     document.getElementById("btn-cover-open-local")?.addEventListener("click", closeCoverAddMenu);
     coverUrlForm?.addEventListener("submit", (e) => {
@@ -6975,7 +7050,11 @@
       void loadRemotePdfUrl(raw);
     });
     document.addEventListener("click", (e) => {
-      if (coverAddMenu?.classList.contains("open") && !e.target.closest?.(".cover-add-wrap")) {
+      if (
+        coverAddMenu?.classList.contains("open") &&
+        !e.target.closest?.(".cover-add-wrap") &&
+        !e.target.closest?.("#cover-add-menu")
+      ) {
         closeCoverAddMenu();
       }
     });

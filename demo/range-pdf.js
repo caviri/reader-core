@@ -11,13 +11,10 @@ function decodeLatin1(bytes, start = 0, end = bytes.length) {
 }
 
 async function inflateZlib(compressed) {
-  // PDF FlateDecode uses standard zlib (RFC 1950); browser DecompressionStream("deflate")
-  // accepts zlib-wrapped streams natively in Chrome, Safari, Firefox, and Node 20+.
-  const ds = new DecompressionStream("deflate");
-  const writer = ds.writable.getWriter();
-  writer.write(compressed);
-  writer.close();
-  const out = await new Response(ds.readable).arrayBuffer();
+  // PDF FlateDecode uses standard zlib (RFC 1950); piping through DecompressionStream("deflate")
+  // avoids writer backpressure deadlocks in Chrome/Safari/Firefox and works in Node 20+.
+  const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate"));
+  const out = await new Response(stream).arrayBuffer();
   return new Uint8Array(out);
 }
 
@@ -210,11 +207,12 @@ const KW_ENDSTREAM = new Uint8Array([101, 110, 100, 115, 116, 114, 101, 97, 109]
  * CORS + `Accept-Ranges: bytes` server with ZERO sidecar files!
  */
 export class RemoteRangePdf {
-  constructor(url, { fetchFn = fetch, onLog = null } = {}) {
+  constructor(url, { fetchFn = null, onLog = null, knownFileSize = 0 } = {}) {
     this.url = url;
-    this.fetchFn = fetchFn;
+    // Wrap globalThis.fetch so calling it never triggers browser `TypeError: Illegal invocation`!
+    this.fetchFn = fetchFn || ((u, init) => globalThis.fetch(u, init));
     this.onLog = onLog || (() => {});
-    this.fileSize = 0;
+    this.fileSize = knownFileSize > 0 ? knownFileSize : 0;
     this.linearized = false;
     this.xref = new Map(); // objNum -> { type: 1, offset } | { type: 2, stmObj, index }
     this.trailer = null;
@@ -234,7 +232,10 @@ export class RemoteRangePdf {
     const s = Math.max(0, start);
     const e = this.fileSize > 0 ? Math.min(this.fileSize - 1, end) : end;
     if (e < s) return new Uint8Array(0);
-    const resp = await this.fetchFn(this.url, {
+    const fn = this.fetchFn;
+    const resp = await fn(this.url, {
+      mode: "cors",
+      credentials: "omit",
       headers: { Range: `bytes=${s}-${e}` },
       signal,
     });
