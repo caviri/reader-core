@@ -22,6 +22,7 @@ pub(crate) mod pdf;
 pub mod pdf_fast;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pdf_stream;
+pub mod pdf_thumb;
 pub mod ps_vm;
 pub mod raster;
 #[cfg(feature = "wasm")]

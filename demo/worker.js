@@ -5,11 +5,49 @@
 let wasmReady = null;
 let WasmDocCtor = null;
 let doc = null;
+let pageSizes = [];
 
 // Coalesced render queue: latest generation cancels stale queued work immediately.
 let latestGen = 0;
 const queue = [];
 let pumping = false;
+
+function computeFitDimensions(page, maxEdge) {
+  const clamped = Math.max(32, Math.min(3600, Math.round(maxEdge)));
+  const sz = pageSizes[page];
+  if (!sz || !(sz[0] > 0) || !(sz[1] > 0)) return [clamped, clamped];
+  const w = sz[0];
+  const h = sz[1];
+  const longest = Math.max(w, h);
+  let targetW = Math.max(1, Math.round((w * clamped) / longest));
+  let targetH = Math.max(1, Math.round((h * clamped) / longest));
+  const area = targetW * targetH;
+  if (area > 16_000_000) {
+    const shrink = Math.sqrt(16_000_000 / area);
+    targetW = Math.max(1, Math.floor(targetW * shrink));
+    targetH = Math.max(1, Math.floor(targetH * shrink));
+  }
+  return [targetW, targetH];
+}
+
+async function tryDecodeEmbeddedThumb(page, maxEdge) {
+  if (!doc || typeof doc.pageThumbBlob !== "function" || typeof createImageBitmap !== "function") {
+    return null;
+  }
+  const [targetW, targetH] = computeFitDimensions(page, maxEdge);
+  const jpeg = doc.pageThumbBlob(page, targetW, targetH);
+  if (!jpeg || jpeg.byteLength === 0) return null;
+  try {
+    const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }), {
+      resizeWidth: targetW,
+      resizeHeight: targetH,
+      resizeQuality: "high",
+    });
+    return { bitmap, width: bitmap.width, height: bitmap.height };
+  } catch {
+    return null;
+  }
+}
 
 async function ensureWasm() {
   if (wasmReady) return wasmReady;
@@ -39,6 +77,31 @@ async function pumpQueue() {
       }
       try {
         const t0 = performance.now();
+        // Fast path: decode ISO 32000-1 `/Thumb` JPEG off-thread via browser native decoder
+        // when requested size fits within the embedded thumbnail (e.g. 160 px & 480 px buckets).
+        const thumbHit = await tryDecodeEmbeddedThumb(msg.page, msg.maxEdge);
+        if (thumbHit) {
+          const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
+          if (typeof msg.gen === "number" && msg.gen < latestGen) {
+            thumbHit.bitmap.close();
+            self.postMessage({ id: msg.id, ok: false, canceled: true });
+            continue;
+          }
+          self.postMessage(
+            {
+              id: msg.id,
+              ok: true,
+              width: thumbHit.width,
+              height: thumbHit.height,
+              bitmap: thumbHit.bitmap,
+              elapsedMs,
+              fromThumb: true,
+            },
+            [thumbHit.bitmap],
+          );
+          continue;
+        }
+
         const rendered = doc.renderPage(msg.page, msg.maxEdge);
         const width = rendered.width;
         const height = rendered.height;
@@ -134,7 +197,79 @@ self.onmessage = async (event) => {
       for (let i = 0; i < pageCount; i += 1) {
         sizes[i] = [doc.pageWidth(i), doc.pageHeight(i)];
       }
-      self.postMessage({ id: msg.id, ok: true, pageCount, sizes });
+      pageSizes = sizes;
+      let embeddedThumbEdge = 0;
+      if (pageCount > 0 && typeof doc.pageThumbBlob === "function") {
+        for (const edge of [256, 160]) {
+          const [pw0, ph0] = computeFitDimensions(0, edge);
+          const probe = doc.pageThumbBlob(0, pw0, ph0);
+          if (probe && probe.byteLength > 0) {
+            embeddedThumbEdge = edge;
+            break;
+          }
+        }
+      }
+      self.postMessage({
+        id: msg.id,
+        ok: true,
+        pageCount,
+        sizes,
+        hasEmbeddedThumbs: embeddedThumbEdge > 0,
+        embeddedThumbEdge,
+      });
+    } catch (err) {
+      self.postMessage({
+        id: msg.id,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.op === "thumbBatch") {
+    try {
+      await ensureWasm();
+      if (!doc || typeof doc.pageThumbBlob !== "function" || typeof createImageBitmap !== "function") {
+        self.postMessage({ id: msg.id, ok: true, items: [], elapsedMs: 0 });
+        return;
+      }
+      const t0 = performance.now();
+      const reqPages = Array.isArray(msg.pages) ? msg.pages : [];
+      const maxEdge = typeof msg.maxEdge === "number" ? msg.maxEdge : 160;
+      const rawJobs = [];
+      for (let i = 0; i < reqPages.length; i += 1) {
+        const p = reqPages[i];
+        const [tw, th] = computeFitDimensions(p, maxEdge);
+        const jpeg = doc.pageThumbBlob(p, tw, th);
+        if (jpeg && jpeg.byteLength > 0) {
+          rawJobs.push({ page: p, tw, th, jpeg });
+        }
+      }
+      const decoded = await Promise.all(
+        rawJobs.map(async (j) => {
+          try {
+            const bitmap = await createImageBitmap(new Blob([j.jpeg], { type: "image/jpeg" }), {
+              resizeWidth: j.tw,
+              resizeHeight: j.th,
+              resizeQuality: "medium",
+            });
+            return { page: j.page, width: bitmap.width, height: bitmap.height, bitmap };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const items = [];
+      const transfer = [];
+      for (const item of decoded) {
+        if (item) {
+          items.push(item);
+          transfer.push(item.bitmap);
+        }
+      }
+      const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
+      self.postMessage({ id: msg.id, ok: true, items, elapsedMs }, transfer);
     } catch (err) {
       self.postMessage({
         id: msg.id,

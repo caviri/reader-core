@@ -259,6 +259,13 @@ impl FastPdf {
             })
     }
 
+    /// Raw JPEG bytes of the page's ISO 32000-1 §12.3.4 `/Thumb` stream when
+    /// eligible for `(req_w, req_h)`.
+    pub fn thumb_jpeg_bytes(&self, index: usize, req_w: u32, req_h: u32) -> Option<Vec<u8>> {
+        let page = self.pdf.pages().get(index)?;
+        crate::pdf_thumb::extract_thumb_jpeg_bytes(page, req_w, req_h)
+    }
+
     /// Render a page fitted so its longest side is `side` pixels.
     pub fn render_fit(&self, index: usize, side: u32) -> Result<Raster> {
         let mut session = FastSessionCache::new();
@@ -377,6 +384,10 @@ impl FastPdf {
             requested: index,
             total,
         })?;
+
+        if let Some(raster) = crate::pdf_thumb::try_render_page_thumb(page, width, height) {
+            return Ok(raster);
+        }
 
         let (wpt, hpt) = page.render_dimensions();
         let sx = width as f64 / f64::from(wpt).max(f64::MIN_POSITIVE);

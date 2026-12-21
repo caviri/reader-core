@@ -83,6 +83,13 @@ impl WasmDoc {
         self.inner.page_size(page).map(|(_, h)| h).unwrap_or(792.0)
     }
 
+    /// Raw JPEG bytes of the page's ISO 32000-1 §12.3.4 `/Thumb` stream when
+    /// eligible for `(req_w, req_h)`, for off-thread `createImageBitmap` decoding.
+    #[wasm_bindgen(js_name = pageThumbBlob)]
+    pub fn page_thumb_blob(&self, page: usize, req_w: u32, req_h: u32) -> Option<Vec<u8>> {
+        self.inner.thumb_jpeg_bytes(page, req_w, req_h)
+    }
+
     /// Render 0-based `page` fitted so its longest edge is `maxEdge` pixels
     /// (up to 3600 px, safely capped at <= 16 MP total pixels).
     #[wasm_bindgen(js_name = renderPage)]

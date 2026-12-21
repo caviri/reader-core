@@ -3299,6 +3299,8 @@
     let overviewDbPromise = null;
     let docFingerprint = "";
     let docOverviewEdge = 160;
+    let docHasEmbeddedThumbs = false;
+    let embedThumbHydrating = false;
     let warmIdleHandle = 0;
     let warmInFlight = false;
 
@@ -3411,6 +3413,101 @@
         }
       } catch {
         // Non-fatal
+      }
+    }
+
+    /**
+     * Instantaneous Tier 0 Grid hydration from ISO 32000-1 §12.3.4 PDF `/Thumb` streams.
+     * Extracts 24 tiny JPEG thumbnails per batch in WASM and decodes them in parallel on
+     * the browser's native multi-threaded `createImageBitmap` pool, painting every page in
+     * the grid within ~150-300 ms while higher-resolution buckets stream in seamlessly.
+     */
+    async function hydrateEmbeddedThumbs(fp, myDocGen) {
+      if (!docHasEmbeddedThumbs || pageCount === 0 || !workerPool[0]?.ready) return;
+      embedThumbHydrating = true;
+      const t0 = performance.now();
+      try {
+        const maxPages = IS_MOBILE_DEVICE ? Math.min(pageCount, MAX_OVERVIEW_BITMAPS) : pageCount;
+        // Order: visible Grid/Strip pages first, then remaining pages sequentially.
+        const ordered = [];
+        const seen = new Set();
+        for (const p of visibleStripPages) {
+          if (p >= 0 && p < pageCount && !overviewCache.has(p) && !seen.has(p)) {
+            ordered.push(p);
+            seen.add(p);
+          }
+        }
+        for (let p = 0; p < pageCount && ordered.length < maxPages; p += 1) {
+          if (!overviewCache.has(p) && !seen.has(p)) {
+            ordered.push(p);
+            seen.add(p);
+          }
+        }
+        const BATCH = 24;
+        let loaded = 0;
+        for (let i = 0; i < ordered.length; i += BATCH) {
+          if (myDocGen !== docGen || !workerPool[0]?.ready) return;
+          const batch = ordered.slice(i, i + BATCH).filter((p) => !overviewCache.has(p));
+          if (batch.length === 0) continue;
+          let res;
+          try {
+            res = await callSpecificWorker(workerPool[0], {
+              op: "thumbBatch",
+              pages: batch,
+              maxEdge: docOverviewEdge,
+            });
+          } catch {
+            return;
+          }
+          if (myDocGen !== docGen) {
+            if (res?.items) {
+              for (const item of res.items) {
+                if (item?.bitmap) item.bitmap.close();
+              }
+            }
+            return;
+          }
+          const items = res?.items ?? [];
+          for (const item of items) {
+            if (!item?.bitmap) continue;
+            if (overviewCache.has(item.page)) {
+              item.bitmap.close();
+              continue;
+            }
+            const entry = { edge: docOverviewEdge, bitmap: item.bitmap };
+            overviewCache.set(item.page, entry);
+            loaded += 1;
+            if (item.page === 0 && vaultCoverCapturedForDoc !== myDocGen) {
+              vaultCoverCapturedForDoc = myDocGen;
+              void saveVaultCoverThumb(fp, item.bitmap);
+            }
+            const leaf = stripLeaves.get(item.page);
+            if (leaf && leaf.drawnEdge === 0) {
+              paintEntryAtomically(leaf.canvas, entry, leaf);
+            }
+            if (mode === "page") {
+              const sp = getSpreadForPage(currentPage);
+              if (sp[0] === item.page && pagePaintState.drawnEdge === 0) {
+                pagePaintState.page = item.page;
+                paintEntryAtomically(pageCanvas, entry, pagePaintState);
+              } else if (sp.length === 2 && sp[1] === item.page && pagePaintStateRight.drawnEdge === 0) {
+                pagePaintStateRight.page = item.page;
+                paintEntryAtomically(pageCanvasRight, entry, pagePaintStateRight);
+              }
+            }
+          }
+          evictOverviewIfNeeded();
+          scheduleLogsRender();
+        }
+        if (loaded > 0 && myDocGen === docGen) {
+          const ms = Math.round(performance.now() - t0);
+          pushLog("THUMB", `hydrated ${loaded}/${pageCount} embedded PDF /Thumb overviews in ${ms} ms`);
+        }
+      } finally {
+        if (myDocGen === docGen) {
+          embedThumbHydrating = false;
+          pumpPool();
+        }
       }
     }
 
@@ -3528,7 +3625,7 @@
         }
         overviewCache.set(page, entry);
         evictOverviewIfNeeded();
-        if (entry.bitmap) void persistOverviewBitmap(fp, page, entry.bitmap);
+        if (entry.bitmap && !docHasEmbeddedThumbs) void persistOverviewBitmap(fp, page, entry.bitmap);
         return entry;
       }
 
@@ -3764,6 +3861,11 @@
         const job = rec.pending.get(msg.id);
         if (!job) {
           if (msg.bitmap) msg.bitmap.close();
+          if (Array.isArray(msg.items)) {
+            for (const item of msg.items) {
+              if (item?.bitmap) item.bitmap.close();
+            }
+          }
           return;
         }
         rec.pending.delete(msg.id);
@@ -3816,6 +3918,9 @@
     }
 
     function pumpPool() {
+      // While the ~150ms embedded `/Thumb` batch hydration is populating the whole Grid,
+      // keep the single worker free so a heavy full-res decode never stalls overview pop-in.
+      if (embedThumbHydrating && workerPool.length === 1) return;
       for (let i = 0; i < workerPool.length; i += 1) {
         const rec = workerPool[i];
         if (!rec.ready || rec.busy) continue;
@@ -4810,10 +4915,10 @@
         return;
       }
       // Two-pass progressive paint: if this visible page is still completely white (0 px)
-      // and we want a hi-res bucket, rush a fast 160 px thumbnail FIRST so it pops in
+      // and we want a hi-res bucket, rush a fast overview thumbnail FIRST so it pops in
       // immediately with zero white waiting, then sharpen in place!
       if (
-        (mode === "strip" || mode === "grid") &&
+        (mode === "strip" || mode === "grid" || docHasEmbeddedThumbs) &&
         currentDrawn === 0 &&
         !overviewCache.has(pageIdx) &&
         bucket > docOverviewEdge &&
@@ -5527,11 +5632,18 @@
         docName = title.replace(/\.pdf$/i, "");
         pageCount = res.pageCount;
         pageSizes = res.sizes;
+        docHasEmbeddedThumbs = Boolean(res.hasEmbeddedThumbs);
+        embedThumbHydrating = docHasEmbeddedThumbs;
         docFingerprint = `${docName}:${docBytes}`;
-        docOverviewEdge = pageCount <= 120 ? 160 : 144;
+        docOverviewEdge = docHasEmbeddedThumbs
+          ? Math.min(IS_MOBILE_DEVICE ? 160 : 256, res.embeddedThumbEdge || 160)
+          : (pageCount <= 120 ? 160 : 144);
         vaultCoverCapturedForDoc = -1;
         void savePdfToVault(docFingerprint, docName, docBytes, pageCount, vaultCopy, sampleKey);
-        pushLog("OPEN", `${docName} (${pageCount}p, ${(docBytes / 1048576).toFixed(1)} MB) · ${workerPool.length} workers`);
+        pushLog(
+          "OPEN",
+          `${docName} (${pageCount}p, ${(docBytes / 1048576).toFixed(1)} MB) · ${workerPool.length} workers${docHasEmbeddedThumbs ? " · PDF /Thumb" : ""}`,
+        );
         currentPage = 0;
         stripZoom = 1.0;
         gridZoom = 0.58;
@@ -5547,10 +5659,14 @@
         playPageRiffleSound();
         setMode("grid");
         hideLoadingWheel();
-        void hydrateOverviewsFromIdb(docFingerprint, docGen).then(() => {
-          if (overviewCache.size > 0) pushLog("IDB", `hydrated ${overviewCache.size} cached overviews`);
-        });
-        scheduleOverviewWarm(220);
+        if (docHasEmbeddedThumbs) {
+          void hydrateEmbeddedThumbs(docFingerprint, docGen);
+        } else {
+          void hydrateOverviewsFromIdb(docFingerprint, docGen).then(() => {
+            if (overviewCache.size > 0) pushLog("IDB", `hydrated ${overviewCache.size} cached overviews`);
+          });
+        }
+        scheduleOverviewWarm(docHasEmbeddedThumbs ? 400 : 220);
         controlsToast.showOnce?.();
       } catch (err) {
         hideLoadingWheel();
