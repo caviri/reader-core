@@ -302,6 +302,84 @@
       flex: 1 1 0;
     }
 
+    /* Quiet tucked-away experimental footer inside the `...` overflow menu */
+    .more-lab-sep {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-top: 4px;
+      padding-top: 8px;
+      border-top: 1px dashed color-mix(in srgb, var(--ink) 24%, transparent);
+      font-size: 8.5px;
+      font-weight: 700;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--muted);
+      opacity: 0.65;
+      user-select: none;
+    }
+
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn {
+      min-height: 28px;
+      padding: 4px 8px;
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      opacity: 0.66;
+    }
+
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn::before {
+      border-width: 1.1px;
+      border-style: dashed;
+      border-color: color-mix(in srgb, var(--ink) 42%, transparent);
+      background: transparent;
+    }
+
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn:hover:not(:disabled),
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn:focus-visible {
+      opacity: 1;
+      color: var(--bg);
+    }
+
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn:hover:not(:disabled)::before,
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn:focus-visible::before {
+      background: var(--ink);
+      border-style: solid;
+      border-color: var(--ink);
+    }
+
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn.is-downloading {
+      opacity: 1;
+      color: var(--ink);
+    }
+
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn.is-downloading::before {
+      border-style: solid;
+      border-color: var(--accent);
+      background: transparent;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      header.ink-bar .more-menu .ink-btn.more-quiet-btn.is-downloading:hover:not(:disabled) {
+        color: var(--paper);
+      }
+
+      header.ink-bar .more-menu .ink-btn.more-quiet-btn.is-downloading:hover:not(:disabled)::before {
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+    }
+
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn.is-downloading.stop-armed {
+      color: var(--paper);
+    }
+
+    header.ink-bar .more-menu .ink-btn.more-quiet-btn.is-downloading.stop-armed::before {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+
     /* Organic hand-drawn buttons — ZERO straight CSS borders */
     .ink-btn {
       position: relative;
@@ -1929,6 +2007,10 @@
       .more-menu .mobile-only-item {
         display: inline-flex;
       }
+      header.ink-bar .more-menu .ink-btn.more-quiet-btn {
+        min-height: 36px;
+        font-size: 9.5px;
+      }
       .strip-stage,
       .strip-stage.is-grid {
         padding: 0;
@@ -2119,7 +2201,8 @@
             <button id="btn-sfx" class="ink-btn active" title="Toggle 35mm slide projector click">SFX: ON</button>
             <button id="btn-logs" class="ink-btn" title="Toggle live loading & cache logs">Logs</button>
             <button id="btn-controls" class="ink-btn">? Controls</button>
-            <button id="btn-sample-wec" class="ink-btn" data-sample="whole-earth">Stream Whole Earth &middot; 431 MB</button>
+            <div class="more-lab-sep" aria-hidden="true"><span>experimental</span></div>
+            <button id="btn-sample-wec" class="ink-btn more-quiet-btn" role="menuitem" data-sample="whole-earth" title="Experimental HTTP Range streaming (WIP)">Stream Whole Earth &middot; wip</button>
           </div>
         </div>
       </div>
@@ -2146,7 +2229,6 @@
                     fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round" />
             </svg>
             <div class="cover-actions">
-              <button id="btn-stream-wec" class="ink-btn" data-sample="whole-earth">Stream Whole Earth</button>
               <button id="btn-download-wec" class="ink-btn" data-download-sample="whole-earth">Download Whole Earth</button>
               <div class="cover-add-wrap">
                 <button id="btn-cover-add" class="ink-btn accent-btn cover-add-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Open local PDF or paste URL to stream">+</button>
@@ -7120,7 +7202,15 @@
     }
 
     document.querySelectorAll("[data-sample]").forEach((el) => {
-      el.addEventListener("click", () => void loadSample(el.dataset.sample, el));
+      el.addEventListener("click", () => {
+        const activeRec = activeTransfers.get(el);
+        const willArmOnly = Boolean(activeRec && !CAN_TRUE_HOVER && !activeRec.armed);
+        if (!willArmOnly) {
+          moreMenu?.classList.remove("open");
+          btnMore?.setAttribute("aria-expanded", "false");
+        }
+        void loadSample(el.dataset.sample, el);
+      });
     });
     document.querySelectorAll("[data-download-sample]").forEach((el) => {
       el.addEventListener("click", () => void downloadSampleFile(el.dataset.downloadSample, el));
@@ -8421,10 +8511,6 @@
     btnControls.addEventListener("click", () => {
       closeMoreMenu();
       controlsToast.show();
-    });
-
-    document.querySelectorAll("[data-sample]").forEach((el) => {
-      el.addEventListener("click", () => closeMoreMenu());
     });
 
     btnPaired.addEventListener("click", () => {
