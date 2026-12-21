@@ -345,7 +345,9 @@ impl Canvas {
         {
             return false;
         }
-        let Some((mut bounds, has_joins)) = path.linear_contours(state.ctm) else {
+        let Some((mut bounds, has_joins)) =
+            path.linear_contours(state.ctm, crate::winding::MAX_SEGMENTS)
+        else {
             return false;
         };
         // Bound the work by the pen's footprint. A column norm times

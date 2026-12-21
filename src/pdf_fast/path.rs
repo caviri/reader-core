@@ -2,7 +2,9 @@
 //! only the points each command uses. A line needs one point, a close none.
 //! Both winding sweeps can revisit the same geometry without expanding it.
 
-use hayro::vello_cpu::kurbo::{stroke, Affine, BezPath, PathEl, Point, Rect, Stroke, StrokeOpts};
+use hayro::vello_cpu::kurbo::{
+    stroke, Affine, BezPath, PathEl, Point, Rect, Stroke, StrokeOpts, Vec2,
+};
 
 use super::GIANT_PATH_SEGMENTS;
 
@@ -86,10 +88,17 @@ impl Path {
     /// Bounds and presence of joins for a compound linear path. Leave
     /// point contours to the cap renderer and long unsplittable paths
     /// to the original stroker.
-    pub(super) fn linear_contours(&self, transform: Affine) -> Option<(Rect, bool)> {
+    pub(super) fn linear_contours(
+        &self,
+        transform: Affine,
+        edge_limit: usize,
+    ) -> Option<(Rect, bool)> {
         let mut moves = 0;
         let mut length = 0;
         let mut origin = Point::ZERO;
+        let mut current = Point::ZERO;
+        let mut previous = Vec2::ZERO;
+        let mut edges = 0;
         let mut point = false;
         let mut bounds = Rect::new(
             f64::INFINITY,
@@ -107,18 +116,36 @@ impl Path {
                     length = 0;
                     point = true;
                     origin = p;
+                    current = p;
+                    previous = Vec2::ZERO;
+                    // Two end caps, or one close on each side of a loop.
+                    edges += 2;
                     p
                 }
-                PathEl::LineTo(p) => {
-                    point &= p == origin;
-                    p
-                }
+                PathEl::LineTo(p) => p,
                 PathEl::ClosePath => origin,
                 _ => return None,
             };
+            // Count a lower bound before allocating the sweep. Each real
+            // segment has two sides. A turn of at least 90 degrees adds
+            // a join on both sides, even with the cheapest bevel. Leave
+            // shallow turns and curve subdivision to the exact limit.
+            if p != current {
+                let direction = p - current;
+                edges += 2;
+                if previous != Vec2::ZERO && previous.dot(direction) <= 0. {
+                    edges += 2;
+                }
+                previous = direction;
+                current = p;
+                point = false;
+            }
+            if matches!(el, PathEl::ClosePath) {
+                previous = Vec2::ZERO;
+            }
             bounds = bounds.union_pt(transform * p);
             length += 1;
-            if length > STROKE_ELEMENTS {
+            if length > STROKE_ELEMENTS || edges > edge_limit {
                 return None;
             }
         }
@@ -169,6 +196,21 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_budget_counts_edges_and_turns_but_not_repeated_points() {
+        let mut path = Path::default();
+        for x in [0., 10.] {
+            path.move_to(Point::new(x, 0.));
+            path.line_to((x, 0.));
+            path.line_to((x, 2.));
+            path.line_to((x, 2.));
+            path.line_to((x + 2., 2.));
+        }
+        // Each contour has two caps, four sides and a pair of joins.
+        assert!(path.linear_contours(Affine::IDENTITY, 15).is_none());
+        assert!(path.linear_contours(Affine::IDENTITY, 16).is_some());
+    }
 
     #[test]
     fn packed_commands_continue_the_same_contour() {
