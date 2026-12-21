@@ -563,3 +563,33 @@ fn a_page_with_a_soft_mask_is_not_started_on_the_device() {
     assert_eq!(drawn.path, Some(RenderPath::Hayro));
     assert!(off_from_hayro(&pdf, &drawn) < 0.5);
 }
+
+// ---------------------------------------------------------------------------
+// Giant paths (analytical scanline rasteriser)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_giant_path_with_overlapping_stripes_matches_hayro() {
+    // 42,000 segments in one filled path (exceeding GIANT_PATH_SEGMENTS = 40,000):
+    // 10,500 rectangles drawn across [20..180] x [20..180], alternating NonZero overlaps.
+    let mut content = String::from("0.1 0.3 0.7 rg\n");
+    for k in 0..10_500u32 {
+        let y = 20.0 + (k % 160) as f64;
+        let x = 20.0 + ((k / 160) % 16) as f64 * 10.0;
+        content.push_str(&format!(
+            "{x:.1} {y:.1} m {:.1} {y:.1} l {:.1} {:.1} l {x:.1} {:.1} l h\n",
+            x + 12.0,
+            x + 12.0,
+            y + 1.5,
+            y + 1.5,
+        ));
+    }
+    content.push_str("f\n");
+    let pdf = one_page(SQUARE, "<< >>", &content, vec![]);
+    let drawn = draw(&pdf, 400);
+    assert_eq!(drawn.path, Some(RenderPath::FastVector));
+    assert!(
+        off_from_hayro(&pdf, &drawn) < 0.5,
+        "giant path scanline rasteriser must match hayro"
+    );
+}
