@@ -12,9 +12,12 @@
 //! - Multi-threaded Type 5 (lattice-form Gouraud) mesh rasterizer (`gouraud_mesh`).
 //!   Free-form, Coons and tensor-product meshes are drawn by `hayro`.
 
+mod crowded_fill;
+mod dense_page;
 pub mod error;
 mod form_cache;
 mod gouraud_mesh;
+mod page_canvas;
 #[cfg(not(target_arch = "wasm32"))]
 mod parallel_deflate;
 pub(crate) mod pdf;
