@@ -215,6 +215,7 @@
     }
 
     header.ink-bar .ink-btn.active::before,
+    body.paper-mode header.ink-bar .ink-btn.active::before,
     header.ink-bar .ink-btn:hover:not(:disabled)::before {
       background: var(--ink);
     }
@@ -857,11 +858,6 @@
     }
     @media (prefers-reduced-motion: reduce) {
       .vault-card { animation: none; }
-    }
-    @media (max-width: 640px) {
-      .vault-grid { gap: 26px 18px; }
-      .vault-card { width: 136px; }
-      .vault-cover-wrap { width: 128px; }
     }
 
     .hint-box {
@@ -1985,131 +1981,421 @@
       }
     }
 
-    @media (max-width: 768px) {
+    /* ------------------------------------------------------------------
+       Small screens. --sat is the notch / Dynamic Island inset; --dock-b is
+       the one line every bottom control sits on, tucked close to the home
+       indicator instead of a full inset above it.
+       ------------------------------------------------------------------ */
+    :root {
+      --sat: env(safe-area-inset-top, 0px);
+      --sab: env(safe-area-inset-bottom, 0px);
+      --sal: env(safe-area-inset-left, 0px);
+      --sar: env(safe-area-inset-right, 0px);
+    }
+
+    /* Reading on a phone or in a standalone window: the ticker belongs to the
+       cover, so the desk takes the whole screen and the top bar floats on it. */
+    @media (max-width: 768px), (display-mode: standalone), (max-height: 500px) and (pointer: coarse) {
+      :root {
+        --dock-b: max(12px, calc(var(--sab) - 8px));
+      }
+      body {
+        --band: var(--bg);
+      }
+      .marquee-bar {
+        padding: calc(5px + var(--sat)) 0 5px;
+        background: linear-gradient(var(--band) var(--sat), var(--ink) var(--sat));
+        transition: opacity 260ms ease;
+      }
+      body:not(.on-cover) .marquee-bar {
+        display: none;
+      }
+      body:has(.secret-vault.is-open) .marquee-bar {
+        opacity: 0;
+        pointer-events: none;
+      }
       header.ink-bar {
-        padding: 8px max(10px, env(safe-area-inset-right, 0px)) 20px max(10px, env(safe-area-inset-left, 0px));
+        top: 0;
+        padding-top: calc(8px + var(--sat));
+      }
+      /* Behind the clock: a steady band in the theme colour. Below it: the
+         Bayer ramp at an exact 2px per row, so the dots stay square. */
+      .ink-bar-dither {
+        inset: var(--sat) 0 auto 0;
+        height: 88px;
+        background-size: 8px 88px;
+      }
+      .ink-bar-dither::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 100%;
+        height: var(--sat);
+        background: color-mix(in srgb, var(--band) 86%, transparent);
+      }
+      .more-menu {
+        max-height: calc(100dvh - var(--sat) - var(--dock-b) - 64px);
+      }
+      .page-float-nav,
+      .ink-trail {
+        bottom: var(--dock-b);
+      }
+      .vault-head {
+        padding-top: calc(8px + var(--sat));
+      }
+      .vault-version {
+        bottom: var(--dock-b);
+      }
+      .cinema-whisper {
+        bottom: calc(24px + var(--dock-b));
+      }
+      .logs-modal,
+      .logs-rec-pill {
+        bottom: calc(var(--dock-b) + 54px);
+      }
+    }
+
+    @media (display-mode: standalone) {
+      /* iOS only: there the status bar text is always white, so the Paper
+         theme keeps an ink band behind the clock, and 100dvh can come up
+         short of the screen on launch, leaving a dead strip below. */
+      @supports (-webkit-touch-callout: none) {
+        html, body, .app-shell { height: 100vh; }
+        body.paper-mode { --band: #121210; }
+      }
+    }
+
+    /* Phones in either orientation */
+    @media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
+      header.ink-bar {
+        padding: calc(4px + var(--sat)) max(12px, var(--sar)) 12px max(12px, var(--sal));
         gap: 6px;
       }
       .brand {
-        padding: 2px 7px;
+        padding: 2px 8px;
+        margin-left: -8px;
         gap: 6px;
         flex: 0 1 auto;
         min-width: 0;
       }
       .brand-title {
-        font-size: 13px;
-        letter-spacing: 0.05em;
+        font-size: 14px;
+        letter-spacing: 0.02em;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 100%;
+        min-height: 40px;
+        padding: 0 2px;
       }
-      .doc-whisper { display: none; }
       .controls {
         gap: 5px;
         flex: 0 0 auto;
       }
       .ink-btn {
         min-height: 40px;
-        padding: 5px 8px;
-        font-size: 10px;
-        letter-spacing: 0.05em;
+        padding: 5px 9px;
+        font-size: 11px;
+        letter-spacing: 0.03em;
       }
       .ink-btn.compact {
-        min-width: 38px;
+        min-width: 40px;
         padding: 5px 8px;
       }
+      header.ink-bar .ink-btn::before {
+        inset: 3px 0;
+        border-width: 1.3px;
+      }
+      /* The view button cycles, it is not an on/off state: outline it, and
+         leave the solid fill to Paired, which is one. */
+      #btn-mode.active,
+      #btn-mode.active:hover {
+        color: var(--ink);
+      }
+      header.ink-bar #btn-mode.active::before,
+      header.ink-bar #btn-mode.active:hover::before {
+        background: rgba(13, 13, 12, 0.84);
+      }
+      body.paper-mode header.ink-bar #btn-mode.active::before,
+      body.paper-mode header.ink-bar #btn-mode.active:hover::before {
+        background: rgba(242, 239, 233, 0.88);
+      }
+
+      .more-menu {
+        width: min(292px, calc(100vw - 24px));
+        padding: 14px 13px;
+        gap: 7px;
+      }
+      .more-menu.open {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+      }
+      .more-menu > .more-row,
+      .more-menu > #btn-text-mode-mobile,
+      .more-menu > [data-sample] {
+        grid-column: 1 / -1;
+      }
+      .more-menu .ink-btn {
+        min-height: 42px;
+      }
+
+      .page-float-nav {
+        left: max(12px, var(--sal));
+        right: calc(max(12px, var(--sar)) + 54px);
+        transform: none;
+        max-width: none;
+        height: 44px;
+        gap: 4px;
+        padding: 0 5px;
+      }
+      .page-float-nav .ink-btn {
+        min-height: 40px;
+        min-width: 46px;
+        flex: 0 0 auto;
+      }
+      .page-float-nav .ink-btn::before {
+        inset: 3px 0;
+        border-width: 1.3px;
+      }
+      .page-counter {
+        flex: 1 1 auto;
+        text-align: center;
+        font-size: 12px;
+        letter-spacing: 0.03em;
+        padding: 0 4px;
+      }
+
+      .ink-trail {
+        left: max(12px, var(--sal));
+        right: calc(max(12px, var(--sar)) + 56px);
+        height: 44px;
+        gap: 10px;
+      }
+      .ink-trail-svg {
+        width: 0;
+        min-width: 0;
+      }
+      .ink-trail-label {
+        padding: 5px 9px;
+        font-size: 11px;
+        letter-spacing: 0.06em;
+        color: var(--ink);
+        background: color-mix(in srgb, var(--paper) 92%, transparent);
+        border-radius: 140px 14px 150px 14px / 14px 145px 14px 135px;
+      }
+      .ink-trail-label#trail-right {
+        display: none;
+      }
+
+      .cover-credit a {
+        display: inline-block;
+        white-space: nowrap;
+        padding: 3px 0;
+      }
+      .hint-box {
+        max-height: 26dvh;
+        overflow-y: auto;
+      }
+      /* Under 16px, iOS zooms the page when the field takes focus */
+      .cover-url-input {
+        font-size: 16px;
+      }
+
+      .vault-head {
+        padding: calc(6px + var(--sat)) max(12px, var(--sar)) 18px max(12px, var(--sal));
+        gap: 8px;
+      }
+      .vault-head-left {
+        gap: 8px;
+      }
+      .vault-head .ink-btn {
+        flex: 0 0 auto;
+        white-space: nowrap;
+      }
+      .vault-head-badge {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 2px;
+        padding: 5px 10px;
+      }
+      .vault-title {
+        font-size: 11.5px;
+        letter-spacing: 0.1em;
+      }
+      .vault-meta {
+        max-width: 100%;
+        font-size: 10px;
+        letter-spacing: 0.04em;
+      }
+      .vault-scroll {
+        padding-top: calc(76px + var(--sat));
+        padding-bottom: calc(52px + var(--dock-b));
+      }
+    }
+
+    /* Phones held upright */
+    @media (max-width: 768px) {
+      .doc-whisper { display: none; }
       #btn-text-mode {
         display: none;
       }
       .more-menu .mobile-only-item {
         display: inline-flex;
       }
-      header.ink-bar .more-menu .ink-btn.more-quiet-btn {
-        min-height: 36px;
-        font-size: 9.5px;
-      }
-      .strip-stage,
-      .strip-stage.is-grid {
-        padding: 0;
-      }
       .strip-track {
         gap: 16px 18px;
         padding: 28vh 36vw;
       }
-      .strip-track.is-grid {
-        padding: 100vh 100vw;
-        padding: 100dvh 100vw;
-      }
       .cover-content {
-        width: min(94vw, 520px);
-        padding: 12px 6px;
+        width: min(100%, 520px);
+        padding: 12px 20px;
       }
       .cover-halo {
         width: 100%;
-        padding: 24px 16px 20px;
+        padding: 34px 22px 26px;
+      }
+      .cover-halo::before {
+        background: color-mix(in srgb, var(--bg) 91%, transparent);
+      }
+      .cover-brand {
+        margin-bottom: 16px;
+      }
+      .cover-title {
+        font-size: clamp(33px, 10.6vw, 60px);
+        line-height: 0.98;
+        letter-spacing: -0.035em;
+        text-wrap: balance;
+      }
+      .cover-underline {
+        width: 72%;
+        margin: 16px auto 26px;
       }
       .cover-actions {
-        flex-direction: column;
+        flex-wrap: nowrap;
+        align-items: stretch;
         width: 100%;
-        gap: 10px;
+        gap: 8px;
       }
       .cover-actions .ink-btn {
-        width: 100%;
-        min-height: 46px;
-        font-size: 11px;
+        min-height: 50px;
       }
-      .ink-trail-label#trail-right {
-        display: none;
+      #btn-sample-wec-cover {
+        flex: 1 1 auto;
+        min-width: 0;
+        line-height: 1.35;
+        text-wrap: balance;
+      }
+      .cover-add-btn {
+        min-width: 52px;
+        font-size: 22px;
+      }
+      .cover-credit {
+        margin-top: 22px;
+        font-size: 10.5px;
+        line-height: 1.5;
+        letter-spacing: 0.05em;
+      }
+      .vault-grid {
+        gap: 30px 16px;
+      }
+      .vault-card {
+        width: min(168px, calc(50% - 8px));
+      }
+      .vault-cover-wrap {
+        width: 92%;
+      }
+      .vault-card-title {
+        max-width: 100%;
+      }
+      .vault-card-label {
+        background: color-mix(in srgb, var(--bg) 91%, transparent);
+      }
+    }
+
+    /* Short phones: same cover, less air */
+    @media (max-width: 768px) and (max-height: 700px) {
+      .cover-halo {
+        padding: 26px 20px 20px;
+      }
+      .cover-brand {
+        margin-bottom: 11px;
+      }
+      .cover-underline {
+        margin: 11px auto 18px;
+      }
+      .cover-credit {
+        margin-top: 15px;
+      }
+    }
+
+    /* Phones held sideways: height is the scarce side, so the page controls
+       stand in the empty margin beside the sheet instead of lying across it. */
+    @media (max-height: 500px) and (pointer: coarse) and (min-width: 560px) {
+      .doc-whisper {
+        max-width: 18vw;
       }
       .page-float-nav {
-        gap: 5px;
-        padding: 4px 8px;
-        left: max(12px, env(safe-area-inset-left, 0px));
-        transform: none;
-        max-width: calc(100vw - 74px);
+        top: 50%;
+        right: auto;
+        bottom: auto;
+        transform: translateY(-50%);
+        flex-direction: column;
+        width: auto;
+        height: auto;
+        gap: 3px;
+        padding: 6px 5px;
+        border-radius: 18px 60px 16px 55px / 55px 16px 60px 18px;
       }
       .page-float-nav .ink-btn {
-        min-height: 38px;
-        min-width: 36px;
-        padding: 4px 8px;
-        flex: 0 0 auto;
+        width: 100%;
       }
       .page-counter {
-        font-size: 10.5px;
-        letter-spacing: 0.03em;
-        padding: 0 4px;
-        white-space: nowrap;
         flex: 0 0 auto;
+        padding: 8px 4px;
+        font-size: 11px;
       }
-      .logs-modal {
-        bottom: calc(48px + env(safe-area-inset-bottom, 0px));
-        max-height: min(230px, 36dvh);
+      .cover-halo {
+        padding: 24px 48px 18px;
+      }
+      .cover-halo::before {
+        background: color-mix(in srgb, var(--bg) 91%, transparent);
+      }
+      .cover-title {
+        font-size: clamp(28px, 5vw, 44px);
+        text-wrap: balance;
+      }
+      .cover-underline {
+        margin: 8px auto 14px;
+      }
+      .cover-credit {
+        margin-top: 12px;
       }
     }
 
     @media (max-width: 480px) {
-      header.ink-bar {
-        padding: 6px max(8px, env(safe-area-inset-right, 0px)) 18px max(8px, env(safe-area-inset-left, 0px));
-        gap: 4px;
-      }
-      .brand-title {
-        font-size: 12px;
-        padding: 3px 1px;
-      }
-      .controls {
+      header.ink-bar .controls {
         gap: 4px;
       }
       header.ink-bar .ink-btn {
-        min-height: 40px;
-        padding: 4px 6px;
-        font-size: 9.5px;
-        letter-spacing: 0.03em;
+        padding: 4px 7px;
+        letter-spacing: 0;
       }
-      header.ink-bar .ink-btn.compact {
-        min-width: 36px;
-        padding: 4px 6px;
+      header.ink-bar .more-menu .ink-btn {
+        letter-spacing: 0.03em;
       }
       .marquee-bar {
         font-size: 10px;
         letter-spacing: 0.1em;
+      }
+    }
+    @media (max-width: 374px) {
+      .brand-title {
+        font-size: 13px;
+      }
+      header.ink-bar .ink-btn {
+        padding: 4px 6px;
+        font-size: 10.5px;
       }
     }
   </style>
@@ -3037,6 +3323,13 @@
       if (vaultHeadDither) vaultHeadDither.style.backgroundImage = url;
     }
 
+    /** Keep the phone's status bar the same colour as the active theme (matches --bg). */
+    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+    function syncThemeColor() {
+      const paperMode = document.body.classList.contains("paper-mode");
+      themeColorMeta?.setAttribute("content", paperMode ? "#e8e3d6" : "#0d0d0c");
+    }
+
     function paintDitherNow() {
       if (!document.body.classList.contains("on-cover")) return;
       const cssW = Math.max(260, Math.round(window.innerWidth || 640));
@@ -3368,6 +3661,8 @@
       (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1) ||
       Boolean(window.matchMedia?.("(pointer: coarse)")?.matches && Math.min(window.screen?.width || 999, window.screen?.height || 999) <= 920) ||
       window.innerWidth <= 480;
+    // Same query as the "Phones held sideways" block in the stylesheet
+    const phoneLandscapeMq = window.matchMedia("(max-height: 500px) and (pointer: coarse) and (min-width: 560px)");
     const BUCKETS = IS_MOBILE_DEVICE ? [160, 480, 960, 1440, 1800] : [160, 480, 960, 1600, 2400, 3200, 4800, 6400];
     const MAX_ZOOM_GRID = 64.0;
     const MAX_ZOOM_STRIP = 64.0;
@@ -5678,7 +5973,7 @@
       const hasDoc = pageCount > 0;
       const modeLabel = mode === "grid" ? "Grid" : mode === "page" ? (paired ? "Spread" : "Page") : "Strip";
       const compactTop = window.innerWidth <= 480;
-      const isNarrowNav = window.innerWidth <= 768;
+      const isNarrowNav = window.innerWidth <= 768 || phoneLandscapeMq.matches;
       btnBackStrip.textContent = isNarrowNav ? "Grid" : "Broadsheet";
       btnMode.disabled = !hasDoc;
       btnMode.textContent = compactTop ? modeLabel : `Mode: ${modeLabel}`;
@@ -6374,20 +6669,25 @@
     }
 
     function getPageSafeArea(stageRect) {
-      const isNarrow = stageRect.width <= 720;
-      if (!isNarrow) {
+      const isLandscapePhone = phoneLandscapeMq.matches;
+      const isNarrow = stageRect.width <= 768 && !isLandscapePhone;
+      if (!isNarrow && !isLandscapePhone) {
         return { isNarrow: false, padX: 74, safeTop: 37, safeBottom: 37, availW: Math.max(140, stageRect.width - 74), availH: Math.max(140, stageRect.height - 74), centerOffsetY: 0 };
       }
-      const padX = 16;
-      const hdrEl = document.querySelector("header.ink-bar");
-      const hdrRect = hdrEl ? hdrEl.getBoundingClientRect() : null;
+      // Phones: measure the buttons, not the header box, whose dithered tail is meant to fall
+      // across the sheet. Upright, the sheet runs edge to edge between the two bars; sideways,
+      // the page controls stand beside it, so only the top bar costs height.
+      const ctlRect = document.querySelector("header.ink-bar .controls")?.getBoundingClientRect();
       const navRect = pageFloatNav.classList.contains("active") ? pageFloatNav.getBoundingClientRect() : null;
-      const safeTop = Math.max(12, Math.ceil((hdrRect && hdrRect.height > 0 ? hdrRect.bottom - stageRect.top : 56) + 10));
-      const safeBottom = Math.max(16, Math.ceil((navRect && navRect.height > 0 ? stageRect.bottom - navRect.top : 58) + 10));
+      const padX = isLandscapePhone && navRect ? Math.ceil(navRect.right - stageRect.left + 10) * 2 : 0;
+      const safeTop = Math.ceil((ctlRect && ctlRect.height > 0 ? ctlRect.bottom - stageRect.top : 48) + 6);
+      const safeBottom = isLandscapePhone
+        ? 10
+        : Math.ceil((navRect && navRect.height > 0 ? stageRect.bottom - navRect.top : 58) + 8);
       const availW = Math.max(120, stageRect.width - padX);
       const availH = Math.max(120, stageRect.height - safeTop - safeBottom);
       const centerOffsetY = Math.round((safeTop + availH * 0.5) - (stageRect.height * 0.5));
-      return { isNarrow: true, padX, safeTop, safeBottom, availW, availH, centerOffsetY };
+      return { isNarrow, padX, safeTop, safeBottom, availW, availH, centerOffsetY };
     }
 
     function applyPageVisualInstant() {
@@ -7024,7 +7324,10 @@
     }
     function updateBgStreamPill(text, visible = true, pct = null) {
       if (!btnStreamStatus) return;
-      bgStreamLiveText = text;
+      // The top bar on a phone has room for the number alone; the rest stays in the label.
+      const isCompact = window.innerWidth <= 768 || phoneLandscapeMq.matches;
+      bgStreamLiveText = isCompact && Number.isFinite(pct) ? `${Math.round(pct)}%` : text;
+      if (text) btnStreamStatus.setAttribute("aria-label", `${text}, tap to stop`);
       btnStreamStatus.classList.toggle("hidden", !visible);
       if (!visible) clearBgStreamArm();
       if (typeof pct === "number" && Number.isFinite(pct)) {
@@ -7852,7 +8155,8 @@
       let hy;
       if (opts.position === "top-center") {
         hx = Math.max(12, Math.min(window.innerWidth - rect.width - 12, (window.innerWidth - rect.width) * 0.5));
-        hy = Math.max(66, Math.min(window.innerHeight - rect.height - 12, 74));
+        const insetTop = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sat")) || 0;
+        hy = Math.max(66, Math.min(window.innerHeight - rect.height - 12, 74 + insetTop));
       } else {
         hx = Math.max(12, Math.min(window.innerWidth - rect.width - 12, (opts.clientX ?? window.innerWidth * 0.5) + 18));
         hy = Math.max(12, Math.min(window.innerHeight - rect.height - 12, (opts.clientY ?? window.innerHeight * 0.5) - 12));
@@ -9002,6 +9306,7 @@
     btnTheme.addEventListener("click", () => {
       const paper = document.body.classList.toggle("paper-mode");
       btnTheme.textContent = paper ? "Darkroom" : "Paper";
+      syncThemeColor();
       paintTopbarDitherVeil();
       if (!coverStage.classList.contains("hidden")) paintDitherNow();
     });
@@ -9984,6 +10289,7 @@
     };
 
     updateUi();
+    syncThemeColor();
     paintTopbarDitherVeil();
     startDitherCover();
 

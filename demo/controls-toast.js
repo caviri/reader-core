@@ -1119,7 +1119,7 @@ body:not(.on-cover) .ct-toast {
   --_ink: var(--ink, var(--brut-ink, #EAE5D8));
   --_accent: var(--accent, var(--brut-accent, #D63B2F));
   position: fixed;
-  bottom: max(14px, env(safe-area-inset-bottom));
+  bottom: var(--dock-b, max(14px, env(safe-area-inset-bottom)));
   right: max(14px, env(safe-area-inset-right));
   z-index: 890;
   width: 42px;
@@ -1176,6 +1176,14 @@ body.on-cover .ct-fab { display: none !important; }
   color: #F5F1E6;
   transform: scale(0.92);
   transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1), background 520ms linear;
+}
+@media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
+  .ct-fab {
+    right: max(12px, env(safe-area-inset-right));
+    width: 44px;
+    height: 44px;
+    opacity: 0.94;
+  }
 }
 @media (max-width: 720px), (pointer: coarse) {
   .ct-fab.is-recenter {

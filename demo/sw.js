@@ -1,7 +1,7 @@
 // Lightweight app-shell Service Worker for reader-core PWA.
 // Strictly ignores cross-origin requests and HTTP Range requests so
 // large remote PDF streaming (206 Partial Content) stays zero-overhead.
-const CACHE_NAME = "reader-core-shell-v1";
+const CACHE_NAME = "reader-core-shell-v2";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
