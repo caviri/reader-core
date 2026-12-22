@@ -3,13 +3,20 @@
 //! 4x4 supersampled dot-cloud canvas for very large Flate content streams
 //! (`>= 8 MiB` compressed) on native multi-core targets.
 //!
+//! Chunks are parsed out of order but painted in order. Each becomes a list
+//! of [`ChunkDrawOp`]s, [`replay`] walks the lists in stream order with the
+//! graphics state, and [`Painter`] composites what it is given in that order.
+//!
 //! Strictly gated on `#[cfg(not(target_arch = "wasm32"))]` and
 //! `rayon::current_num_threads() >= 2` so single-threaded callers
 //! (`RAYON_NUM_THREADS=1`) and WebAssembly targets route cleanly through the
 //! sequential streaming reader (`input::Input::read` + `graphics::render`)
 //! without ever deadlocking.
 
-use std::collections::HashMap;
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use hayro::hayro_interpret::font::Glyph;
@@ -22,14 +29,17 @@ use hayro::hayro_syntax::object::dict::keys;
 use hayro::hayro_syntax::object::{Dict, Name, Object, Stream};
 use hayro::hayro_syntax::page::Page;
 use hayro::vello_cpu::color::AlphaColor;
-use hayro::vello_cpu::kurbo::{Affine, BezPath, Cap, PathEl, Point, Rect, Shape, Stroke};
+use hayro::vello_cpu::kurbo::{
+    Affine, BezPath, Cap, Circle, CubicBez, Join, ParamCurve, PathEl, Point, Rect, Shape, Stroke,
+    Vec2,
+};
 use hayro::vello_cpu::peniko::Fill as VelloFill;
 use hayro::vello_cpu::{PaintType, RenderMode, RenderSettings as VelloSettings};
 use rayon::prelude::*;
 
 use super::{
-    effective_flate_stream_limit, for_each_chunk_mut, max_scale_factor, scan_parse_f64,
-    GIANT_PATH_SEGMENTS, SUBPIXEL_DASH_PX,
+    effective_flate_stream_limit, ext_gstate_is_inert, for_each_chunk_mut, gap_cap_alpha,
+    max_scale_factor, scan_parse_f64, subpixel_dash_alpha, GIANT_PATH_SEGMENTS,
 };
 use crate::settled::SettledContext;
 use crate::{Raster, ReaderError, Result};
@@ -322,20 +332,10 @@ fn rasterise_giant_path_scanline(
     });
 }
 
-/// Flatten a slice of [`FastPathOp`]s transformed by `ctm` directly into device-space
-/// line segments `(x0, y0, x1, y1)` for [`rasterise_giant_path_scanline`].
-/// Straight cubic Béziers (`c`/`v`/`y`) emit a single segment in O(1); curved
-/// Béziers are adaptively flattened via `kurbo`.
-fn flatten_fast_ops_to_segments(
-    ops: &[FastPathOp],
-    ctm: Affine,
-    out: &mut Vec<(f32, f32, f32, f32)>,
-) {
-    flatten_fast_ops_slices_to_segments(&[ops], ctm, out);
-}
-
 /// Flatten multiple contiguous slices of [`FastPathOp`]s (e.g. stitched across
-/// parallel chunks) directly into `out` without allocating an intermediate copy.
+/// parallel chunks), transformed by `ctm`, directly into the device-space line
+/// segments `(x0, y0, x1, y1)` that [`rasterise_giant_path_scanline`] takes.
+/// Straight cubic Béziers emit one segment; curved ones are flattened adaptively.
 fn flatten_fast_ops_slices_to_segments(
     slices: &[&[FastPathOp]],
     ctm: Affine,
@@ -718,8 +718,7 @@ fn rasterise_zero_len_dots(
         }
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
+        {
         // Flatten batches into ~16k-dot parallel work units for balanced multi-core scaling.
         const DOT_CHUNK: usize = 16_384;
         let mut work: Vec<(&[(f32, f32)], Affine, Option<Rect>, f64)> = Vec::new();
@@ -775,7 +774,6 @@ fn rasterise_zero_len_dots(
 /// layers overwrite the exact covered subpixels in PDF painter's order using
 /// lock-free `store(Relaxed)` writes and resolve once at the end by averaging
 /// the 16 subpixels per pixel.
-#[cfg(not(target_arch = "wasm32"))]
 struct DotSubpixelCanvas {
     width: usize,
     height: usize,
@@ -784,7 +782,6 @@ struct DotSubpixelCanvas {
     palette: Vec<[u8; 3]>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl DotSubpixelCanvas {
     fn new(width: usize, height: usize) -> Self {
         use std::sync::atomic::AtomicU8;
@@ -983,7 +980,7 @@ impl DotSubpixelCanvas {
         });
     }
 }
-
+/// What a chunk of the content stream asks to be painted, in stream order.
 enum ChunkDrawOp {
     SaveState,
     RestoreState,
@@ -991,10 +988,17 @@ enum ChunkDrawOp {
     SetFillRgb([u8; 3]),
     SetStrokeRgb([u8; 3]),
     SetLineWidth(f64),
-    SetLineCap(hayro::vello_cpu::kurbo::Cap),
-    SetLineJoin(hayro::vello_cpu::kurbo::Join),
+    SetLineCap(Cap),
+    SetLineJoin(Join),
     SetMiterLimit(f64),
     SetDash(Vec<f64>, f64),
+    /// The operand of `Tf`; the name is a range of `MassiveChunkOut::text`.
+    SetFont {
+        start: u32,
+        len: u32,
+        size: f64,
+    },
+    SetTextParam(TextParam, f64),
     ClipRect {
         op_start: u32,
         op_len: u32,
@@ -1015,37 +1019,769 @@ enum ChunkDrawOp {
         start: u32,
         len: u32,
     },
+    /// A run of marks too small to resolve, a range of `MassiveChunkOut::splats`.
+    Splats {
+        start: u32,
+        len: u32,
+    },
+    /// One `BT..ET` object, a range of `MassiveChunkOut::text`.
+    Text {
+        start: u32,
+        len: u32,
+    },
     EndPath {
         continues_prev: bool,
     },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// The text settings that, like the font, belong to the graphics state and
+/// so outlive the text object that made them (ISO 32000-1 §9.3.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TextParam {
+    CharSpace,
+    WordSpace,
+    Scale,
+    Leading,
+    Rise,
+    Mode,
+}
+
+const TEXT_PARAMS: [(TextParam, &str); 6] = [
+    (TextParam::CharSpace, "Tc"),
+    (TextParam::WordSpace, "Tw"),
+    (TextParam::Scale, "Tz"),
+    (TextParam::Leading, "TL"),
+    (TextParam::Rise, "Ts"),
+    (TextParam::Mode, "Tr"),
+];
+
+/// Values indexed by [`TextParam`]. The horizontal scale starts at 100 %.
+type TextParams = [f64; 6];
+const INITIAL_TEXT_PARAMS: TextParams = [0., 0., 100., 0., 0., 0.];
+/// Every parameter but the leading, which matters only to `T*`, `'` and `"`.
+const SHOW_PARAMS: u8 = 0b11_0111;
+
+impl TextParam {
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// Coverage left in one pixel by a mark too small to resolve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Splat {
+    pixel: u32,
+    coverage: f32,
+    rgb: [u8; 3],
+    /// The chunk had not set a colour yet: use the one in force on entry.
+    inherited: bool,
+}
+
+/// What a glyph too small to resolve amounts to, in glyph space.
+#[derive(Clone, Copy)]
+struct GlyphInk {
+    bbox: Rect,
+    area: f64,
+    advance: f64,
+}
+
+/// What a page's resources tell the chunk parser.
+#[derive(Default)]
+struct PageFacts {
+    /// Ink and advance of all 256 codes of each simple font.
+    fonts: HashMap<Vec<u8>, Vec<GlyphInk>>,
+    /// Graphics state dictionaries that change nothing here.
+    inert_states: HashSet<Vec<u8>>,
+}
+
+impl PageFacts {
+    /// Names as they are, without measuring any font.
+    fn states_of(page: &Page<'_>) -> Self {
+        let states = &page.resources().ext_g_states;
+        let inert_states = states
+            .keys()
+            .filter(|name| {
+                states
+                    .get::<Dict<'_>>(name.as_ref())
+                    .is_some_and(|dict| ext_gstate_is_inert(&dict))
+            })
+            .map(|name| name.as_ref().to_vec())
+            .collect();
+        Self {
+            fonts: HashMap::new(),
+            inert_states,
+        }
+    }
+
+    /// Learn each simple font from the interpreter, by having it show every
+    /// code once. Encodings, substitution and widths stay hayro's business.
+    fn measure_fonts(&mut self, page: &Page<'_>) {
+        const MAX_FONTS: usize = 64;
+        let resources = page.resources();
+        for name in resources.fonts.keys().take(MAX_FONTS) {
+            let simple = resources
+                .get_font(&name)
+                .and_then(|font| font.get::<Name<'_>>(keys::SUBTYPE))
+                .is_some_and(|kind| {
+                    matches!(kind.as_ref(), b"Type1" | b"MMType1" | b"TrueType")
+                });
+            if !simple {
+                continue;
+            }
+            let mut show = Vec::with_capacity(4096);
+            show.extend_from_slice(b"BT ");
+            write_name(&mut show, name.as_ref());
+            show.extend_from_slice(b" 1 Tf ");
+            for code in 0..=255u8 {
+                show.extend_from_slice(format!("<{code:02x}> Tj ").as_bytes());
+            }
+            show.extend_from_slice(b"ET");
+            let cache = InterpreterCache::new();
+            let mut ctx = InterpretContext::new(
+                Affine::IDENTITY,
+                Rect::new(0., 0., 1., 1.),
+                &cache,
+                page.xref(),
+                InterpreterSettings::default(),
+            );
+            let mut scale = GlyphScale::default();
+            hayro::hayro_interpret::interpret(
+                TypedIter::new(&show),
+                resources,
+                &mut ctx,
+                &mut scale,
+            );
+            if !scale.unsupported && scale.metrics.len() == 256 {
+                self.fonts.insert(name.as_ref().to_vec(), scale.metrics);
+            }
+        }
+    }
+}
+
+/// Weighs glyphs instead of drawing them.
+#[derive(Default)]
+struct GlyphScale {
+    metrics: Vec<GlyphInk>,
+    unsupported: bool,
+}
+
+impl<'a> Device<'a> for GlyphScale {
+    fn draw_glyph(
+        &mut self,
+        glyph: &Glyph<'a>,
+        _: Affine,
+        _: Affine,
+        _: &Paint<'a>,
+        _: &GlyphDrawMode,
+    ) {
+        let Glyph::Outline(glyph) = glyph else {
+            self.unsupported = true;
+            return;
+        };
+        let outline = glyph.outline();
+        self.metrics.push(GlyphInk {
+            bbox: outline.bounding_box(),
+            area: outline.area().abs(),
+            // The interpreter, too, does not move for a code without a width.
+            advance: f64::from(glyph.advance_width().unwrap_or(0.)),
+        });
+    }
+    fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
+    fn set_blend_mode(&mut self, _: BlendMode) {}
+    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {
+        self.unsupported = true;
+    }
+    fn draw_image(&mut self, _: InterpretImage<'a, '_>, _: Affine) {
+        self.unsupported = true;
+    }
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn pop_clip_path(&mut self) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn pop_transparency_group(&mut self) {}
+}
+
+fn is_regular(b: u8) -> bool {
+    b > b' ' && !matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%')
+}
+
+/// Write a decoded name so that it reads back as the same name.
+fn write_name(out: &mut Vec<u8>, name: &[u8]) {
+    out.push(b'/');
+    for &b in name {
+        if b.is_ascii_graphic() && is_regular(b) && b != b'#' {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("#{b:02x}").as_bytes());
+        }
+    }
+}
+
+/// The end of the literal string opening at `start`, or `None` if it does
+/// not close.
+fn literal_end(buf: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < buf.len() {
+        match buf[i] {
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The end of the dictionary opening at `start`, stepping over strings, which
+/// may hold any bracket.
+fn dict_end(buf: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < buf.len() {
+        match buf[i] {
+            b'(' => {
+                i = literal_end(buf, i)?;
+                continue;
+            }
+            b'<' if buf.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            b'>' if buf.get(i + 1) == Some(&b'>') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some(i);
+                }
+                continue;
+            }
+            b'<' => i += buf[i..].iter().position(|&b| b == b'>')?,
+            b'%' => i += buf[i..].iter().position(|&b| b == b'\n' || b == b'\r')?,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether an inline property list could name optional content. An escaped
+/// name might spell anything, so `#` counts as a yes.
+fn may_be_optional_content(dict: &[u8]) -> bool {
+    dict.contains(&b'#')
+        || dict.windows(3).enumerate().any(|(i, w)| {
+            w == b"/OC" && dict.get(i + 3).is_none_or(|&b| !is_regular(b))
+        })
+}
+
+/// The bytes a string operand stands for (ISO 32000-1 §7.3.4), one at a time.
+fn for_each_code(string: &[u8], mut f: impl FnMut(u8)) {
+    if string.first() == Some(&b'<') {
+        let mut high = None;
+        for &b in &string[1..] {
+            let Some(digit) = (b as char).to_digit(16) else {
+                continue;
+            };
+            match high.take() {
+                Some(h) => f((h << 4 | digit) as u8),
+                None => high = Some(digit),
+            }
+        }
+        // A missing final digit is zero.
+        if let Some(h) = high {
+            f((h << 4) as u8);
+        }
+        return;
+    }
+    let body = &string[1..string.len() - 1];
+    let mut i = 0;
+    while i < body.len() {
+        let b = body[i];
+        i += 1;
+        if b == b'\r' {
+            // An unescaped line ending of any kind reads as a line feed.
+            i += usize::from(body.get(i) == Some(&b'\n'));
+            f(b'\n');
+            continue;
+        }
+        if b != b'\\' {
+            f(b);
+            continue;
+        }
+        let Some(&e) = body.get(i) else { return };
+        i += 1;
+        match e {
+            b'n' => f(b'\n'),
+            b'r' => f(b'\r'),
+            b't' => f(b'\t'),
+            b'b' => f(8),
+            b'f' => f(12),
+            b'\n' => {}
+            b'\r' => i += usize::from(body.get(i) == Some(&b'\n')),
+            b'0'..=b'7' => {
+                let mut v = u32::from(e - b'0');
+                for _ in 0..2 {
+                    match body.get(i) {
+                        Some(&d @ b'0'..=b'7') => {
+                            v = v * 8 + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                f(v as u8);
+            }
+            other => f(other),
+        }
+    }
+}
+
+/// Glyphs and shapes below this many pixels are marks, not outlines. The
+/// sequential reader draws the same line (`Canvas::draw_glyph`).
+const SMALL_GLYPH_PX: f64 = 0.5;
+const SMALL_SHAPE_PX: f64 = 0.85;
+
+/// Share the ink of a small mark among the pixels its box touches.
+#[inline]
+fn deposit(bbox: Rect, area: f64, width: u16, height: u16, mut put: impl FnMut(u32, f32)) {
+    let (w, h) = (f64::from(width), f64::from(height));
+    if !(bbox.x1 > 0. && bbox.y1 > 0. && bbox.x0 < w && bbox.y0 < h && area > 0.) {
+        return;
+    }
+    let box_area = bbox.area();
+    if !(box_area > 0. && box_area.is_finite()) {
+        return;
+    }
+    let (x0, y0) = (bbox.x0.floor(), bbox.y0.floor());
+    if x0 >= 0. && y0 >= 0. && bbox.x1 <= x0 + 1. && bbox.y1 <= y0 + 1. {
+        let pixel = y0 as u32 * u32::from(width) + x0 as u32;
+        put(pixel, area.min(box_area) as f32);
+        return;
+    }
+    let density = (area / box_area).min(1.);
+    for y in bbox.y0 as u32..(bbox.y1.ceil() as u32).min(height.into()) {
+        let dy = bbox.y1.min(f64::from(y + 1)) - bbox.y0.max(f64::from(y));
+        for x in bbox.x0 as u32..(bbox.x1.ceil() as u32).min(width.into()) {
+            let dx = bbox.x1.min(f64::from(x + 1)) - bbox.x0.max(f64::from(x));
+            let coverage = (density * dx * dy) as f32;
+            if coverage > 0. {
+                put(y * u32::from(width) + x, coverage);
+            }
+        }
+    }
+}
+
+/// Give each pixel the exact area that a small contour covers of it.
+///
+/// `false`, with nothing put, if the path is not a single contour narrower
+/// than a pixel each way: the overlaps and holes of several are for a real
+/// rasteriser to settle.
+fn deposit_contour(
+    ops: &[FastPathOp],
+    ctm: Affine,
+    width: u16,
+    height: u16,
+    mut put: impl FnMut(u32, f32),
+) -> bool {
+    const MAX_POINTS: usize = 64;
+    let mut points = [Point::ZERO; MAX_POINTS];
+    let mut n = 0;
+    let mut push = |p: Point| {
+        let fits = n < MAX_POINTS;
+        if fits {
+            points[n] = ctm * p;
+            n += 1;
+        }
+        fits
+    };
+    let Some((first, rest)) = ops.split_first() else {
+        return false;
+    };
+    let mut cur = match *first {
+        FastPathOp::MoveTo(x, y) => Point::new(x, y),
+        FastPathOp::Rect(x, y, w, h) if rest.is_empty() => {
+            push(Point::new(x, y));
+            push(Point::new(x + w, y));
+            push(Point::new(x + w, y + h));
+            Point::new(x, y + h)
+        }
+        _ => return false,
+    };
+    if !push(cur) {
+        return false;
+    }
+    for (i, &op) in rest.iter().enumerate() {
+        let (a, b, end) = match op {
+            FastPathOp::LineTo(x, y) => {
+                cur = Point::new(x, y);
+                if !push(cur) {
+                    return false;
+                }
+                continue;
+            }
+            FastPathOp::CurveTo(x1, y1, x2, y2, x, y) => {
+                (Point::new(x1, y1), Point::new(x2, y2), Point::new(x, y))
+            }
+            FastPathOp::CurveToV(x2, y2, x, y) => (cur, Point::new(x2, y2), Point::new(x, y)),
+            // Only as the end of the contour.
+            FastPathOp::Close if i + 1 == rest.len() => continue,
+            _ => return false,
+        };
+        let curve = CubicBez::new(cur, a, b, end);
+        for t in curve_steps(curve, ctm) {
+            if !push(curve.eval(t)) {
+                return false;
+            }
+        }
+        cur = end;
+    }
+
+    let points = &points[..n];
+    let mut bbox = Rect::from_points(points[0], points[0]);
+    for &p in points {
+        bbox = bbox.union_pt(p);
+    }
+    // Narrower than a pixel, it touches two at most in each direction, and
+    // the lines between them are all there is to know.
+    if !(bbox.width() < 1. && bbox.height() < 1.) {
+        return false;
+    }
+    let (x0, y0) = (bbox.x0.floor(), bbox.y0.floor());
+    let (split_x, split_y) = (x0 + 1., y0 + 1.);
+    // The area left of, above, and both, by Green's theorem: the integral of
+    // min(x, split_x) dy around the part of the contour above split_y.
+    let [mut all, mut left, mut above, mut corner] = [0.; 4];
+    let mut a = points[n - 1] - Vec2::new(x0, y0);
+    for &p in points {
+        let b = p - Vec2::new(x0, y0);
+        all += (a.x + b.x) * (b.y - a.y);
+        left += ramp(a, b);
+        if bbox.y1 > split_y {
+            let (ca, cb) = (clamp_y(a, b), clamp_y(b, a));
+            above += (ca.x + cb.x) * (cb.y - ca.y);
+            corner += ramp(ca, cb);
+        }
+        a = b;
+    }
+    if bbox.y1 <= split_y {
+        above = all;
+        corner = left;
+    }
+    if bbox.x1 <= split_x {
+        left = all;
+        corner = above;
+    }
+    let sign = 0.5 * all.signum();
+    for (dx, dy, twice) in [
+        (0., 0., corner),
+        (1., 0., above - corner),
+        (0., 1., left - corner),
+        (1., 1., all - left - above + corner),
+    ] {
+        let (x, y) = (x0 + dx, y0 + dy);
+        let coverage = (sign * twice).min(1.) as f32;
+        if coverage > 0. && x >= 0. && y >= 0. && x < width.into() && y < height.into() {
+            put(y as u32 * u32::from(width) + x as u32, coverage);
+        }
+    }
+    true
+}
+
+/// Twice the integral of min(x, 1) dy along a segment.
+#[inline]
+fn ramp(a: Point, b: Point) -> f64 {
+    let dy = b.y - a.y;
+    match (a.x <= 1., b.x <= 1.) {
+        (true, true) => (a.x + b.x) * dy,
+        (false, false) => 2. * dy,
+        (inside, _) => {
+            let t = (1. - a.x) / (b.x - a.x);
+            if inside {
+                ((a.x + 1.) * t + 2. * (1. - t)) * dy
+            } else {
+                (2. * t + (1. + b.x) * (1. - t)) * dy
+            }
+        }
+    }
+}
+
+/// `p`, or where the segment to `other` crosses y = 1 if `p` is beyond it.
+#[inline]
+fn clamp_y(p: Point, other: Point) -> Point {
+    if p.y <= 1. {
+        p
+    } else if other.y >= 1. {
+        Point::new(p.x, 1.)
+    } else {
+        let t = (1. - p.y) / (other.y - p.y);
+        Point::new(p.x + t * (other.x - p.x), 1.)
+    }
+}
+
+/// Parameters at which to cut a curve into lines: its end alone if it is
+/// straight to a hundredth of a pixel, as it often is.
+fn curve_steps(curve: CubicBez, ctm: Affine) -> impl Iterator<Item = f64> {
+    const FLAT_PX: f64 = 0.01;
+    let CubicBez { p0, p1, p2, p3 } = ctm * curve;
+    let chord = p3 - p0;
+    let off = chord
+        .cross(p1 - p0)
+        .abs()
+        .max(chord.cross(p2 - p0).abs());
+    let inside = |p: Point| {
+        let along = chord.dot(p - p0);
+        (0. ..=chord.hypot2()).contains(&along)
+    };
+    let flat = off <= FLAT_PX * chord.hypot() && inside(p1) && inside(p2);
+    // The error of n chords falls with n squared; the control polygon bounds
+    // the length.
+    let steps = if flat {
+        1
+    } else {
+        let length = (p1 - p0).hypot() + (p2 - p1).hypot() + (p3 - p2).hypot();
+        (length / FLAT_PX).sqrt().ceil().clamp(4., 256.) as u32
+    };
+    (1..=steps).map(move |i| f64::from(i) / f64::from(steps))
+}
+
+/// Integrate the ink of thin solid lines over the pixels they cross, with no
+/// limit on how thin.
+///
+/// Ink adds up where lines cross, while a stroke is painted once. The two
+/// differ by at most half the square of the sum in a pixel, so `None` once a
+/// sum is large enough for that to show; the same if a curve or a transform is
+/// beyond this.
+fn thin_line_coverage(
+    path: &[&[FastPathOp]],
+    ctm: Affine,
+    line_width: f64,
+    width: u16,
+    height: u16,
+) -> Option<Vec<f32>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const UNIT: f64 = (1u64 << 32) as f64;
+    const MAX_SUM: f64 = 0.25;
+
+    // A slice may begin in the middle of a contour.
+    let mut starts = Vec::with_capacity(path.len());
+    let (mut cur, mut start) = (Point::ZERO, Point::ZERO);
+    for ops in path {
+        starts.push((*ops, cur, start));
+        let origin = |op: &FastPathOp| match *op {
+            FastPathOp::MoveTo(x, y) | FastPathOp::Rect(x, y, _, _) => Some(Point::new(x, y)),
+            _ => None,
+        };
+        start = ops.iter().rev().find_map(origin).unwrap_or(start);
+        cur = match ops.last() {
+            Some(
+                &(FastPathOp::LineTo(x, y)
+                | FastPathOp::CurveTo(_, _, _, _, x, y)
+                | FastPathOp::CurveToV(_, _, x, y)),
+            ) => Point::new(x, y),
+            Some(_) => start,
+            None => cur,
+        };
+    }
+
+    let (w, h) = (usize::from(width), usize::from(height));
+    let sums: Vec<AtomicU64> = (0..w * h).map(|_| AtomicU64::new(0)).collect();
+    // The area of a stroked line is its length times the pen, whichever way
+    // it runs, and a transform scales every area alike.
+    let pen = line_width * ctm.determinant().abs();
+    let add = |a: Point, b: Point| {
+        let ink = a.distance(b) * pen;
+        walk_pixels(ctm * a, ctm * b, width, height, |pixel, share| {
+            sums[pixel].fetch_add((ink * share * UNIT) as u64, Ordering::Relaxed);
+        });
+    };
+    starts.par_iter().for_each(|&(ops, mut cur, mut start)| {
+        for &op in ops {
+            let (a, b, end) = match op {
+                FastPathOp::MoveTo(x, y) => {
+                    start = Point::new(x, y);
+                    cur = start;
+                    continue;
+                }
+                FastPathOp::Rect(x, y, w, h) => {
+                    let corners = Rect::new(x, y, x + w, y + h);
+                    let [p, q] = [Point::new(corners.x1, y), Point::new(x, corners.y1)];
+                    start = Point::new(x, y);
+                    cur = start;
+                    add(cur, p);
+                    add(p, Point::new(p.x, q.y));
+                    add(Point::new(p.x, q.y), q);
+                    add(q, cur);
+                    continue;
+                }
+                FastPathOp::LineTo(x, y) => {
+                    let end = Point::new(x, y);
+                    add(cur, end);
+                    cur = end;
+                    continue;
+                }
+                FastPathOp::Close => {
+                    add(cur, start);
+                    cur = start;
+                    continue;
+                }
+                FastPathOp::CurveTo(x1, y1, x2, y2, x, y) => {
+                    (Point::new(x1, y1), Point::new(x2, y2), Point::new(x, y))
+                }
+                FastPathOp::CurveToV(x2, y2, x, y) => (cur, Point::new(x2, y2), Point::new(x, y)),
+            };
+            let curve = CubicBez::new(cur, a, b, end);
+            for t in curve_steps(curve, ctm) {
+                let next = curve.eval(t);
+                add(cur, next);
+                cur = next;
+            }
+            cur = end;
+        }
+    });
+    let limit = (MAX_SUM * UNIT) as u64;
+    sums.into_par_iter()
+        .map(|sum| {
+            let sum = sum.into_inner();
+            (sum <= limit).then_some((sum as f64 / UNIT) as f32)
+        })
+        .collect()
+}
+
+/// Visit the pixels a segment crosses with the share of its length in each.
+fn walk_pixels(a: Point, b: Point, width: u16, height: u16, mut visit: impl FnMut(usize, f64)) {
+    let d = b - a;
+    if !(a.is_finite() && b.is_finite()) {
+        return;
+    }
+    // Keep the part on the canvas.
+    let (mut t, mut t_end) = (0f64, 1f64);
+    for (p, v, limit) in [(a.x, d.x, f64::from(width)), (a.y, d.y, f64::from(height))] {
+        if v == 0. {
+            if p < 0. || p >= limit {
+                return;
+            }
+        } else {
+            let (enter, leave) = (-p / v, (limit - p) / v);
+            t = t.max(enter.min(leave));
+            t_end = t_end.min(enter.max(leave));
+        }
+    }
+    if t >= t_end {
+        return;
+    }
+    let from = a + d * t;
+    // Which pixel, and at which `t` the next one begins, along each axis.
+    let axis = |p: f64, origin: f64, v: f64, cells: u16| {
+        let last = i32::from(cells) - 1;
+        let mut cell = (p.floor() as i32).clamp(0, last);
+        if v < 0. && f64::from(cell) == p && cell > 0 {
+            cell -= 1;
+        }
+        let (step, next, delta) = if v > 0. {
+            (1, (f64::from(cell + 1) - origin) / v, 1. / v)
+        } else if v < 0. {
+            (-1, (f64::from(cell) - origin) / v, -1. / v)
+        } else {
+            (0, f64::INFINITY, f64::INFINITY)
+        };
+        (cell, step, next, delta)
+    };
+    let (mut x, step_x, mut next_x, delta_x) = axis(from.x, a.x, d.x, width);
+    let (mut y, step_y, mut next_y, delta_y) = axis(from.y, a.y, d.y, height);
+    loop {
+        let next = next_x.min(next_y).min(t_end);
+        if next > t {
+            visit(y as usize * usize::from(width) + x as usize, next - t);
+            t = next;
+        }
+        if next >= t_end {
+            return;
+        }
+        if next_x <= next_y {
+            x += step_x;
+            next_x += delta_x;
+        } else {
+            y += step_y;
+            next_y += delta_y;
+        }
+        // Rounding may leave a sliver of `t` at the edge of the canvas.
+        if x < 0 || y < 0 || x >= i32::from(width) || y >= i32::from(height) {
+            return;
+        }
+    }
+}
+
+/// The length of a path's lines in device space. Curves count as their
+/// chords, which is all that matters for something under a pixel across.
+fn outline_length(ops: &[FastPathOp], ctm: Affine) -> f64 {
+    let (mut cur, mut start) = (Point::ZERO, Point::ZERO);
+    let mut length = 0.;
+    for &op in ops {
+        let end = match op {
+            FastPathOp::MoveTo(x, y) => {
+                start = ctm * Point::new(x, y);
+                cur = start;
+                continue;
+            }
+            FastPathOp::Rect(x, y, w, h) => {
+                let corner = ctm * Point::new(x, y);
+                length += 2. * corner.distance(ctm * Point::new(x + w, y));
+                length += 2. * corner.distance(ctm * Point::new(x, y + h));
+                start = corner;
+                cur = corner;
+                continue;
+            }
+            FastPathOp::LineTo(x, y)
+            | FastPathOp::CurveTo(_, _, _, _, x, y)
+            | FastPathOp::CurveToV(_, _, x, y) => ctm * Point::new(x, y),
+            FastPathOp::Close => start,
+        };
+        length += cur.distance(end);
+        cur = end;
+    }
+    length
+}
+
 struct MassiveChunkOut {
     ok: bool,
-    /// True if this chunk encountered `cm`, `W`, or `W*`.
-    has_xform_or_clip: bool,
-    /// True if this chunk culled or sub-pixel-splatted any non-zero-length path
-    /// assuming `ctm == base_transform` and no clip.
+    /// True if this chunk culled or splatted anything assuming the page's
+    /// initial transform and no clip.
     did_cull_or_splat: bool,
-    /// `(pixel_idx, cov)` for sub-pixel splats painted before the chunk set its
-    /// own `fill_rgb` (resolved sequentially using previous chunk's exit color).
-    inherited_splats: Vec<(u32, f32)>,
-    /// Sparse `(pixel_idx, [r*cov, g*cov, b*cov, cov])` splats with known color.
-    splats: Vec<(u32, [f32; 4])>,
+    /// Text parameters ([`TextParam::bit`]) it assumed to be initial.
+    assumed_params: u8,
+    splats: Vec<Splat>,
     /// Flat arena holding all `FastPathOp`s referenced by `draws` (one Vec per
     /// chunk instead of thousands of small per-path Vec heap allocations).
     ops_arena: Vec<FastPathOp>,
     /// Flat arena holding user-space `(x, y)` coordinates of zero-length strokes.
     zero_dots: Vec<(f32, f32)>,
+    /// Flat arena of text objects and font names, as written.
+    text: Vec<u8>,
     draws: Vec<ChunkDrawOp>,
     /// Any unpainted path ops left open at the end of this chunk (e.g. a giant
     /// multi-chunk path) to be stitched onto the next chunk's first paint op!
     tail_path_ops: Vec<FastPathOp>,
     /// True if a `W`/`W*` clip was seen at the end of this chunk before its `n`.
     tail_pending_clip: bool,
-    visible_text: Vec<u8>,
-    exit_fill_rgb: Option<[u8; 3]>,
+}
+
+/// Extend the current run by the splats from `start` on, or begin one.
+fn note_splats(out: &mut MassiveChunkOut, start: u32) {
+    let added = out.splats.len() as u32 - start;
+    if added == 0 {
+        return;
+    }
+    if let Some(ChunkDrawOp::Splats { len, .. }) = out.draws.last_mut() {
+        *len += added;
+    } else {
+        out.draws.push(ChunkDrawOp::Splats { start, len: added });
+    }
 }
 
 /// Find a safe PDF statement split index near the end of `buf` right after a
@@ -1053,7 +1789,6 @@ struct MassiveChunkOut {
 /// `re`, `m`, `l`, `c`, `v`, `y`, `rg`, `RG`, `w`, `scn`, `SCN`) followed by
 /// whitespace, verified to be outside literal strings `(...)`, arrays `[...]`,
 /// and `BT..ET` text blocks.
-#[cfg(not(target_arch = "wasm32"))]
 fn find_safe_pdf_op_split(buf: &[u8]) -> Option<usize> {
     let scan_start = buf.len().saturating_sub(16 * 1024);
     let tail = &buf[scan_start..];
@@ -1198,35 +1933,38 @@ fn find_safe_pdf_op_split(buf: &[u8]) -> Option<usize> {
 
 /// Parse one operator-aligned chunk of a massive vector/text stream in parallel
 /// on a `rayon` worker. Supports `v`/`y` cubic Béziers, `[arr] phase d` dashes,
-/// `q`/`Q`/`cm`, axis-aligned rect `W n`/`W* n`, and zero-length dot compaction;
-/// returns `ok = false` on any unmodelled operator so the caller declines cleanly.
-#[cfg(not(target_arch = "wasm32"))]
+/// `q`/`Q`/`cm`, axis-aligned rect `W n`/`W* n`, zero-length dot compaction and
+/// text objects; returns `ok = false` on any unmodelled operator so the caller
+/// declines cleanly.
+///
+/// A chunk cannot see the state it starts in. Where it matters, it assumes the
+/// page's initial transform, clip and text settings and says so in
+/// `did_cull_or_splat` and `assumed_params`, for [`replay`] to check.
+// The flush at the end clears flags that nobody reads again.
+#[allow(unused_assignments)]
 fn parse_massive_chunk_parallel(
     chunk: &[u8],
     base_transform: Affine,
     width: u16,
     height: u16,
+    facts: &PageFacts,
 ) -> MassiveChunkOut {
     let w_f = f64::from(width);
     let h_f = f64::from(height);
-    let w_i = i32::from(width);
-    let h_i = i32::from(height);
     let scale = max_scale_factor(base_transform).max(1e-12);
     let c = base_transform.as_coeffs();
 
     let mut out = MassiveChunkOut {
         ok: true,
-        has_xform_or_clip: false,
         did_cull_or_splat: false,
-        inherited_splats: Vec::new(),
+        assumed_params: 0,
         splats: Vec::new(),
         ops_arena: Vec::new(),
         zero_dots: Vec::new(),
         draws: Vec::new(),
         tail_path_ops: Vec::new(),
         tail_pending_clip: false,
-        visible_text: Vec::new(),
-        exit_fill_rgb: None,
+        text: Vec::new(),
     };
     let mut first_paint_seen = false;
     let mut allow_cull_splat = true;
@@ -1240,10 +1978,10 @@ fn parse_massive_chunk_parallel(
     let mut line_width = 1.0f64;
     let mut has_line_width = false;
     let mut dirty_lw = false;
-    let mut line_cap = hayro::vello_cpu::kurbo::Cap::Butt;
+    let mut line_cap = Cap::Butt;
     let mut known_non_round_cap = false;
     let mut dirty_cap = false;
-    let mut line_join = hayro::vello_cpu::kurbo::Join::Miter;
+    let mut line_join = Join::Miter;
     let mut dirty_join = false;
     let mut miter_limit = 10.0f64;
     let mut dirty_miter = false;
@@ -1251,16 +1989,15 @@ fn parse_massive_chunk_parallel(
     let mut dash_phase = 0.0f64;
     let mut has_dash = false;
     let mut dirty_dash = false;
-    let mut fill_cs_comps = 3u8;
-    let mut stroke_cs_comps = 3u8;
 
     let mut nums = [0.0f64; 8];
-    let mut num_spans = [(0usize, 0usize); 8];
     let mut n_nums = 0usize;
     let mut last_name: &[u8] = b"";
     let mut last_array: [f64; 16] = [0.0; 16];
     let mut last_array_len: usize = 0;
     let mut last_array_valid = false;
+    // The last string, text array or inline dictionary, as it was written.
+    let mut last_object: Option<&[u8]> = None;
 
     let mut path_ops: Vec<FastPathOp> = Vec::with_capacity(64);
     let mut p_min_x = f64::INFINITY;
@@ -1275,11 +2012,28 @@ fn parse_massive_chunk_parallel(
     let mut has_sub_pt = false;
     let mut pending_clip = false;
 
+    // Text settings persist from one `BT..ET` to the next and into later
+    // chunks. Those not made in this chunk are unknown here.
+    let mut font: Option<(&[u8], f64)> = None;
+    let mut metrics: Option<&[GlyphInk]> = None;
+    let mut dirty_font = false;
+    let mut params = INITIAL_TEXT_PARAMS;
+    let mut known_params = 0u8;
+    let mut dirty_params = 0u8;
+
     let mut in_text = false;
     let mut bt_start = 0usize;
-    let mut bt_font_size = 0.0f64;
-    let mut bt_tm_scale = 1.0f64;
-    let mut last_text_rgb: Option<[u8; 3]> = None;
+    // Settings owed to the replay as of `BT`; the text object makes its own.
+    let mut bt_fill: Option<[u8; 3]> = None;
+    let mut bt_font: Option<(&[u8], f64)> = None;
+    let mut bt_params = (INITIAL_TEXT_PARAMS, 0u8);
+    let mut matrix = Affine::IDENTITY;
+    let mut line_matrix = Affine::IDENTITY;
+    // Still nothing but glyphs too small to resolve, held in `small_type`.
+    let mut all_small = false;
+    let mut small_type: Vec<Splat> = Vec::new();
+    let mut small_assumed = 0u8;
+    let mut bt_known_params = 0u8;
 
     macro_rules! flush_fill_state {
         () => {
@@ -1318,10 +2072,137 @@ fn parse_massive_chunk_parallel(
             }
         };
     }
+    macro_rules! push_font {
+        ($font:expr) => {
+            if let Some((name, size)) = $font {
+                let start = out.text.len() as u32;
+                out.text.extend_from_slice(name);
+                out.draws.push(ChunkDrawOp::SetFont {
+                    start,
+                    len: name.len() as u32,
+                    size,
+                });
+            }
+        };
+    }
+    macro_rules! push_params {
+        ($params:expr, $dirty:expr) => {
+            for (param, _) in TEXT_PARAMS {
+                if $dirty & param.bit() != 0 {
+                    out.draws
+                        .push(ChunkDrawOp::SetTextParam(param, $params[param as usize]));
+                }
+            }
+        };
+    }
     macro_rules! flush_all_state {
         () => {
             flush_fill_state!();
             flush_stroke_state!();
+            if dirty_font {
+                push_font!(font);
+                dirty_font = false;
+            }
+            push_params!(params, dirty_params);
+            dirty_params = 0;
+        };
+    }
+    macro_rules! push_splats {
+        ($splats:expr) => {
+            let start = out.splats.len() as u32;
+            out.splats.extend($splats);
+            note_splats(&mut out, start);
+        };
+    }
+    macro_rules! set_param {
+        ($param:expr, $value:expr) => {
+            params[$param as usize] = $value;
+            known_params |= $param.bit();
+            dirty_params |= $param.bit();
+        };
+    }
+    macro_rules! next_line {
+        ($x:expr, $y:expr) => {
+            line_matrix *= Affine::translate(($x, $y));
+            matrix = line_matrix;
+        };
+    }
+    macro_rules! next_leading {
+        () => {
+            small_assumed |= TextParam::Leading.bit();
+            next_line!(0., -params[TextParam::Leading as usize]);
+        };
+    }
+    macro_rules! decline {
+        () => {{
+            out.ok = false;
+            return out;
+        }};
+    }
+    // Show a string whose every glyph is below the resolution of the page,
+    // or give the whole text object up to the interpreter.
+    macro_rules! show {
+        ($string:expr) => {
+            if let (true, Some((_, size)), Some(metrics)) = (all_small, font, metrics) {
+                let [char_space, word_space, stretch, _, rise, _] = params;
+                let stretch = stretch / 100.;
+                let unit = size / 1000.;
+                let to_px = base_transform
+                    * matrix
+                    * Affine::new([unit * stretch, 0., 0., unit, 0., rise]);
+                let [a, b, cc, d, e, f] = to_px.as_coeffs();
+                let ink = to_px.determinant().abs();
+                let first = small_type.len();
+                let mut along = 0.;
+                let string: &[u8] = $string;
+                all_small &= unit != 0.;
+                for_each_code(string, |code| {
+                    let glyph = &metrics[usize::from(code)];
+                    let r = glyph.bbox;
+                    if glyph.area > 0. {
+                        // The box of a transformed box, one term per axis.
+                        let (ax, bx) = (a * (r.x0 + along), a * (r.x1 + along));
+                        let (ay, by) = (cc * r.y0, cc * r.y1);
+                        let (cx, dx) = (b * (r.x0 + along), b * (r.x1 + along));
+                        let (cy, dy) = (d * r.y0, d * r.y1);
+                        let px = Rect::new(
+                            e + ax.min(bx) + ay.min(by),
+                            f + cx.min(dx) + cy.min(dy),
+                            e + ax.max(bx) + ay.max(by),
+                            f + cx.max(dx) + cy.max(dy),
+                        );
+                        // Written so that a NaN is not small.
+                        all_small &= px.width().max(px.height()) < SMALL_GLYPH_PX;
+                        if all_small {
+                            deposit(px, ink * glyph.area, width, height, |pixel, coverage| {
+                                // The glyphs of a string share pixels more often
+                                // than not. They stand side by side, so what
+                                // they cover adds up.
+                                let recent = first.max(small_type.len().saturating_sub(4));
+                                if let Some(shared) =
+                                    small_type[recent..].iter_mut().find(|s| s.pixel == pixel)
+                                {
+                                    shared.coverage = (shared.coverage + coverage).min(1.);
+                                } else {
+                                    small_type.push(Splat {
+                                        pixel,
+                                        coverage,
+                                        rgb: fill_rgb,
+                                        inherited: !has_fill_rgb,
+                                    });
+                                }
+                            });
+                        }
+                    }
+                    let space = if code == b' ' { word_space } else { 0. };
+                    // In glyph units, which `to_px` stretches along with the rest.
+                    along += glyph.advance + (char_space + space) / unit;
+                });
+                matrix *= Affine::translate((along * unit * stretch, 0.));
+                small_assumed |= SHOW_PARAMS;
+            } else {
+                all_small = false;
+            }
         };
     }
 
@@ -1366,88 +2247,44 @@ fn parse_massive_chunk_parallel(
             }
             continue;
         }
-        if b == b'(' {
-            i += 1;
-            let mut pdepth = 1usize;
-            while i < len && pdepth > 0 {
-                match chunk[i] {
-                    b'\\' => i += 2,
-                    b'(' => {
-                        pdepth += 1;
-                        i += 1;
-                    }
-                    b')' => {
-                        pdepth -= 1;
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
-            if pdepth > 0 {
-                out.ok = false;
-                return out;
-            }
-            continue;
-        }
-        if b == b'<' {
-            if i + 1 < len && chunk[i + 1] == b'<' {
-                i += 2;
-                let mut d = 1usize;
-                while i + 1 < len && d > 0 {
-                    if chunk[i] == b'<' && chunk[i + 1] == b'<' {
-                        d += 1;
-                        i += 2;
-                    } else if chunk[i] == b'>' && chunk[i + 1] == b'>' {
-                        d -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
+        if b == b'(' || b == b'<' {
+            let end = if b == b'(' {
+                literal_end(chunk, i)
+            } else if chunk.get(i + 1) == Some(&b'<') {
+                dict_end(chunk, i)
             } else {
-                i += 1;
-                while i < len && chunk[i] != b'>' {
-                    i += 1;
-                }
-                i = (i + 1).min(len);
-            }
+                chunk[i..].iter().position(|&b| b == b'>').map(|n| i + n + 1)
+            };
+            let Some(end) = end else { decline!() };
+            last_object = Some(&chunk[i..end]);
+            i = end;
             continue;
         }
         if b == b'[' {
+            let start = i;
             i += 1;
             if in_text {
-                let mut d = 1usize;
-                while i < len && d > 0 {
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
                     match chunk[i] {
                         b'(' => {
-                            i += 1;
-                            let mut pd = 1usize;
-                            while i < len && pd > 0 {
-                                match chunk[i] {
-                                    b'\\' => i += 2,
-                                    b'(' => {
-                                        pd += 1;
-                                        i += 1;
-                                    }
-                                    b')' => {
-                                        pd -= 1;
-                                        i += 1;
-                                    }
-                                    _ => i += 1,
-                                }
-                            }
+                            let Some(end) = literal_end(chunk, i) else {
+                                decline!()
+                            };
+                            i = end;
+                            continue;
                         }
-                        b'[' => {
-                            d += 1;
-                            i += 1;
-                        }
-                        b']' => {
-                            d -= 1;
-                            i += 1;
-                        }
-                        _ => i += 1,
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
                     }
+                    i += 1;
                 }
+                if depth > 0 {
+                    decline!();
+                }
+                last_object = Some(&chunk[start..i]);
+                last_array_valid = false;
             } else if let Some(cnt) = parse_pdf_num_array(chunk, &mut i, &mut last_array) {
                 last_array_len = cnt;
                 last_array_valid = true;
@@ -1473,27 +2310,14 @@ fn parse_massive_chunk_parallel(
             continue;
         }
         if b.is_ascii_digit() || b == b'-' || b == b'+' || b == b'.' {
-            if in_text {
-                let start = i;
-                i += 1;
-                while i < len
-                    && chunk[i] > b' '
-                    && !matches!(
-                        chunk[i],
-                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
-                    )
-                {
-                    i += 1;
-                }
-                if n_nums < 8 {
-                    num_spans[n_nums] = (start, i);
-                    n_nums += 1;
-                }
-            } else if let Some(v) = scan_parse_f64(chunk, &mut i) {
-                if n_nums < 8 {
+            // An operand that is not a number, or one too many, would shift
+            // the others along.
+            match scan_parse_f64(chunk, &mut i) {
+                Some(v) if n_nums < nums.len() && v.is_finite() => {
                     nums[n_nums] = v;
                     n_nums += 1;
                 }
+                _ => decline!(),
             }
             continue;
         }
@@ -1511,66 +2335,174 @@ fn parse_massive_chunk_parallel(
         }
         let op = &chunk[op_start..i];
 
-        if in_text {
-            match op {
-                b"Tf" if n_nums >= 1 => {
-                    let (a, b) = num_spans[n_nums - 1];
-                    if let Some(v) = fast_parse_f64(&chunk[a..b]) {
-                        bt_font_size = v.abs();
-                    }
-                }
-                b"Tm" if n_nums >= 4 => {
-                    let p = |idx: usize| -> f64 {
-                        let (a, b) = num_spans[idx];
-                        fast_parse_f64(&chunk[a..b]).unwrap_or(0.0)
-                    };
-                    let a = p(n_nums - 6.min(n_nums));
-                    let b_ = p(n_nums - 5.min(n_nums));
-                    let cc = p(n_nums - 4.min(n_nums));
-                    let d = p(n_nums - 3.min(n_nums));
-                    bt_tm_scale = (a.hypot(b_)).max(cc.hypot(d));
-                }
-                b"ET" => {
-                    in_text = false;
-                    let eff_px = bt_font_size * bt_tm_scale * scale;
-                    if eff_px >= 0.7 {
-                        if !has_fill_rgb {
-                            out.ok = false;
-                            return out;
-                        }
-                        if last_text_rgb != Some(fill_rgb) {
-                            let [r, g, bl] = fill_rgb;
-                            out.visible_text.extend_from_slice(
-                                format!(
-                                    "{:.4} {:.4} {:.4} rg ",
-                                    f64::from(r) / 255.0,
-                                    f64::from(g) / 255.0,
-                                    f64::from(bl) / 255.0
-                                )
-                                .as_bytes(),
-                            );
-                            last_text_rgb = Some(fill_rgb);
-                        }
-                        out.visible_text.extend_from_slice(&chunk[bt_start..i]);
-                        out.visible_text.push(b'\n');
-                    }
-                }
-                _ => {}
+        // Between `BT` and `ET` only text, state and marked content operators
+        // may appear, and the path must be painted before the state changes.
+        let out_of_place = match op {
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"re" | b"h" | b"W" | b"W*" | b"f" | b"F"
+            | b"f*" | b"S" | b"s" | b"n" | b"BT" | b"cm" | b"q" | b"Q"
+                if in_text =>
+            {
+                true
             }
-            n_nums = 0;
-            continue;
+            b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'" | b"\"" | b"ET" => !in_text,
+            b"BT" | b"cm" | b"q" | b"Q" => !path_ops.is_empty() || pending_clip,
+            _ => false,
+        };
+        if out_of_place {
+            decline!();
         }
 
         match op {
             b"BT" => {
                 in_text = true;
                 bt_start = op_start;
-                bt_font_size = 0.0;
-                bt_tm_scale = 1.0;
+                bt_fill = dirty_fill_rgb.then_some(fill_rgb);
+                bt_font = font.filter(|_| dirty_font);
+                bt_params = (params, dirty_params);
+                bt_known_params = known_params;
+                dirty_fill_rgb = false;
+                dirty_font = false;
+                dirty_params = 0;
+                matrix = Affine::IDENTITY;
+                line_matrix = Affine::IDENTITY;
+                all_small = allow_cull_splat;
+                small_type.clear();
+                small_assumed = 0;
             }
             b"ET" => {
-                out.ok = false;
-                return out;
+                in_text = false;
+                if all_small {
+                    // Drawn. What it leaves unsaid is still owed.
+                    if !small_type.is_empty() {
+                        out.did_cull_or_splat = true;
+                        out.assumed_params |= small_assumed & !bt_known_params;
+                        push_splats!(small_type.iter().copied());
+                    }
+                    dirty_fill_rgb |= bt_fill.is_some();
+                    dirty_font |= bt_font.is_some();
+                    dirty_params |= bt_params.1;
+                } else {
+                    if let Some(rgb) = bt_fill {
+                        out.draws.push(ChunkDrawOp::SetFillRgb(rgb));
+                    }
+                    push_font!(bt_font);
+                    push_params!(bt_params.0, bt_params.1);
+                    let start = out.text.len() as u32;
+                    out.text.extend_from_slice(&chunk[bt_start..i]);
+                    out.draws.push(ChunkDrawOp::Text {
+                        start,
+                        len: (i - bt_start) as u32,
+                    });
+                }
+            }
+            b"Tf" if n_nums >= 1 && !last_name.is_empty() => {
+                font = Some((last_name, nums[n_nums - 1]));
+                dirty_font = true;
+                metrics = facts
+                    .fonts
+                    .get(last_name)
+                    .filter(|_| !last_name.contains(&b'#'))
+                    .map(Vec::as_slice);
+            }
+            b"Tc" if n_nums >= 1 => {
+                set_param!(TextParam::CharSpace, nums[n_nums - 1]);
+            }
+            b"Tw" if n_nums >= 1 => {
+                set_param!(TextParam::WordSpace, nums[n_nums - 1]);
+            }
+            b"Tz" if n_nums >= 1 => {
+                set_param!(TextParam::Scale, nums[n_nums - 1]);
+            }
+            b"TL" if n_nums >= 1 => {
+                set_param!(TextParam::Leading, nums[n_nums - 1]);
+            }
+            b"Ts" if n_nums >= 1 => {
+                set_param!(TextParam::Rise, nums[n_nums - 1]);
+            }
+            b"Tr" if n_nums >= 1 => {
+                // Filled or invisible. Outlined text and text as a clip are
+                // for the other renderers.
+                let mode = nums[n_nums - 1];
+                if mode != 0. && mode != 3. {
+                    decline!();
+                }
+                all_small &= mode == 0.;
+                set_param!(TextParam::Mode, mode);
+            }
+            b"Td" if n_nums >= 2 => {
+                next_line!(nums[n_nums - 2], nums[n_nums - 1]);
+            }
+            b"TD" if n_nums >= 2 => {
+                set_param!(TextParam::Leading, -nums[n_nums - 1]);
+                next_line!(nums[n_nums - 2], nums[n_nums - 1]);
+            }
+            b"Tm" if n_nums >= 6 => {
+                line_matrix = Affine::new([
+                    nums[n_nums - 6],
+                    nums[n_nums - 5],
+                    nums[n_nums - 4],
+                    nums[n_nums - 3],
+                    nums[n_nums - 2],
+                    nums[n_nums - 1],
+                ]);
+                matrix = line_matrix;
+            }
+            b"T*" => {
+                next_leading!();
+            }
+            b"Tj" | b"'" | b"\"" => {
+                let Some(string) = last_object.filter(|s| !s.starts_with(b"[") && !s.starts_with(b"<<"))
+                else {
+                    decline!()
+                };
+                if op == b"\"" {
+                    if n_nums < 2 {
+                        decline!();
+                    }
+                    set_param!(TextParam::WordSpace, nums[n_nums - 2]);
+                    set_param!(TextParam::CharSpace, nums[n_nums - 1]);
+                }
+                if op != b"Tj" {
+                    next_leading!();
+                }
+                show!(string);
+            }
+            b"TJ" => {
+                let Some(array) = last_object.filter(|s| s.starts_with(b"[")) else {
+                    decline!()
+                };
+                let mut at = 1;
+                while all_small && at < array.len() - 1 {
+                    match array[at] {
+                        b'(' => {
+                            let Some(end) = literal_end(array, at) else {
+                                decline!()
+                            };
+                            show!(&array[at..end]);
+                            at = end;
+                        }
+                        b'<' if array[at + 1] != b'<' => {
+                            let Some(n) = array[at..].iter().position(|&b| b == b'>') else {
+                                decline!()
+                            };
+                            show!(&array[at..at + n + 1]);
+                            at += n + 1;
+                        }
+                        b if b <= b' ' => at += 1,
+                        b'0'..=b'9' | b'-' | b'+' | b'.' => {
+                            let (Some(v), Some((_, size))) =
+                                (scan_parse_f64(array, &mut at), font)
+                            else {
+                                all_small = false;
+                                break;
+                            };
+                            let stretch = params[TextParam::Scale as usize] / 100.;
+                            matrix *= Affine::translate((-v / 1000. * size * stretch, 0.));
+                        }
+                        // A comment or something stranger.
+                        _ => all_small = false,
+                    }
+                }
             }
             b"m" if n_nums >= 2 => {
                 let x = nums[n_nums - 2];
@@ -1689,14 +2621,12 @@ fn parse_massive_chunk_parallel(
                 path_ops.push(FastPathOp::Close);
             }
             b"W" | b"W*" => {
-                out.has_xform_or_clip = true;
                 allow_cull_splat = false;
                 pending_clip = true;
             }
             b"f" | b"F" | b"f*" => {
                 if pending_clip {
-                    out.ok = false;
-                    return out;
+                    decline!();
                 }
                 let continues_prev = !first_paint_seen;
                 first_paint_seen = true;
@@ -1715,31 +2645,27 @@ fn parse_massive_chunk_parallel(
                     if p_max_x < 0.0 || p_max_y < 0.0 || p_min_x > w_f || p_min_y > h_f {
                         out.did_cull_or_splat = true;
                     } else {
+                        let start = out.splats.len() as u32;
                         let bw = p_max_x - p_min_x;
                         let bh = p_max_y - p_min_y;
-                        if bw < 0.85 && bh < 0.85 {
+                        let small = bw.max(bh) < SMALL_SHAPE_PX
+                            && deposit_contour(
+                                &path_ops,
+                                base_transform,
+                                width,
+                                height,
+                                |pixel, coverage| {
+                                    out.splats.push(Splat {
+                                        pixel,
+                                        coverage,
+                                        rgb: fill_rgb,
+                                        inherited: !has_fill_rgb,
+                                    });
+                                },
+                            );
+                        if small {
                             out.did_cull_or_splat = true;
-                            let cx = (0.5 * (p_min_x + p_max_x)).floor() as i32;
-                            let cy = (0.5 * (p_min_y + p_max_y)).floor() as i32;
-                            if cx >= 0 && cy >= 0 && cx < w_i && cy < h_i {
-                                let cov = ((bw * bh) * 0.78) as f32;
-                                if cov > 1e-4 {
-                                    let idx = (cy as u32) * u32::from(width) + (cx as u32);
-                                    if has_fill_rgb {
-                                        out.splats.push((
-                                            idx,
-                                            [
-                                                f32::from(fill_rgb[0]) * cov,
-                                                f32::from(fill_rgb[1]) * cov,
-                                                f32::from(fill_rgb[2]) * cov,
-                                                cov,
-                                            ],
-                                        ));
-                                    } else {
-                                        out.inherited_splats.push((idx, cov));
-                                    }
-                                }
-                            }
+                            note_splats(&mut out, start);
                         } else {
                             flush_fill_state!();
                             let op_start = out.ops_arena.len() as u32;
@@ -1763,8 +2689,7 @@ fn parse_massive_chunk_parallel(
             }
             b"S" | b"s" => {
                 if pending_clip {
-                    out.ok = false;
-                    return out;
+                    decline!();
                 }
                 if op == b"s" && !path_ops.is_empty() {
                     path_ops.push(FastPathOp::Close);
@@ -1798,6 +2723,7 @@ fn parse_massive_chunk_parallel(
                         p_max_x = f64::NEG_INFINITY;
                         p_max_y = f64::NEG_INFINITY;
                         n_nums = 0;
+                        last_object = None;
                         continue;
                     }
                 }
@@ -1814,7 +2740,7 @@ fn parse_massive_chunk_parallel(
                         continues_prev,
                     });
                 } else if !path_ops.is_empty() {
-                    if (has_line_width && dev_w < 0.015)
+                    if (has_line_width && dev_w < MIN_STROKE_PX && path_ops.len() <= 64)
                         || p_max_x < -dev_w.max(2.0)
                         || p_max_y < -dev_w.max(2.0)
                         || p_min_x > w_f + dev_w.max(2.0)
@@ -1824,7 +2750,13 @@ fn parse_massive_chunk_parallel(
                     } else {
                         let bw = p_max_x - p_min_x;
                         let bh = p_max_y - p_min_y;
-                        let can_splat_stroke = has_line_width
+                        // Caps on an open line this short would outweigh it.
+                        let closed = matches!(
+                            path_ops.last(),
+                            Some(FastPathOp::Close | FastPathOp::Rect(..))
+                        );
+                        let can_splat_stroke = closed
+                            && has_line_width
                             && has_stroke_rgb
                             && has_dash
                             && dash_array.is_empty()
@@ -1833,23 +2765,20 @@ fn parse_massive_chunk_parallel(
                             && dev_w < 1.0;
                         if can_splat_stroke {
                             out.did_cull_or_splat = true;
-                            let cx = (0.5 * (p_min_x + p_max_x)).floor() as i32;
-                            let cy = (0.5 * (p_min_y + p_max_y)).floor() as i32;
-                            if cx >= 0 && cy >= 0 && cx < w_i && cy < h_i {
-                                let cov = ((2.0 * (bw + bh) * dev_w).min(1.0)) as f32;
-                                if cov > 1e-4 {
-                                    let idx = (cy as u32) * u32::from(width) + (cx as u32);
-                                    out.splats.push((
-                                        idx,
-                                        [
-                                            f32::from(stroke_rgb[0]) * cov,
-                                            f32::from(stroke_rgb[1]) * cov,
-                                            f32::from(stroke_rgb[2]) * cov,
-                                            cov,
-                                        ],
-                                    ));
-                                }
-                            }
+                            let pad = 0.5 * dev_w;
+                            let bbox = Rect::new(p_min_x, p_min_y, p_max_x, p_max_y)
+                                .inflate(pad, pad);
+                            let ink = outline_length(&path_ops, base_transform) * dev_w;
+                            let start = out.splats.len() as u32;
+                            deposit(bbox, ink, width, height, |pixel, coverage| {
+                                out.splats.push(Splat {
+                                    pixel,
+                                    coverage,
+                                    rgb: stroke_rgb,
+                                    inherited: false,
+                                });
+                            });
+                            note_splats(&mut out, start);
                         } else {
                             flush_stroke_state!();
                             let op_start = out.ops_arena.len() as u32;
@@ -1909,9 +2838,10 @@ fn parse_massive_chunk_parallel(
                 has_dash = false;
                 known_non_round_cap = false;
                 allow_cull_splat = false;
+                font = None;
+                metrics = None;
             }
             b"cm" if n_nums >= 6 => {
-                out.has_xform_or_clip = true;
                 allow_cull_splat = false;
                 let m = Affine::new([
                     nums[n_nums - 6],
@@ -1931,8 +2861,6 @@ fn parse_massive_chunk_parallel(
                 ];
                 has_fill_rgb = true;
                 dirty_fill_rgb = true;
-                fill_cs_comps = 3;
-                out.exit_fill_rgb = Some(fill_rgb);
             }
             b"RG" if n_nums >= 3 => {
                 stroke_rgb = [
@@ -1942,22 +2870,18 @@ fn parse_massive_chunk_parallel(
                 ];
                 has_stroke_rgb = true;
                 dirty_stroke_rgb = true;
-                stroke_cs_comps = 3;
             }
             b"g" if n_nums >= 1 => {
                 let v = (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 fill_rgb = [v, v, v];
                 has_fill_rgb = true;
                 dirty_fill_rgb = true;
-                fill_cs_comps = 1;
-                out.exit_fill_rgb = Some(fill_rgb);
             }
             b"G" if n_nums >= 1 => {
                 let v = (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 stroke_rgb = [v, v, v];
                 has_stroke_rgb = true;
                 dirty_stroke_rgb = true;
-                stroke_cs_comps = 1;
             }
             b"k" if n_nums >= 4 => {
                 let (cc, m, y, k) = (
@@ -1973,8 +2897,6 @@ fn parse_massive_chunk_parallel(
                 ];
                 has_fill_rgb = true;
                 dirty_fill_rgb = true;
-                fill_cs_comps = 4;
-                out.exit_fill_rgb = Some(fill_rgb);
             }
             b"K" if n_nums >= 4 => {
                 let (cc, m, y, k) = (
@@ -1990,89 +2912,42 @@ fn parse_massive_chunk_parallel(
                 ];
                 has_stroke_rgb = true;
                 dirty_stroke_rgb = true;
-                stroke_cs_comps = 4;
             }
-            b"cs" => {
-                fill_cs_comps = match last_name {
-                    b"DeviceGray" | b"G" => 1,
-                    b"DeviceRGB" | b"RGB" => 3,
-                    b"DeviceCMYK" | b"CMYK" => 4,
-                    _ => {
-                        out.ok = false;
-                        return out;
-                    }
-                };
-            }
-            b"CS" => {
-                stroke_cs_comps = match last_name {
-                    b"DeviceGray" | b"G" => 1,
-                    b"DeviceRGB" | b"RGB" => 3,
-                    b"DeviceCMYK" | b"CMYK" => 4,
-                    _ => {
-                        out.ok = false;
-                        return out;
-                    }
-                };
-            }
-            b"sc" | b"scn" => {
-                if fill_cs_comps == 1 && n_nums >= 1 {
-                    let v = (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    fill_rgb = [v, v, v];
+            // Choosing a colour space also chooses its initial colour, which
+            // is black in all three.
+            b"cs" | b"CS" => {
+                if !matches!(
+                    last_name,
+                    b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK"
+                ) {
+                    decline!();
+                }
+                if op == b"cs" {
+                    fill_rgb = [0; 3];
                     has_fill_rgb = true;
                     dirty_fill_rgb = true;
-                    out.exit_fill_rgb = Some(fill_rgb);
-                } else if fill_cs_comps == 3 && n_nums >= 3 {
-                    fill_rgb = [
-                        (nums[n_nums - 3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (nums[n_nums - 2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    ];
-                    has_fill_rgb = true;
-                    dirty_fill_rgb = true;
-                    out.exit_fill_rgb = Some(fill_rgb);
-                } else if fill_cs_comps == 4 && n_nums >= 4 {
-                    let (cc, m, y, k) = (
-                        nums[n_nums - 4],
-                        nums[n_nums - 3],
-                        nums[n_nums - 2],
-                        nums[n_nums - 1],
-                    );
-                    fill_rgb = [
-                        (((1.0 - cc) * (1.0 - k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (((1.0 - m) * (1.0 - k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (((1.0 - y) * (1.0 - k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    ];
-                    has_fill_rgb = true;
-                    dirty_fill_rgb = true;
-                    out.exit_fill_rgb = Some(fill_rgb);
+                } else {
+                    stroke_rgb = [0; 3];
+                    has_stroke_rgb = true;
+                    dirty_stroke_rgb = true;
                 }
             }
-            b"SC" | b"SCN" => {
-                if stroke_cs_comps == 1 && n_nums >= 1 {
-                    let v = (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    stroke_rgb = [v, v, v];
-                    has_stroke_rgb = true;
-                    dirty_stroke_rgb = true;
-                } else if stroke_cs_comps == 3 && n_nums >= 3 {
-                    stroke_rgb = [
-                        (nums[n_nums - 3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (nums[n_nums - 2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    ];
-                    has_stroke_rgb = true;
-                    dirty_stroke_rgb = true;
-                } else if stroke_cs_comps == 4 && n_nums >= 4 {
-                    let (cc, m, y, k) = (
-                        nums[n_nums - 4],
-                        nums[n_nums - 3],
-                        nums[n_nums - 2],
-                        nums[n_nums - 1],
-                    );
-                    stroke_rgb = [
-                        (((1.0 - cc) * (1.0 - k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (((1.0 - m) * (1.0 - k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (((1.0 - y) * (1.0 - k)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    ];
+            // The space may have been chosen in an earlier chunk, but each of
+            // the three takes a different number of components.
+            b"sc" | b"scn" | b"SC" | b"SCN" => {
+                let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let rgb = match nums[..n_nums] {
+                    [v] => [to_u8(v); 3],
+                    [r, g, b] => [r, g, b].map(to_u8),
+                    [c, m, y, k] => [c, m, y].map(|v| to_u8((1.0 - v) * (1.0 - k))),
+                    _ => decline!(),
+                };
+                if op[0] == b's' {
+                    fill_rgb = rgb;
+                    has_fill_rgb = true;
+                    dirty_fill_rgb = true;
+                } else {
+                    stroke_rgb = rgb;
                     has_stroke_rgb = true;
                     dirty_stroke_rgb = true;
                 }
@@ -2084,18 +2959,18 @@ fn parse_massive_chunk_parallel(
             }
             b"J" if n_nums >= 1 => {
                 line_cap = match nums[n_nums - 1] as i32 {
-                    1 => hayro::vello_cpu::kurbo::Cap::Round,
-                    2 => hayro::vello_cpu::kurbo::Cap::Square,
-                    _ => hayro::vello_cpu::kurbo::Cap::Butt,
+                    1 => Cap::Round,
+                    2 => Cap::Square,
+                    _ => Cap::Butt,
                 };
-                known_non_round_cap = line_cap != hayro::vello_cpu::kurbo::Cap::Round;
+                known_non_round_cap = line_cap != Cap::Round;
                 dirty_cap = true;
             }
             b"j" if n_nums >= 1 => {
                 line_join = match nums[n_nums - 1] as i32 {
-                    1 => hayro::vello_cpu::kurbo::Join::Round,
-                    2 => hayro::vello_cpu::kurbo::Join::Bevel,
-                    _ => hayro::vello_cpu::kurbo::Join::Miter,
+                    1 => Join::Round,
+                    2 => Join::Bevel,
+                    _ => Join::Miter,
                 };
                 dirty_join = true;
             }
@@ -2107,15 +2982,26 @@ fn parse_massive_chunk_parallel(
                 let Some((pat, phase)) =
                     normalize_dash_pattern(&last_array[..last_array_len], nums[n_nums - 1])
                 else {
-                    out.ok = false;
-                    return out;
+                    decline!();
                 };
                 dash_array = pat;
                 dash_phase = phase;
                 has_dash = true;
                 dirty_dash = true;
             }
-            b"i" | b"ri" | b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" | b"BX" | b"EX" => {}
+            // Hints and marks that paint nothing.
+            b"i" | b"ri" | b"BMC" | b"EMC" | b"MP" | b"DP" | b"BX" | b"EX" => {}
+            // Only a property list written out here can be seen not to be
+            // optional content, which may be hidden.
+            b"BDC" => match last_object {
+                Some(dict)
+                    if dict.starts_with(b"<<")
+                        && !may_be_optional_content(dict)
+                        && last_name != b"OC"
+                        && !last_name.contains(&b'#') => {}
+                _ => decline!(),
+            },
+            b"gs" if !last_name.contains(&b'#') && facts.inert_states.contains(last_name) => {}
             _ => {
                 // Any unmodelled operator declines cleanly.
                 out.ok = false;
@@ -2123,54 +3009,783 @@ fn parse_massive_chunk_parallel(
             }
         }
         n_nums = 0;
+        last_name = b"";
+        last_object = None;
     }
 
-    if dirty_fill_rgb {
-        out.draws.push(ChunkDrawOp::SetFillRgb(fill_rgb));
-    }
-    if dirty_stroke_rgb {
-        out.draws.push(ChunkDrawOp::SetStrokeRgb(stroke_rgb));
-    }
-    if dirty_lw {
-        out.draws.push(ChunkDrawOp::SetLineWidth(line_width));
-    }
-    if dirty_cap {
-        out.draws.push(ChunkDrawOp::SetLineCap(line_cap));
-    }
-    if dirty_join {
-        out.draws.push(ChunkDrawOp::SetLineJoin(line_join));
-    }
-    if dirty_miter {
-        out.draws.push(ChunkDrawOp::SetMiterLimit(miter_limit));
-    }
-    if dirty_dash {
-        out.draws.push(ChunkDrawOp::SetDash(dash_array, dash_phase));
-    }
+    flush_all_state!();
     if in_text {
         out.ok = false;
     } else {
         if !path_ops.is_empty() {
+            path_ops.shrink_to_fit();
             out.tail_path_ops = path_ops;
         }
         out.tail_pending_clip = pending_clip;
     }
+    // These stay until the whole page is painted.
+    out.ops_arena.shrink_to_fit();
+    out.splats.shrink_to_fit();
     out
 }
+
+/// The graphics state at one point of the replay.
+#[derive(Clone)]
+struct ReplayState<'r> {
+    /// Default user space to device space, times every `cm` in force.
+    ctm: Affine,
+    /// The `cm`s alone, for an interpreter that starts from the page.
+    user: Affine,
+    clip_rect: Option<Rect>,
+    fill_rgb: [u8; 3],
+    stroke_rgb: [u8; 3],
+    lw: f64,
+    cap: Cap,
+    join: Join,
+    miter: f64,
+    dash: Vec<f64>,
+    dash_phase: f64,
+    /// The name as written, and the size.
+    font: Option<(&'r [u8], f64)>,
+    params: TextParams,
+}
+
+/// Receives the marks of a page in the order they were painted.
+trait Sink<'r> {
+    fn dots(&mut self, st: &ReplayState<'r>, dots: &'r [(f32, f32)], radius_px: f64);
+    /// A chunk-boundary dot, which no chunk holds a slice of.
+    fn dot(&mut self, st: &ReplayState<'r>, at: (f64, f64), radius_px: f64);
+    fn splats(&mut self, splats: &'r [Splat], inherited: [u8; 3]);
+    fn text(&mut self, st: &ReplayState<'r>, object: &'r [u8]);
+    fn fill(&mut self, st: &ReplayState<'r>, path: &[&'r [FastPathOp]], even_odd: bool);
+    fn stroke(&mut self, st: &ReplayState<'r>, path: &[&'r [FastPathOp]]);
+}
+
+/// Paints nothing: a rehearsal, to learn whether [`replay`] declines before
+/// there is anything to throw away.
+struct Rehearsal;
+
+impl<'r> Sink<'r> for Rehearsal {
+    fn dots(&mut self, _: &ReplayState<'r>, _: &'r [(f32, f32)], _: f64) {}
+    fn dot(&mut self, _: &ReplayState<'r>, _: (f64, f64), _: f64) {}
+    fn splats(&mut self, _: &'r [Splat], _: [u8; 3]) {}
+    fn text(&mut self, _: &ReplayState<'r>, _: &'r [u8]) {}
+    fn fill(&mut self, _: &ReplayState<'r>, _: &[&'r [FastPathOp]], _: bool) {}
+    fn stroke(&mut self, _: &ReplayState<'r>, _: &[&'r [FastPathOp]]) {}
+}
+
+fn slice_of<T>(arena: &[T], start: u32, len: u32) -> &[T] {
+    &arena[start as usize..(start + len) as usize]
+}
+
+/// Walk the chunks in stream order, carrying the graphics state across them,
+/// and hand every mark to `sink`. `None` if something is not modelled, or if a
+/// chunk was parsed on an assumption that turns out to be false.
+fn replay<'r>(
+    chunks: &[&'r MassiveChunkOut],
+    base: Affine,
+    canvas: Rect,
+    sink: &mut impl Sink<'r>,
+) -> Option<()> {
+    let mut st = ReplayState {
+        ctm: base,
+        user: Affine::IDENTITY,
+        clip_rect: None,
+        fill_rgb: [0; 3],
+        stroke_rgb: [0; 3],
+        lw: 1.0,
+        cap: Cap::Butt,
+        join: Join::Miter,
+        miter: 10.0,
+        dash: Vec::new(),
+        dash_phase: 0.0,
+        font: None,
+        params: INITIAL_TEXT_PARAMS,
+    };
+    let mut stack: Vec<ReplayState<'r>> = Vec::with_capacity(16);
+    // A path left open by earlier chunks, and whether it is to be a clip.
+    let mut pending: Vec<&'r [FastPathOp]> = Vec::new();
+    let mut pending_clip = false;
+
+    for res in chunks {
+        if res.did_cull_or_splat && (st.ctm != base || st.clip_rect.is_some()) {
+            return None;
+        }
+        for (param, _) in TEXT_PARAMS {
+            let i = param as usize;
+            if res.assumed_params & param.bit() != 0 && st.params[i] != INITIAL_TEXT_PARAMS[i] {
+                return None;
+            }
+        }
+        for draw in &res.draws {
+            if !pending.is_empty()
+                && matches!(
+                    draw,
+                    ChunkDrawOp::SaveState
+                        | ChunkDrawOp::RestoreState
+                        | ChunkDrawOp::ConcatMatrix(_)
+                        | ChunkDrawOp::Text { .. }
+                )
+            {
+                return None;
+            }
+            match *draw {
+                ChunkDrawOp::SaveState => {
+                    if stack.len() >= super::MAX_SAFE_Q_DEPTH {
+                        return None;
+                    }
+                    stack.push(st.clone());
+                }
+                ChunkDrawOp::RestoreState => {
+                    if let Some(prev) = stack.pop() {
+                        st = prev;
+                    }
+                }
+                ChunkDrawOp::ConcatMatrix(m) => {
+                    st.user *= m;
+                    st.ctm *= m;
+                    if !st.ctm.is_finite() {
+                        return None;
+                    }
+                }
+                ChunkDrawOp::SetFillRgb(rgb) => st.fill_rgb = rgb,
+                ChunkDrawOp::SetStrokeRgb(rgb) => st.stroke_rgb = rgb,
+                ChunkDrawOp::SetLineWidth(lw) => st.lw = lw,
+                ChunkDrawOp::SetLineCap(cap) => st.cap = cap,
+                ChunkDrawOp::SetLineJoin(join) => st.join = join,
+                ChunkDrawOp::SetMiterLimit(m) => st.miter = m,
+                ChunkDrawOp::SetDash(ref pat, phase) => {
+                    st.dash.clone_from(pat);
+                    st.dash_phase = phase;
+                }
+                ChunkDrawOp::SetFont { start, len, size } => {
+                    st.font = Some((slice_of(&res.text, start, len), size));
+                }
+                ChunkDrawOp::SetTextParam(param, value) => st.params[param as usize] = value,
+                ChunkDrawOp::EndPath { continues_prev } => {
+                    if continues_prev {
+                        if std::mem::take(&mut pending_clip) {
+                            clip_to(&mut st, &pending.concat(), canvas)?;
+                        }
+                        pending.clear();
+                    }
+                }
+                ChunkDrawOp::ClipRect {
+                    op_start,
+                    op_len,
+                    continues_prev,
+                } => {
+                    let ops = slice_of(&res.ops_arena, op_start, op_len);
+                    if continues_prev {
+                        pending.push(ops);
+                        clip_to(&mut st, &pending.concat(), canvas)?;
+                        pending.clear();
+                        pending_clip = false;
+                    } else {
+                        clip_to(&mut st, ops, canvas)?;
+                    }
+                }
+                ChunkDrawOp::ZeroLenDots { start, len } => {
+                    if let Some(radius) = dot_radius(&st)? {
+                        sink.dots(&st, slice_of(&res.zero_dots, start, len), radius);
+                    }
+                }
+                ChunkDrawOp::Splats { start, len } => {
+                    sink.splats(slice_of(&res.splats, start, len), st.fill_rgb);
+                }
+                ChunkDrawOp::Text { start, len } => {
+                    sink.text(&st, slice_of(&res.text, start, len));
+                }
+                ChunkDrawOp::Fill {
+                    op_start,
+                    op_len,
+                    even_odd,
+                    continues_prev,
+                } => {
+                    if pending_clip && continues_prev {
+                        return None;
+                    }
+                    let ops = slice_of(&res.ops_arena, op_start, op_len);
+                    if continues_prev {
+                        pending.push(ops);
+                        sink.fill(&st, &pending, even_odd);
+                        pending.clear();
+                    } else {
+                        sink.fill(&st, &[ops], even_odd);
+                    }
+                }
+                ChunkDrawOp::Stroke {
+                    op_start,
+                    op_len,
+                    continues_prev,
+                } => {
+                    if pending_clip && continues_prev {
+                        return None;
+                    }
+                    let ops = slice_of(&res.ops_arena, op_start, op_len);
+                    if continues_prev {
+                        pending.push(ops);
+                        stroke_to(&st, &pending, sink)?;
+                        pending.clear();
+                    } else {
+                        stroke_to(&st, &[ops], sink)?;
+                    }
+                }
+            }
+        }
+        if !res.tail_path_ops.is_empty() {
+            pending.push(&res.tail_path_ops);
+        }
+        pending_clip |= res.tail_pending_clip;
+    }
+    Some(())
+}
+
+/// Intersect the clip with a path, which has to be an upright rectangle. One
+/// that covers the whole canvas is no clip at all.
+fn clip_to(st: &mut ReplayState<'_>, ops: &[FastPathOp], canvas: Rect) -> Option<()> {
+    let rect = extract_axis_aligned_clip_rect(ops, st.ctm)?;
+    if rect.contains_rect(canvas) {
+        return Some(());
+    }
+    st.clip_rect = Some(match st.clip_rect {
+        Some(prev) => prev.intersect(rect),
+        None => rect,
+    });
+    Some(())
+}
+
+/// The radius in pixels of a round-capped point, `Some(None)` if the pen
+/// leaves no mark there, and `None` if it is not a circle on the canvas.
+fn dot_radius(st: &ReplayState<'_>) -> Option<Option<f64>> {
+    if st.cap != Cap::Round || st.lw <= 0.0 || !st.dash.is_empty() {
+        return Some(None);
+    }
+    let radius = 0.5 * st.lw * isotropic_scale(st.ctm)?;
+    Some((radius > 0.0).then_some(radius))
+}
+
+fn stroke_to<'r>(
+    st: &ReplayState<'r>,
+    path: &[&'r [FastPathOp]],
+    sink: &mut impl Sink<'r>,
+) -> Option<()> {
+    let total: usize = path.iter().map(|ops| ops.len()).sum();
+    if total == 0 {
+        return Some(());
+    }
+    if total <= 4 {
+        // Usually a dot at the seam between two chunks, which the parser
+        // could not know to be whole.
+        if let Some(at) = is_zero_len_stroke(&path.concat()) {
+            if let Some(radius) = dot_radius(st)? {
+                sink.dot(st, at, radius);
+            }
+            return Some(());
+        }
+    }
+    // A hairline (`0 w`) is one device pixel wide even under an anisotropic
+    // CTM; `graphics::render` draws those exactly.
+    if st.lw == 0.0 {
+        return None;
+    }
+    sink.stroke(st, path);
+    Some(())
+}
+
+type DotBatch<'r> = (Cow<'r, [(f32, f32)]>, Affine, Option<Rect>, f64);
+
+/// Composites the page strictly in paint order.
+///
+/// Four kinds of mark have a rasteriser each, and each is fastest with a long
+/// run of its own kind. So the kinds are layers over `pixels`, and a mark
+/// first settles every layer that has to lie beneath it:
+///
+/// ```text
+/// pixels < vector drawing < text < splats
+/// pixels < dots
+/// ```
+struct Painter<'r, 'p, 'a> {
+    page: &'p Page<'a>,
+    cache: InterpreterCache<'a>,
+    base: Affine,
+    width: u16,
+    height: u16,
+    /// Opaque RGBA8.
+    pixels: Vec<u8>,
+
+    device: VectorLayer,
+    /// The clip pushed on `device`.
+    clip: Option<Rect>,
+    /// Path elements drawn on `device` since it was last composited.
+    queued: usize,
+
+    /// Text objects for the interpreter, each with the state it needs, all
+    /// under `text_clip`.
+    text: Vec<u8>,
+    text_clip: Option<Rect>,
+
+    /// Runs of splats, each with its inherited colour.
+    splats: Vec<(Cow<'r, [Splat]>, [u8; 3])>,
+    ink: Vec<[f32; 4]>,
+
+    dots: Vec<DotBatch<'r>>,
+    dots_rgb: [u8; 3],
+    grid: Option<DotSubpixelCanvas>,
+}
+
+impl<'r, 'p, 'a> Painter<'r, 'p, 'a> {
+    /// Composite the vector layer when it holds this many path elements, so
+    /// that its memory does not grow with the page.
+    const MAX_QUEUED: usize = 1024 * 1024;
+    const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
+    fn new(page: &'p Page<'a>, base: Affine, width: u16, height: u16) -> Self {
+        Self {
+            page,
+            cache: InterpreterCache::new(),
+            base,
+            width,
+            height,
+            pixels: vec![255; usize::from(width) * usize::from(height) * 4],
+            device: VectorLayer::new(width, height),
+            clip: None,
+            queued: 0,
+            text: Vec::new(),
+            text_clip: None,
+            splats: Vec::new(),
+            ink: Vec::new(),
+            dots: Vec::new(),
+            dots_rgb: [0; 3],
+            grid: None,
+        }
+    }
+
+    fn bounds(&self) -> Rect {
+        Rect::new(0., 0., self.width.into(), self.height.into())
+    }
+
+    /// `None` if the interpreter drew something the vector layer does not do.
+    fn finish(mut self) -> Option<Raster> {
+        self.settle_dots();
+        self.settle_splats();
+        self.settle_vectors();
+        (!self.device.unsupported).then(|| {
+            Raster::from_rgba(self.width.into(), self.height.into(), self.pixels)
+        })
+    }
+
+    /// Make the vector layer the top one, clipped to `clip`.
+    fn vectors(&mut self, clip: Option<Rect>) -> &mut VectorLayer {
+        self.settle_dots();
+        self.settle_splats();
+        self.settle_text();
+        self.set_clip(clip);
+        &mut self.device
+    }
+
+    fn set_clip(&mut self, clip: Option<Rect>) {
+        if self.clip == clip {
+            return;
+        }
+        if self.clip.take().is_some() {
+            self.device.pop_clip_path();
+        }
+        if let Some(rect) = clip {
+            self.device.push_clip_path(&ClipPath {
+                path: rect.to_path(0.1),
+                fill: FillRule::NonZero,
+            });
+            self.clip = clip;
+        }
+    }
+
+    /// Count what was just drawn on the vector layer.
+    fn charge(&mut self, elements: usize) {
+        self.queued += elements;
+        if self.queued >= Self::MAX_QUEUED {
+            self.settle_vectors();
+        }
+    }
+
+    fn settle_vectors(&mut self) {
+        self.settle_text();
+        self.set_clip(None);
+        if self.queued > 0 {
+            self.device.composite_onto(&mut self.pixels);
+            self.queued = 0;
+        }
+    }
+
+    fn settle_text(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.text);
+        self.set_clip(self.text_clip);
+        let mut ctx = InterpretContext::new(
+            self.base,
+            self.bounds(),
+            &self.cache,
+            self.page.xref(),
+            InterpreterSettings::default(),
+        );
+        hayro::hayro_interpret::interpret(
+            TypedIter::new(&text),
+            self.page.resources(),
+            &mut ctx,
+            &mut self.device,
+        );
+        self.device.flush_glyphs();
+        self.queued += std::mem::take(&mut self.device.glyph_elements);
+        self.charge(1);
+    }
+
+    fn settle_splats(&mut self) {
+        if self.splats.is_empty() {
+            return;
+        }
+        let runs = std::mem::take(&mut self.splats);
+        let total: usize = runs.iter().map(|(run, _)| run.len()).sum();
+        let over = |ink: &mut [f32; 4], splat: &Splat, inherited: [u8; 3]| {
+            let rgb = if splat.inherited { inherited } else { splat.rgb };
+            let rest = 1. - splat.coverage;
+            for (sum, channel) in ink.iter_mut().zip(rgb) {
+                *sum = *sum * rest + f32::from(channel) * splat.coverage;
+            }
+            ink[3] = ink[3] * rest + splat.coverage;
+        };
+
+        // A handful of marks between two paths must not cost a pass over the
+        // whole canvas: hand them to the vector layer, a square per pixel.
+        if total < self.pixels.len() / 512 {
+            let mut ink: BTreeMap<u32, [f32; 4]> = BTreeMap::new();
+            for (run, inherited) in &runs {
+                for splat in run.iter() {
+                    over(ink.entry(splat.pixel).or_default(), splat, *inherited);
+                }
+            }
+            self.settle_text();
+            self.set_clip(None);
+            self.device.ctx.set_transform(Affine::IDENTITY);
+            for (&pixel, &[r, g, b, a]) in &ink {
+                let color = [r, g, b].map(|v| (v / a / 255.).clamp(0., 1.));
+                self.device
+                    .ctx
+                    .set_paint(PaintType::Solid(AlphaColor::new([
+                        color[0], color[1], color[2], a,
+                    ])));
+                let x = f64::from(pixel % u32::from(self.width));
+                let y = f64::from(pixel / u32::from(self.width));
+                self.device
+                    .ctx
+                    .fill_rect(&Rect::new(x, y, x + 1., y + 1.));
+            }
+            self.charge(4 * ink.len());
+            return;
+        }
+
+        self.settle_vectors();
+        self.ink.clear();
+        self.ink.resize(self.pixels.len() / 4, [0.; 4]);
+        for (run, inherited) in &runs {
+            for splat in run.iter() {
+                over(&mut self.ink[splat.pixel as usize], splat, *inherited);
+            }
+        }
+        let ink = &self.ink;
+        let width = usize::from(self.width);
+        for_each_chunk_mut(&mut self.pixels, width * 4, |y, row| {
+            for (px, ink) in row.chunks_exact_mut(4).zip(&ink[y * width..]) {
+                let rest = 1. - ink[3];
+                for (channel, sum) in px.iter_mut().zip(&ink[..3]) {
+                    *channel = (f32::from(*channel) * rest + sum + 0.5) as u8;
+                }
+            }
+        });
+    }
+
+    /// Lay one colour over the pixels, as much of it as `coverage` says.
+    fn tint(&mut self, coverage: &[f32], rgb: [u8; 3]) {
+        let width = usize::from(self.width);
+        for_each_chunk_mut(&mut self.pixels, width * 4, |y, row| {
+            for (px, &a) in row.chunks_exact_mut(4).zip(&coverage[y * width..]) {
+                for (channel, over) in px.iter_mut().zip(rgb) {
+                    let under = f32::from(*channel);
+                    *channel = (under + (f32::from(over) - under) * a + 0.5) as u8;
+                }
+            }
+        });
+    }
+
+    /// Rasterise the dots of one colour. Later colours may still be laid over
+    /// them on the grid.
+    fn flush_dot_batches(&mut self) {
+        if self.dots.is_empty() {
+            return;
+        }
+        let batches = std::mem::take(&mut self.dots);
+        let batches: Vec<(&[(f32, f32)], Affine, Option<Rect>, f64)> = batches
+            .iter()
+            .map(|(dots, ctm, clip, r)| (dots.as_ref(), *ctm, *clip, *r))
+            .collect();
+        let (w, h) = (u32::from(self.width), u32::from(self.height));
+        if self.pixels.len() > 4 * 4_000_000 {
+            rasterise_zero_len_dots(&batches, self.dots_rgb, w, h, &mut self.pixels);
+            return;
+        }
+        let grid = self
+            .grid
+            .get_or_insert_with(|| DotSubpixelCanvas::new(w as usize, h as usize));
+        if !grid.splat_batches(&batches, self.dots_rgb) {
+            grid.resolve_onto(&mut self.pixels);
+            grid.clear();
+            grid.splat_batches(&batches, self.dots_rgb);
+        }
+    }
+
+    fn settle_dots(&mut self) {
+        self.flush_dot_batches();
+        if let Some(grid) = self.grid.as_mut().filter(|grid| !grid.is_empty()) {
+            grid.resolve_onto(&mut self.pixels);
+            grid.clear();
+        }
+    }
+
+    fn push_dots(&mut self, st: &ReplayState<'r>, dots: Cow<'r, [(f32, f32)]>, radius_px: f64) {
+        if radius_px > 4.0 {
+            let clip = st.clip_rect;
+            let [r, g, b] = st.stroke_rgb;
+            let ctx = &mut self.vectors(clip).ctx;
+            ctx.set_transform(st.ctm);
+            ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, b, 255)));
+            ctx.set_fill_rule(VelloFill::NonZero);
+            let tolerance = 0.05 / max_scale_factor(st.ctm).max(1e-12);
+            let mut elements = 0;
+            for &(x, y) in dots.iter() {
+                let circle =
+                    Circle::new((f64::from(x), f64::from(y)), 0.5 * st.lw).to_path(tolerance);
+                elements += circle.elements().len();
+                ctx.fill_path(&circle);
+            }
+            self.charge(elements);
+            return;
+        }
+        self.settle_splats();
+        self.settle_vectors();
+        if self.dots_rgb != st.stroke_rgb {
+            self.flush_dot_batches();
+            self.dots_rgb = st.stroke_rgb;
+        }
+        self.dots.push((dots, st.ctm, st.clip_rect, radius_px));
+    }
+}
+
+impl<'r> Sink<'r> for Painter<'r, '_, '_> {
+    fn dots(&mut self, st: &ReplayState<'r>, dots: &'r [(f32, f32)], radius_px: f64) {
+        self.push_dots(st, Cow::Borrowed(dots), radius_px);
+    }
+
+    fn dot(&mut self, st: &ReplayState<'r>, at: (f64, f64), radius_px: f64) {
+        self.push_dots(st, Cow::Owned(vec![(at.0 as f32, at.1 as f32)]), radius_px);
+    }
+
+    fn splats(&mut self, splats: &'r [Splat], inherited: [u8; 3]) {
+        self.settle_dots();
+        self.splats.push((Cow::Borrowed(splats), inherited));
+    }
+
+    fn text(&mut self, st: &ReplayState<'r>, object: &'r [u8]) {
+        self.settle_dots();
+        self.settle_splats();
+        if self.text_clip != st.clip_rect || self.text.len() >= Self::MAX_TEXT_BYTES {
+            self.settle_text();
+        }
+        self.text_clip = st.clip_rect;
+
+        // `{}` writes an `f64` in full and without an exponent, as PDF needs.
+        use std::io::Write;
+        let out = &mut self.text;
+        let _ = write!(out, "q ");
+        if st.user != Affine::IDENTITY {
+            let [a, b, c, d, e, f] = st.user.as_coeffs();
+            let _ = write!(out, "{a} {b} {c} {d} {e} {f} cm ");
+        }
+        let [r, g, b] = st.fill_rgb.map(|v| f64::from(v) / 255.);
+        let _ = write!(out, "{r} {g} {b} rg ");
+        if let Some((name, size)) = st.font {
+            out.push(b'/');
+            out.extend_from_slice(name);
+            let _ = write!(out, " {size} Tf ");
+        }
+        for (param, op) in TEXT_PARAMS {
+            let value = st.params[param as usize];
+            if value != INITIAL_TEXT_PARAMS[param as usize] {
+                let _ = write!(out, "{value} {op} ");
+            }
+        }
+        out.extend_from_slice(object);
+        out.extend_from_slice(b"\nQ\n");
+    }
+
+    fn fill(&mut self, st: &ReplayState<'r>, path: &[&'r [FastPathOp]], even_odd: bool) {
+        let total: usize = path.iter().map(|ops| ops.len()).sum();
+        if total == 0 {
+            return;
+        }
+        if st.clip_rect.is_none() {
+            // Most likely the first shape of a chunk in a long run of them,
+            // which must not be broken for its sake.
+            let mut marks = Vec::new();
+            if total <= 64
+                && deposit_contour(
+                    &path.concat(),
+                    st.ctm,
+                    self.width,
+                    self.height,
+                    |pixel, coverage| {
+                        marks.push(Splat {
+                            pixel,
+                            coverage,
+                            rgb: st.fill_rgb,
+                            inherited: false,
+                        });
+                    },
+                )
+            {
+                self.settle_dots();
+                self.splats.push((Cow::Owned(marks), st.fill_rgb));
+                return;
+            }
+        }
+        let [r, g, b] = st.fill_rgb;
+        if total >= GIANT_PATH_SEGMENTS {
+            self.settle_dots();
+            self.settle_splats();
+            self.settle_vectors();
+            let mut segs = Vec::with_capacity(total);
+            flatten_fast_ops_slices_to_segments(path, st.ctm, &mut segs);
+            rasterise_giant_path_scanline(
+                &segs,
+                [r, g, b].map(|v| f32::from(v) / 255.0),
+                1.0,
+                even_odd,
+                st.clip_rect,
+                self.width.into(),
+                self.height.into(),
+                &mut self.pixels,
+            );
+            return;
+        }
+        let mut bez = BezPath::with_capacity(total);
+        let (mut cur, mut sub) = ((0., 0.), (0., 0.));
+        for ops in path {
+            append_fast_path_ops(&mut bez, ops, &mut cur, &mut sub);
+        }
+        let ctx = &mut self.vectors(st.clip_rect).ctx;
+        ctx.set_transform(st.ctm);
+        ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, b, 255)));
+        ctx.set_fill_rule(if even_odd {
+            VelloFill::EvenOdd
+        } else {
+            VelloFill::NonZero
+        });
+        ctx.fill_path(&bez);
+        self.charge(bez.elements().len());
+    }
+
+    fn stroke(&mut self, st: &ReplayState<'r>, path: &[&'r [FastPathOp]]) {
+        let scale = max_scale_factor(st.ctm).max(1e-12);
+        let dev_w = st.lw * scale;
+        let total: usize = path.iter().map(|ops| ops.len()).sum();
+        // Worth a pass over the canvas for a long path only.
+        if dev_w < THIN_LINE_PX
+            && st.dash.is_empty()
+            && st.clip_rect.is_none()
+            && total >= self.pixels.len() / 1024
+        {
+            if let Some(coverage) =
+                thin_line_coverage(path, st.ctm, st.lw, self.width, self.height)
+            {
+                self.settle_dots();
+                self.settle_splats();
+                self.settle_vectors();
+                self.tint(&coverage, st.stroke_rgb);
+                return;
+            }
+        }
+        if dev_w < MIN_STROKE_PX {
+            return;
+        }
+        // A pen thinner than a pixel is drawn a pixel wide and as much lighter.
+        let mut alpha = dev_w.min(1.0);
+        let width = if dev_w < 1.0 { 1.0 / scale } else { st.lw };
+        let mut dash = st.dash.as_slice();
+        if let Some(duty) = subpixel_dash_alpha(dash, scale) {
+            alpha *= (duty + gap_cap_alpha(dash, st.cap, st.lw)).min(1.0);
+            dash = &[];
+        }
+        let alpha = (255.0 * alpha).round() as u8;
+        if alpha == 0 {
+            return;
+        }
+
+        let mut stroke = Stroke::new(width)
+            .with_caps(st.cap)
+            .with_join(st.join)
+            .with_miter_limit(st.miter);
+        if !dash.is_empty() {
+            stroke = stroke.with_dashes(st.dash_phase, dash.to_vec());
+        }
+        let [r, g, b] = st.stroke_rgb;
+        let ctx = &mut self.vectors(st.clip_rect).ctx;
+        ctx.set_transform(st.ctm);
+        ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, b, alpha)));
+        ctx.set_stroke(stroke);
+
+        // Hand over long paths a batch of subpaths at a time.
+        const BATCH: usize = 1024;
+        let mut bez = BezPath::new();
+        let (mut cur, mut sub) = ((0., 0.), (0., 0.));
+        let mut drawn = 0;
+        for &op in path.iter().copied().flatten() {
+            if matches!(op, FastPathOp::MoveTo(..) | FastPathOp::Rect(..))
+                && bez.elements().len() >= BATCH
+            {
+                drawn += bez.elements().len();
+                ctx.stroke_path(&bez);
+                bez.truncate(0);
+            }
+            append_fast_path_ops(&mut bez, &[op], &mut cur, &mut sub);
+        }
+        drawn += bez.elements().len();
+        ctx.stroke_path(&bez);
+        self.charge(drawn);
+    }
+}
+
+/// Lines thinner than this many pixels cannot tint an 8-bit channel.
+const MIN_STROKE_PX: f64 = 1. / 510.;
+/// Lines thinner than this many pixels can be taken for their centres.
+const THIN_LINE_PX: f64 = 0.15;
 
 /// Pipelined streaming decompression (`parallel_deflate` / `zlib-rs`) +
 /// parallel `rayon` chunk parsing for massive Flate vector/text pages
 /// (`>= 8 MiB` total compressed, single `/Contents` stream or `/Contents [s1 s2 ...]`,
 /// pure vector/text with no XObjects/Shadings/Patterns).
 ///
+/// Marks are painted exactly in stream order: text, tiny shapes, vectors and
+/// dots each lie over what came before them, under the clip and transform in
+/// force at that point.
+///
 /// Supports `v`/`y` cubic Béziers, `[arr] phase d` dashes, `q`/`Q`/`cm`,
 /// axis-aligned rect `W n`/`W* n`, giant filled paths (exact analytical scanline
 /// rasteriser), and zero-length round-cap dot clouds (4×4 supersampled bitmask),
 /// enforcing `MAX_PARALLEL_FLATE_BYTES` and the compression-ratio bomb
 /// guard atomically on the fly.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn try_render_massive_flate_pipelined(
     page: &Page<'_>,
-    xref: &hayro::hayro_syntax::xref::XRef,
+    _xref: &hayro::hayro_syntax::xref::XRef,
     base_transform: Affine,
     width: u32,
     height: u32,
@@ -2316,6 +3931,8 @@ pub(super) fn try_render_massive_flate_pipelined(
         return Ok(None);
     };
 
+    let mut facts = PageFacts::states_of(page);
+
     // Fast O(16 KiB) prefix pre-check before launching multi-threaded parallel
     // inflate: if the start of stream 0 already uses an unmodelled operator or
     // a non-axis-aligned/curved clip (`W n` / `W* n`), decline in < 0.1 ms
@@ -2351,6 +3968,7 @@ pub(super) fn try_render_massive_flate_pipelined(
                     base_transform,
                     w_u16,
                     h_u16,
+                    &facts,
                 );
                 if !probe.ok {
                     return Ok(None);
@@ -2382,6 +4000,9 @@ pub(super) fn try_render_massive_flate_pipelined(
         }
     }
 
+    facts.measure_fonts(page);
+    let facts = &facts;
+
     let total_decompressed = AtomicU64::new(0);
     let budget_exceeded = AtomicBool::new(false);
     let any_bail = AtomicBool::new(false);
@@ -2410,7 +4031,13 @@ pub(super) fn try_render_massive_flate_pipelined(
                         budget_exceeded.store(true, Ordering::Relaxed);
                         return;
                     }
-                    let res = parse_massive_chunk_parallel(raw_slice, base_transform, w_u16, h_u16);
+                    let res = parse_massive_chunk_parallel(
+                        raw_slice,
+                        base_transform,
+                        w_u16,
+                        h_u16,
+                        facts,
+                    );
                     if !res.ok {
                         any_bail.store(true, Ordering::Relaxed);
                         return;
@@ -2439,6 +4066,7 @@ pub(super) fn try_render_massive_flate_pipelined(
                                 base_transform,
                                 w_u16,
                                 h_u16,
+                                facts,
                             );
                             if res.ok { Some(res) } else { None }
                         },
@@ -2481,9 +4109,28 @@ pub(super) fn try_render_massive_flate_pipelined(
                     if budget_exceeded.load(Ordering::Relaxed) || any_bail.load(Ordering::Relaxed) {
                         return;
                     }
-                    let mut chunk = free_rx
-                        .recv()
-                        .unwrap_or_else(|_| Vec::with_capacity(CHUNK_TARGET + 64 * 1024));
+                    // Never block a Rayon worker on `free_rx.recv()`: buffers are returned
+                    // by consumer tasks on the same pool, so blocking when all workers hold
+                    // producers deadlocks. Yield to Rayon so queued consumers can drain and
+                    // recycle buffers.
+                    let mut chunk = loop {
+                        if budget_exceeded.load(Ordering::Relaxed)
+                            || any_bail.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        match free_rx.try_recv() {
+                            Ok(buf) => break buf,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                break Vec::with_capacity(CHUNK_TARGET + 64 * 1024);
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                                    std::thread::yield_now();
+                                }
+                            }
+                        }
+                    };
                     chunk.clear();
                     chunk.extend_from_slice(&carry);
                     carry.clear();
@@ -2537,6 +4184,7 @@ pub(super) fn try_render_massive_flate_pipelined(
                                         base_transform,
                                         w_u16,
                                         h_u16,
+                                        facts,
                                     );
                                     if !res.ok {
                                         any_bail.store(true, Ordering::Relaxed);
@@ -2567,6 +4215,7 @@ pub(super) fn try_render_massive_flate_pipelined(
                                     base_transform,
                                     w_u16,
                                     h_u16,
+                                    facts,
                                 );
                                 if !res.ok {
                                     any_bail.store(true, Ordering::Relaxed);
@@ -2591,7 +4240,7 @@ pub(super) fn try_render_massive_flate_pipelined(
         return Ok(None);
     }
 
-    let mut per_stream_results: Vec<Vec<MassiveChunkOut>> = per_stream_slots
+    let per_stream_results: Vec<Vec<MassiveChunkOut>> = per_stream_slots
         .into_iter()
         .map(|m| {
             let mut v = m.into_inner().unwrap();
@@ -2600,841 +4249,32 @@ pub(super) fn try_render_massive_flate_pipelined(
         })
         .collect();
 
-    // Conformance check: if any chunk changed CTM or pushed a clip, verify no
-    // subsequent chunk culled/splatted geometry under the stale `base_transform`,
-    // and no visible text was collected under a modified transform/clip.
-    let mut seen_xform_or_clip = false;
-    let mut any_visible_text = false;
-    for stream_chunks in &per_stream_results {
-        for res in stream_chunks {
-            if !res.visible_text.is_empty() {
-                any_visible_text = true;
-            }
-            if seen_xform_or_clip && res.did_cull_or_splat {
-                        return Ok(None);
-            }
-            if res.has_xform_or_clip {
-                seen_xform_or_clip = true;
-            }
-        }
-    }
-    if seen_xform_or_clip && any_visible_text {
+    let chunks: Vec<&MassiveChunkOut> = per_stream_results.iter().flatten().collect();
+    if chunks.is_empty() {
         return Ok(None);
     }
-
-    // Extract splat vectors (tagged with each chunk's resolved inherited fill RGB)
-    // so splat accumulation AND parallel `Vec<u16>` slice deallocation execute
-    // concurrently with vector / scanline / dot rendering inside `std::thread::scope`.
-    let mut splat_batches: Vec<([u8; 3], Vec<(u32, f32)>, Vec<(u32, [f32; 4])>)> = Vec::new();
-    {
-        let mut scan_fill_rgb = [0u8; 3];
-        for stream_chunks in &mut per_stream_results {
-            for res in stream_chunks.iter_mut() {
-                if !res.inherited_splats.is_empty() || !res.splats.is_empty() {
-                    splat_batches.push((
-                        scan_fill_rgb,
-                        std::mem::take(&mut res.inherited_splats),
-                        std::mem::take(&mut res.splats),
-                    ));
-                }
-                if let Some(rgb) = res.exit_fill_rgb {
-                    scan_fill_rgb = rgb;
-                }
-            }
-        }
-    }
-
-    #[derive(Clone)]
-    struct ReplayState {
-        ctm: Affine,
-        clip_rect: Option<Rect>,
-        fill_rgb: [u8; 3],
-        stroke_rgb: [u8; 3],
-        lw: f64,
-        cap: hayro::vello_cpu::kurbo::Cap,
-        join: hayro::vello_cpu::kurbo::Join,
-        miter: f64,
-        dash: Vec<f64>,
-        dash_phase: f64,
-    }
-
-    let mut st = ReplayState {
-        ctm: base_transform,
-        clip_rect: None,
-        fill_rgb: [0, 0, 0],
-        stroke_rgb: [0, 0, 0],
-        lw: 1.0,
-        cap: hayro::vello_cpu::kurbo::Cap::Butt,
-        join: hayro::vello_cpu::kurbo::Join::Miter,
-        miter: 10.0,
-        dash: Vec::new(),
-        dash_phase: 0.0,
-    };
-    let mut gstack: Vec<ReplayState> = Vec::with_capacity(16);
-
-    let mut device: Option<TrueCoverageDevice> = None;
-    let mut canvas: Option<Vec<u8>> = None;
-    let mut active_clip_on_device: Option<Rect> = None;
-    let mut visible_text_all: Vec<u8> = Vec::new();
-    let mut pending_slices: Vec<&[FastPathOp]> = Vec::new();
-    let mut pending_tail_clip = false;
-    let mut total_chunks = 0usize;
-    let mut fill_bez = BezPath::new();
-    let mut bg_splat_rgba: Vec<[f32; 4]> = Vec::new();
-    let bg_has_splats = !splat_batches.is_empty();
-    let n_pixels = (width as usize) * (height as usize);
-    let mut replay_declined = false;
-
-    let flush_device_to_canvas =
-        |device: &mut Option<TrueCoverageDevice>,
-         canvas: &mut Option<Vec<u8>>,
-         active_clip: &mut Option<Rect>| {
-            if let Some(mut dev) = device.take() {
-                if active_clip.take().is_some() {
-                    dev.pop_clip_path();
-                }
-                if let Some(dst) = canvas.as_mut() {
-                    dev.composite_onto(dst);
-                } else {
-                    *canvas = Some(dev.finish().rgba);
-                }
-            }
-        };
-
-    let ensure_device =
-        |device: &mut Option<TrueCoverageDevice>,
-         canvas: &Option<Vec<u8>>,
-         active_clip: &mut Option<Rect>,
-         want_clip: Option<Rect>| {
-            let dev = device.get_or_insert_with(|| {
-                if canvas.is_some() {
-                    TrueCoverageDevice::new_transparent(w_u16, h_u16)
-                } else {
-                    TrueCoverageDevice::new(w_u16, h_u16)
-                }
-            });
-            if *active_clip != want_clip {
-                if active_clip.take().is_some() {
-                    dev.pop_clip_path();
-                }
-                if let Some(cr) = want_clip {
-                    let clip_path = cr.to_path(0.1);
-                    dev.push_clip_path(&ClipPath {
-                        path: clip_path,
-                        fill: FillRule::NonZero,
-                    });
-                    *active_clip = Some(cr);
-                }
-            }
-        };
-
-    let mut pending_dot_batches: Vec<(&[(f32, f32)], Affine, Option<Rect>, f64)> = Vec::new();
-    let mut pending_dot_rgb: Option<[u8; 3]> = None;
-    let mut dot_grid: Option<DotSubpixelCanvas> = None;
-    let use_dot_grid = n_pixels <= 4_000_000;
-
-    // Flush consecutive same-color dot batches into `dot_grid` (or directly
-    // onto `canvas` for > 4 MP canvases).
-    let flush_dot_batches_to_grid =
-        |batches: &mut Vec<(&[(f32, f32)], Affine, Option<Rect>, f64)>,
-         dot_rgb: &mut Option<[u8; 3]>,
-         dot_grid: &mut Option<DotSubpixelCanvas>,
-         device: &mut Option<TrueCoverageDevice>,
-         canvas: &mut Option<Vec<u8>>,
-         active_clip: &mut Option<Rect>| {
-            if let Some(rgb) = dot_rgb.take() {
-                if !batches.is_empty() {
-                    flush_device_to_canvas(device, canvas, active_clip);
-                    if use_dot_grid {
-                        let grid = dot_grid
-                            .get_or_insert_with(|| DotSubpixelCanvas::new(width as usize, height as usize));
-                        if !grid.splat_batches(batches, rgb) {
-                            let dst = canvas.get_or_insert_with(|| vec![255u8; n_pixels * 4]);
-                            grid.resolve_onto(dst);
-                            grid.clear();
-                            let _ = grid.splat_batches(batches, rgb);
-                        }
-                    } else {
-                        let dst = canvas.get_or_insert_with(|| vec![255u8; n_pixels * 4]);
-                        rasterise_zero_len_dots(batches, rgb, width, height, dst);
-                    }
-                    batches.clear();
-                }
-            }
-        };
-
-    // Resolve all accumulated dot layers onto `canvas` before any non-dot draw.
-    let resolve_all_dots =
-        |batches: &mut Vec<(&[(f32, f32)], Affine, Option<Rect>, f64)>,
-         dot_rgb: &mut Option<[u8; 3]>,
-         dot_grid: &mut Option<DotSubpixelCanvas>,
-         device: &mut Option<TrueCoverageDevice>,
-         canvas: &mut Option<Vec<u8>>,
-         active_clip: &mut Option<Rect>| {
-            flush_dot_batches_to_grid(batches, dot_rgb, dot_grid, device, canvas, active_clip);
-            if let Some(grid) = dot_grid.as_mut() {
-                if !grid.is_empty() {
-                    flush_device_to_canvas(device, canvas, active_clip);
-                    let dst = canvas.get_or_insert_with(|| vec![255u8; n_pixels * 4]);
-                    grid.resolve_onto(dst);
-                    grid.clear();
-                }
-            }
-        };
-
-    std::thread::scope(|s| {
-        if bg_has_splats {
-            let out_splats = &mut bg_splat_rgba;
-            s.spawn(move || {
-                    let mut acc = vec![[0.0f32; 4]; n_pixels];
-                    for (inherited_rgb, inh, sp) in splat_batches {
-                        for (idx, cov) in inh {
-                            let slot = &mut acc[idx as usize];
-                            slot[0] += f32::from(inherited_rgb[0]) * cov;
-                            slot[1] += f32::from(inherited_rgb[1]) * cov;
-                            slot[2] += f32::from(inherited_rgb[2]) * cov;
-                            slot[3] += cov;
-                        }
-                        for (idx, sv) in sp {
-                            let slot = &mut acc[idx as usize];
-                            slot[0] += sv[0];
-                            slot[1] += sv[1];
-                            slot[2] += sv[2];
-                            slot[3] += sv[3];
-                        }
-                    }
-                *out_splats = acc;
-            });
-        }
-
-        'outer: for stream_chunks in &per_stream_results {
-            for res in stream_chunks {
-                total_chunks += 1;
-                for draw in &res.draws {
-                    match draw {
-                        ChunkDrawOp::SaveState => {
-                            gstack.push(st.clone());
-                        }
-                        ChunkDrawOp::RestoreState => {
-                            if let Some(prev) = gstack.pop() {
-                                st = prev;
-                            }
-                        }
-                        ChunkDrawOp::ConcatMatrix(m) => {
-                            st.ctm *= *m;
-                        }
-                        ChunkDrawOp::SetFillRgb(rgb) => st.fill_rgb = *rgb,
-                        ChunkDrawOp::SetStrokeRgb(rgb) => st.stroke_rgb = *rgb,
-                        ChunkDrawOp::SetLineWidth(lw) => st.lw = *lw,
-                        ChunkDrawOp::SetLineCap(cap) => st.cap = *cap,
-                        ChunkDrawOp::SetLineJoin(join) => st.join = *join,
-                        ChunkDrawOp::SetMiterLimit(m) => st.miter = *m,
-                        ChunkDrawOp::SetDash(pat, phase) => {
-                            st.dash.clear();
-                            st.dash.extend_from_slice(pat);
-                            st.dash_phase = *phase;
-                        }
-                        ChunkDrawOp::EndPath { continues_prev } => {
-                            if *continues_prev {
-                                if pending_tail_clip {
-                                    pending_tail_clip = false;
-                                    let mut all_ops = Vec::new();
-                                    for sl in pending_slices.drain(..) {
-                                        all_ops.extend_from_slice(sl);
-                                    }
-                                    if let Some(rect) = extract_axis_aligned_clip_rect(&all_ops, st.ctm) {
-                                        st.clip_rect = Some(match st.clip_rect {
-                                            Some(prev) => prev.intersect(rect),
-                                            None => rect,
-                                        });
-                                    } else {
-                                        replay_declined = true;
-                                        break 'outer;
-                                    }
-                                } else {
-                                    pending_slices.clear();
-                                }
-                            }
-                        }
-                        ChunkDrawOp::ClipRect {
-                            op_start,
-                            op_len,
-                            continues_prev,
-                        } => {
-                            let ops = &res.ops_arena
-                                [*op_start as usize..(*op_start + *op_len) as usize];
-                            let rect_opt = if *continues_prev && !pending_slices.is_empty() {
-                                let mut all_ops = Vec::new();
-                                for sl in pending_slices.drain(..) {
-                                    all_ops.extend_from_slice(sl);
-                                }
-                                all_ops.extend_from_slice(ops);
-                                extract_axis_aligned_clip_rect(&all_ops, st.ctm)
-                            } else {
-                                if *continues_prev {
-                                    pending_slices.clear();
-                                }
-                                extract_axis_aligned_clip_rect(ops, st.ctm)
-                            };
-                            pending_tail_clip = false;
-                            if let Some(rect) = rect_opt {
-                                st.clip_rect = Some(match st.clip_rect {
-                                    Some(prev) => prev.intersect(rect),
-                                    None => rect,
-                                });
-                            } else {
-                                replay_declined = true;
-                                break 'outer;
-                            }
-                        }
-                        ChunkDrawOp::ZeroLenDots { start, len } => {
-                            if st.cap != hayro::vello_cpu::kurbo::Cap::Round
-                                || st.lw <= 0.0
-                                || !st.dash.is_empty()
-                            {
-                                continue;
-                            }
-                            let Some(iso_s) = isotropic_scale(st.ctm) else {
-                                replay_declined = true;
-                                break 'outer;
-                            };
-                            let r_px = 0.5 * st.lw * iso_s;
-                            let slice = &res.zero_dots[*start as usize..(*start + *len) as usize];
-                            if r_px > 0.0 && r_px <= 4.0 {
-                                if pending_dot_rgb != Some(st.stroke_rgb) {
-                                    flush_dot_batches_to_grid(
-                                        &mut pending_dot_batches,
-                                        &mut pending_dot_rgb,
-                                        &mut dot_grid,
-                                        &mut device,
-                                        &mut canvas,
-                                        &mut active_clip_on_device,
-                                    );
-                                    pending_dot_rgb = Some(st.stroke_rgb);
-                                }
-                                pending_dot_batches.push((slice, st.ctm, st.clip_rect, r_px));
-                            } else if r_px > 4.0 {
-                                resolve_all_dots(
-                                    &mut pending_dot_batches,
-                                    &mut pending_dot_rgb,
-                                    &mut dot_grid,
-                                    &mut device,
-                                    &mut canvas,
-                                    &mut active_clip_on_device,
-                                );
-                                ensure_device(
-                                    &mut device,
-                                    &canvas,
-                                    &mut active_clip_on_device,
-                                    st.clip_rect,
-                                );
-                                let dev = device.as_mut().unwrap();
-                                let [r, g, bl] = st.stroke_rgb;
-                                dev.ctx.set_transform(st.ctm);
-                                dev.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                                    r, g, bl, 255,
-                                )));
-                                dev.ctx.set_fill_rule(VelloFill::NonZero);
-                                for &(zx, zy) in slice {
-                                    let circle = hayro::vello_cpu::kurbo::Circle::new(
-                                        (f64::from(zx), f64::from(zy)),
-                                        0.5 * st.lw,
-                                    )
-                                    .to_path(0.1);
-                                    dev.ctx.fill_path(&circle);
-                                }
-                            }
-                        }
-                        ChunkDrawOp::Fill {
-                            op_start,
-                            op_len,
-                            even_odd,
-                            continues_prev,
-                        } => {
-                            if pending_tail_clip && *continues_prev {
-                                replay_declined = true;
-                                break 'outer;
-                            }
-                            let ops = &res.ops_arena
-                                [*op_start as usize..(*op_start + *op_len) as usize];
-                            let had_pending = *continues_prev && !pending_slices.is_empty();
-                            if !had_pending && ops.is_empty() {
-                                if *continues_prev {
-                                    pending_slices.clear();
-                                }
-                                continue;
-                            }
-                            resolve_all_dots(
-                                &mut pending_dot_batches,
-                                &mut pending_dot_rgb,
-                                &mut dot_grid,
-                                &mut device,
-                                &mut canvas,
-                                &mut active_clip_on_device,
-                            );
-                            let total_ops: usize = (if had_pending {
-                                pending_slices.iter().map(|sl| sl.len()).sum::<usize>()
-                            } else {
-                                0
-                            }) + ops.len();
-                            let [r, g, bl] = st.fill_rgb;
-
-                            if total_ops >= GIANT_PATH_SEGMENTS {
-                                flush_device_to_canvas(
-                                    &mut device,
-                                    &mut canvas,
-                                    &mut active_clip_on_device,
-                                );
-                                let mut segs = Vec::with_capacity(total_ops);
-                                if had_pending {
-                                    pending_slices.push(ops);
-                                    flatten_fast_ops_slices_to_segments(
-                                        &pending_slices,
-                                        st.ctm,
-                                        &mut segs,
-                                    );
-                                    pending_slices.clear();
-                                } else {
-                                    if *continues_prev {
-                                        pending_slices.clear();
-                                    }
-                                    flatten_fast_ops_to_segments(ops, st.ctm, &mut segs);
-                                }
-                                let dst = canvas.get_or_insert_with(|| vec![255u8; n_pixels * 4]);
-                                rasterise_giant_path_scanline(
-                                    &segs,
-                                    [
-                                        f32::from(r) / 255.0,
-                                        f32::from(g) / 255.0,
-                                        f32::from(bl) / 255.0,
-                                    ],
-                                    1.0,
-                                    *even_odd,
-                                    st.clip_rect,
-                                    width,
-                                    height,
-                                    dst,
-                                );
-                                continue;
-                            }
-
-                            fill_bez.truncate(0);
-                            let mut cur = (0.0, 0.0);
-                            let mut sub = (0.0, 0.0);
-                            if had_pending {
-                                for sl in pending_slices.drain(..) {
-                                    append_fast_path_ops(&mut fill_bez, sl, &mut cur, &mut sub);
-                                }
-                            } else if *continues_prev {
-                                pending_slices.clear();
-                            }
-                            append_fast_path_ops(&mut fill_bez, ops, &mut cur, &mut sub);
-                            ensure_device(
-                                &mut device,
-                                &canvas,
-                                &mut active_clip_on_device,
-                                st.clip_rect,
-                            );
-                            let dev = device.as_mut().unwrap();
-                            dev.ctx.set_transform(st.ctm);
-                            dev.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                                r, g, bl, 255,
-                            )));
-                            dev.ctx.set_fill_rule(if *even_odd {
-                                VelloFill::EvenOdd
-                            } else {
-                                VelloFill::NonZero
-                            });
-                            dev.ctx.fill_path(&fill_bez);
-                        }
-                        ChunkDrawOp::Stroke {
-                            op_start,
-                            op_len,
-                            continues_prev,
-                        } => {
-                            if pending_tail_clip && *continues_prev {
-                                replay_declined = true;
-                                break 'outer;
-                            }
-                            let ops = &res.ops_arena
-                                [*op_start as usize..(*op_start + *op_len) as usize];
-                            let had_pending = *continues_prev && !pending_slices.is_empty();
-                            if !had_pending && ops.is_empty() {
-                                if *continues_prev {
-                                    pending_slices.clear();
-                                }
-                                continue;
-                            }
-                            // Check if a chunk-boundary (or small) stroke is zero-length:
-                            // handles BOTH `had_pending == false` (first stroke of a chunk
-                            // when previous chunk ended cleanly after a paint op) and
-                            // `had_pending == true` (stroke split across chunk seam).
-                            let zero_pt: Option<(f64, f64)> = if had_pending {
-                                let total_len: usize =
-                                    pending_slices.iter().map(|sl| sl.len()).sum::<usize>()
-                                        + ops.len();
-                                if total_len <= 4 {
-                                    let mut tmp = Vec::with_capacity(total_len);
-                                    for sl in &pending_slices {
-                                        tmp.extend_from_slice(sl);
-                                    }
-                                    tmp.extend_from_slice(ops);
-                                    is_zero_len_stroke(&tmp)
-                                } else {
-                                    None
-                                }
-                            } else if ops.len() <= 4 {
-                                is_zero_len_stroke(ops)
-                            } else {
-                                None
-                            };
-                            if let Some((zx, zy)) = zero_pt {
-                                if *continues_prev {
-                                    pending_slices.clear();
-                                }
-                                if st.cap == hayro::vello_cpu::kurbo::Cap::Round
-                                    && st.lw > 0.0
-                                    && st.dash.is_empty()
-                                {
-                                    let Some(iso_s) = isotropic_scale(st.ctm) else {
-                                        replay_declined = true;
-                                        break 'outer;
-                                    };
-                                    let r_px = 0.5 * st.lw * iso_s;
-                                    if r_px > 0.0 && r_px <= 4.0 {
-                                        // Splat this boundary dot directly into the active dot grid
-                                        // without flushing the grid to `canvas`!
-                                        flush_dot_batches_to_grid(
-                                            &mut pending_dot_batches,
-                                            &mut pending_dot_rgb,
-                                            &mut dot_grid,
-                                            &mut device,
-                                            &mut canvas,
-                                            &mut active_clip_on_device,
-                                        );
-                                        let pt = [(zx as f32, zy as f32)];
-                                        let batch = [(pt.as_slice(), st.ctm, st.clip_rect, r_px)];
-                                        if use_dot_grid {
-                                            flush_device_to_canvas(
-                                                &mut device,
-                                                &mut canvas,
-                                                &mut active_clip_on_device,
-                                            );
-                                            let grid = dot_grid.get_or_insert_with(|| {
-                                                DotSubpixelCanvas::new(
-                                                    width as usize,
-                                                    height as usize,
-                                                )
-                                            });
-                                            if !grid.splat_batches(&batch, st.stroke_rgb) {
-                                                let dst = canvas.get_or_insert_with(|| {
-                                                    vec![255u8; n_pixels * 4]
-                                                });
-                                                grid.resolve_onto(dst);
-                                                grid.clear();
-                                                let _ = grid.splat_batches(&batch, st.stroke_rgb);
-                                            }
-                                        } else {
-                                            flush_device_to_canvas(
-                                                &mut device,
-                                                &mut canvas,
-                                                &mut active_clip_on_device,
-                                            );
-                                            let dst = canvas.get_or_insert_with(|| {
-                                                vec![255u8; n_pixels * 4]
-                                            });
-                                            rasterise_zero_len_dots(
-                                                &batch,
-                                                st.stroke_rgb,
-                                                width,
-                                                height,
-                                                dst,
-                                            );
-                                        }
-                                    } else if r_px > 4.0 {
-                                        resolve_all_dots(
-                                            &mut pending_dot_batches,
-                                            &mut pending_dot_rgb,
-                                            &mut dot_grid,
-                                            &mut device,
-                                            &mut canvas,
-                                            &mut active_clip_on_device,
-                                        );
-                                        ensure_device(
-                                            &mut device,
-                                            &canvas,
-                                            &mut active_clip_on_device,
-                                            st.clip_rect,
-                                        );
-                                        let dev = device.as_mut().unwrap();
-                                        let [r, g, bl] = st.stroke_rgb;
-                                        let circle = hayro::vello_cpu::kurbo::Circle::new(
-                                            (zx, zy),
-                                            0.5 * st.lw,
-                                        )
-                                        .to_path(0.1);
-                                        dev.ctx.set_transform(st.ctm);
-                                        dev.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                                            r, g, bl, 255,
-                                        )));
-                                        dev.ctx.set_fill_rule(VelloFill::NonZero);
-                                        dev.ctx.fill_path(&circle);
-                                    }
-                                }
-                                continue;
-                            }
-
-                            // PDF hairline (`0 w`) has exact 1-device-pixel width even under
-                            // anisotropic CTM; decline to `graphics::render` for exact handling.
-                            if st.lw == 0.0 {
-                                replay_declined = true;
-                                break 'outer;
-                            }
-                            let scale = max_scale_factor(st.ctm).max(1e-12);
-                            let dev_w = st.lw * scale;
-                            if dev_w < 0.015 {
-                                if *continues_prev {
-                                    pending_slices.clear();
-                                }
-                                continue;
-                            }
-                            resolve_all_dots(
-                                &mut pending_dot_batches,
-                                &mut pending_dot_rgb,
-                                &mut dot_grid,
-                                &mut device,
-                                &mut canvas,
-                                &mut active_clip_on_device,
-                            );
-
-                            let [r, g, bl] = st.stroke_rgb;
-                            let mut alpha_f = if dev_w < 1.0 { dev_w } else { 1.0 };
-                            let eff_w = if dev_w < 1.0 { 1.0 / scale } else { st.lw };
-                            let mut use_dash: &[f64] = &st.dash;
-                            if !use_dash.is_empty() {
-                                let period: f64 = use_dash.iter().sum();
-                                if period > 0.0 && period * scale < SUBPIXEL_DASH_PX {
-                                    let repeats = 1 + use_dash.len() % 2;
-                                    let mut ink = 0.0;
-                                    for (i, &len) in use_dash
-                                        .iter()
-                                        .cycle()
-                                        .take(use_dash.len() * repeats)
-                                        .enumerate()
-                                    {
-                                        ink += if i % 2 == 0 {
-                                            len
-                                        } else {
-                                            match st.cap {
-                                                Cap::Butt => 0.0,
-                                                Cap::Square => len.min(st.lw),
-                                                Cap::Round => {
-                                                    let u = (len / st.lw).clamp(0.0, 1.0);
-                                                    st.lw
-                                                        * 0.5
-                                                        * (u * (1.0 - u * u).sqrt() + u.asin())
-                                                }
-                                            }
-                                        };
-                                    }
-                                    alpha_f *= (ink / (period * repeats as f64)).clamp(0.0, 1.0);
-                                    use_dash = &[];
-                                }
-                            }
-                            let alpha = (255.0 * alpha_f).round().clamp(0.0, 255.0) as u8;
-                            if alpha == 0 {
-                                if *continues_prev {
-                                    pending_slices.clear();
-                                }
-                                continue;
-                            }
-
-                            ensure_device(
-                                &mut device,
-                                &canvas,
-                                &mut active_clip_on_device,
-                                st.clip_rect,
-                            );
-                            let dev = device.as_mut().unwrap();
-                            dev.ctx.set_transform(st.ctm);
-                            dev.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                                r, g, bl, alpha,
-                            )));
-                            let mut stroke = Stroke::new(eff_w)
-                                .with_caps(st.cap)
-                                .with_join(st.join)
-                                .with_miter_limit(st.miter);
-                            if !use_dash.is_empty() {
-                                stroke = stroke.with_dashes(st.dash_phase, use_dash.to_vec());
-                            }
-                            dev.ctx.set_stroke(stroke);
-
-                            let total_ops = (if had_pending {
-                                pending_slices.iter().map(|sl| sl.len()).sum::<usize>()
-                            } else {
-                                0
-                            }) + ops.len();
-                            if total_ops > 2048 {
-                                let mut chunk_count = 0usize;
-                                let mut cur = (0.0, 0.0);
-                                let mut sub = (0.0, 0.0);
-                                fill_bez.truncate(0);
-                                let mut push_op =
-                                    |op: FastPathOp,
-                                     dev: &mut TrueCoverageDevice,
-                                     bez: &mut BezPath,
-                                     cur: &mut (f64, f64),
-                                     sub: &mut (f64, f64)| {
-                                        let is_subpath_start = matches!(
-                                            op,
-                                            FastPathOp::MoveTo(..) | FastPathOp::Rect(..)
-                                        );
-                                        if is_subpath_start
-                                            && chunk_count >= 1024
-                                            && !bez.is_empty()
-                                        {
-                                            dev.ctx.stroke_path(bez);
-                                            bez.truncate(0);
-                                            chunk_count = 0;
-                                        }
-                                        append_fast_path_ops(bez, &[op], cur, sub);
-                                        chunk_count += 1;
-                                    };
-                                if had_pending {
-                                    for sl in pending_slices.drain(..) {
-                                        for &op in sl {
-                                            push_op(op, dev, &mut fill_bez, &mut cur, &mut sub);
-                                        }
-                                    }
-                                } else if *continues_prev {
-                                    pending_slices.clear();
-                                }
-                                for &op in ops {
-                                    push_op(op, dev, &mut fill_bez, &mut cur, &mut sub);
-                                }
-                                if !fill_bez.is_empty() {
-                                    dev.ctx.stroke_path(&fill_bez);
-                                }
-                            } else {
-                                fill_bez.truncate(0);
-                                let mut cur = (0.0, 0.0);
-                                let mut sub = (0.0, 0.0);
-                                if had_pending {
-                                    for sl in pending_slices.drain(..) {
-                                        append_fast_path_ops(&mut fill_bez, sl, &mut cur, &mut sub);
-                                    }
-                                } else if *continues_prev {
-                                    pending_slices.clear();
-                                }
-                                append_fast_path_ops(&mut fill_bez, ops, &mut cur, &mut sub);
-                                dev.ctx.stroke_path(&fill_bez);
-                            }
-                        }
-                    }
-                }
-                if !res.tail_path_ops.is_empty() {
-                    pending_slices.push(&res.tail_path_ops);
-                }
-                if res.tail_pending_clip {
-                    pending_tail_clip = true;
-                }
-                if !res.visible_text.is_empty() {
-                    visible_text_all.extend_from_slice(&res.visible_text);
-                }
-            }
-        }
-
-        if !replay_declined {
-            resolve_all_dots(
-                &mut pending_dot_batches,
-                &mut pending_dot_rgb,
-                &mut dot_grid,
-                &mut device,
-                &mut canvas,
-                &mut active_clip_on_device,
-            );
-            if total_chunks > 0 && !visible_text_all.is_empty() {
-                ensure_device(&mut device, &canvas, &mut active_clip_on_device, None);
-                let dev = device.as_mut().unwrap();
-                let cache = InterpreterCache::new();
-                let clip_bbox = Rect::new(0.0, 0.0, f64::from(w_u16), f64::from(h_u16));
-                let mut ctx = InterpretContext::new(
-                    base_transform,
-                    clip_bbox,
-                    &cache,
-                    xref,
-                    InterpreterSettings::default(),
-                );
-                hayro::hayro_interpret::interpret(
-                    TypedIter::new(&visible_text_all),
-                    page.resources(),
-                    &mut ctx,
-                    dev,
-                );
-            }
-        }
-    });
-
-    if replay_declined || total_chunks == 0 {
-        return Ok(None);
-    }
-
-    if let Some(mut dst) = canvas {
-        if let Some(mut dev) = device {
-            if active_clip_on_device.take().is_some() {
-                dev.pop_clip_path();
-            }
-            if bg_has_splats {
-                dev.splat_rgba = bg_splat_rgba;
-                dev.has_splats = true;
-            }
-            dev.composite_onto(&mut dst);
-        } else if bg_has_splats {
-            let row_bytes = (width as usize) * 4;
-            let w_usize = width as usize;
-            for_each_chunk_mut(&mut dst, row_bytes, |y, row| {
-                let row_splats = &bg_splat_rgba[y * w_usize..(y + 1) * w_usize];
-                for (x, s) in row_splats.iter().enumerate() {
-                    let cov = s[3];
-                    if cov <= 1e-4 {
-                        continue;
-                    }
-                    let a = (1.0 - (-cov).exp()).clamp(0.0, 1.0);
-                    let inv_cov = a / cov;
-                    let off = x * 4;
-                    let inv = 1.0 - a;
-                    row[off] = (row[off] as f32 * inv + s[0] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                    row[off + 1] =
-                        (row[off + 1] as f32 * inv + s[1] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                    row[off + 2] =
-                        (row[off + 2] as f32 * inv + s[2] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                }
-            });
-        }
-        Ok(Some(Raster::from_rgba(width, height, dst)))
-    } else if let Some(mut dev) = device {
-        if active_clip_on_device.take().is_some() {
-            dev.pop_clip_path();
-        }
-        if bg_has_splats {
-            dev.splat_rgba = bg_splat_rgba;
-            dev.has_splats = true;
-        }
-        Ok(Some(dev.finish()))
-    } else {
-        Ok(Some(Raster::from_rgba(
-            width,
-            height,
-            vec![255u8; n_pixels * 4],
-        )))
-    }
+    let raster = paint(page, base_transform, w_u16, h_u16, &chunks);
+    // Freeing hundreds of megabytes takes long enough to be worth sharing.
+    per_stream_results
+        .into_par_iter()
+        .flatten()
+        .for_each(drop);
+    Ok(raster)
 }
 
-#[inline(always)]
-fn fast_parse_f64(bytes: &[u8]) -> Option<f64> {
-    let mut i = 0usize;
-    let v = scan_parse_f64(bytes, &mut i)?;
-    (i == bytes.len()).then_some(v)
+/// Paint parsed chunks, or decline before anything is drawn.
+fn paint(
+    page: &Page<'_>,
+    base: Affine,
+    width: u16,
+    height: u16,
+    chunks: &[&MassiveChunkOut],
+) -> Option<Raster> {
+    let canvas = Rect::new(0., 0., width.into(), height.into());
+    replay(chunks, base, canvas, &mut Rehearsal)?;
+    let mut painter = Painter::new(page, base, width, height);
+    replay(chunks, base, canvas, &mut painter)?;
+    painter.finish()
 }
 
 #[derive(Clone, Copy)]
@@ -3637,355 +4477,90 @@ fn normalize_dash_pattern(raw: &[f64], phase: f64) -> Option<(Vec<f64>, f64)> {
     let norm_phase = phase.rem_euclid(period);
     Some((pat, norm_phase))
 }
-
-struct TrueCoverageDevice {
+/// A transparent layer of vector drawing. As a [`Device`] it takes glyph
+/// outlines from the interpreter, and nothing else.
+struct VectorLayer {
     ctx: SettledContext,
-    width: u32,
-    height: u32,
-    outline_cache: HashMap<u128, (Rc<BezPath>, Rect)>,
-    /// Batched opaque solid-color glyph fills (flushed on color/clip/path change
-    /// or every 512 glyphs) so tens of thousands of tiny text labels dispatch to
-    /// multi-threaded `vello_cpu` in ~80 batches instead of 40,000 tiny messages.
-    glyph_batch_rgba: Option<[u8; 4]>,
-    glyph_batch_path: BezPath,
-    glyph_batch_count: usize,
-    /// Deferred area-weighted sub-pixel splats `(r_sum, g_sum, b_sum, cov_sum)`
-    /// for tiny filled polygons (< 0.85 px) so millions of microscopic buildings
-    /// composite cleanly without flooding `vello_cpu`.
-    splat_rgba: Vec<[f32; 4]>,
-    has_splats: bool,
-    clip_depth: usize,
+    width: u16,
+    height: u16,
+    outlines: HashMap<u128, Rc<BezPath>>,
+    /// Consecutive glyphs of one colour, filled as a single path so that tens
+    /// of thousands of small labels are not as many messages to the workers.
+    /// It also rounds their coverage once instead of once each.
+    batch: BezPath,
+    batch_rgba: [u8; 4],
+    batch_glyphs: usize,
+    /// Path elements of the glyphs drawn, for the painter's accounts.
+    glyph_elements: usize,
+    /// Something was asked for that this layer does not draw.
+    unsupported: bool,
 }
 
-impl TrueCoverageDevice {
+impl VectorLayer {
     fn new(width: u16, height: u16) -> Self {
-        let mut ctx = SettledContext::new(width, height, VelloSettings::default());
-        ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 255, 255, 255)));
-        ctx.fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
         Self {
-            ctx,
-            width: width as u32,
-            height: height as u32,
-            outline_cache: HashMap::new(),
-            glyph_batch_rgba: None,
-            glyph_batch_path: BezPath::new(),
-            glyph_batch_count: 0,
-            splat_rgba: Vec::new(),
-            has_splats: false,
-            clip_depth: 0,
+            ctx: SettledContext::new(width, height, VelloSettings::default()),
+            width,
+            height,
+            outlines: HashMap::new(),
+            batch: BezPath::new(),
+            batch_rgba: [0; 4],
+            batch_glyphs: 0,
+            glyph_elements: 0,
+            unsupported: false,
         }
     }
 
-    fn new_transparent(width: u16, height: u16) -> Self {
-        let ctx = SettledContext::new(width, height, VelloSettings::default());
-        Self {
-            ctx,
-            width: width as u32,
-            height: height as u32,
-            outline_cache: HashMap::new(),
-            glyph_batch_rgba: None,
-            glyph_batch_path: BezPath::new(),
-            glyph_batch_count: 0,
-            splat_rgba: Vec::new(),
-            has_splats: false,
-            clip_depth: 0,
-        }
-    }
-
-    fn composite_onto(mut self, dst: &mut [u8]) {
-        self.flush_glyph_batch();
-        let mut src = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
-        let mut res = hayro::vello_cpu::Resources::new();
+    /// Composite the layer over opaque pixels and empty it. No clip may be
+    /// left on it.
+    fn composite_onto(&mut self, dst: &mut [u8]) {
+        self.flush_glyphs();
+        let mut src = vec![0u8; dst.len()];
+        let mut resources = hayro::vello_cpu::Resources::new();
         self.ctx.flush();
         self.ctx.render_to_buffer(
-            &mut res,
+            &mut resources,
             &mut src,
-            self.width as u16,
-            self.height as u16,
+            self.width,
+            self.height,
             RenderMode::OptimizeSpeed,
         );
-        let row_bytes = (self.width as usize) * 4;
-        for_each_chunk_mut(dst, row_bytes, |y, drow| {
-            let srow = &src[y * row_bytes..(y + 1) * row_bytes];
-            for x in 0..(row_bytes / 4) {
-                let o = x * 4;
-                let sa = srow[o + 3];
-                if sa == 0 {
-                    continue;
-                }
-                if sa == 255 {
-                    drow[o] = srow[o];
-                    drow[o + 1] = srow[o + 1];
-                    drow[o + 2] = srow[o + 2];
-                    drow[o + 3] = 255;
-                } else {
-                    // `vello_cpu::render_to_buffer` outputs premultiplied RGBA8.
-                    let inv = 1.0 - f32::from(sa) * (1.0 / 255.0);
-                    drow[o] = (f32::from(srow[o]) + f32::from(drow[o]) * inv + 0.5).min(255.0) as u8;
-                    drow[o + 1] =
-                        (f32::from(srow[o + 1]) + f32::from(drow[o + 1]) * inv + 0.5).min(255.0)
-                            as u8;
-                    drow[o + 2] =
-                        (f32::from(srow[o + 2]) + f32::from(drow[o + 2]) * inv + 0.5).min(255.0)
-                            as u8;
-                    drow[o + 3] = 255;
+        self.ctx.reset();
+        let row_bytes = usize::from(self.width) * 4;
+        for_each_chunk_mut(dst, row_bytes, |y, row| {
+            let src = &src[y * row_bytes..];
+            for (d, s) in row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                // `render_to_buffer` writes premultiplied RGBA8.
+                match s[3] {
+                    0 => {}
+                    255 => d.copy_from_slice(s),
+                    a => {
+                        let rest = 255 - u16::from(a);
+                        for (d, &s) in d[..3].iter_mut().zip(s) {
+                            let under = ((u16::from(*d) * rest + 127) / 255) as u8;
+                            *d = s.saturating_add(under);
+                        }
+                    }
                 }
             }
         });
-        if self.has_splats {
-            let splats = &self.splat_rgba;
-            let w_usize = self.width as usize;
-            for_each_chunk_mut(dst, row_bytes, |y, row| {
-                let row_splats = &splats[y * w_usize..(y + 1) * w_usize];
-                for (x, s) in row_splats.iter().enumerate() {
-                    let cov = s[3];
-                    if cov <= 1e-4 {
-                        continue;
-                    }
-                    let a = (1.0 - (-cov).exp()).clamp(0.0, 1.0);
-                    let inv_cov = a / cov;
-                    let off = x * 4;
-                    let inv = 1.0 - a;
-                    row[off] = (row[off] as f32 * inv + s[0] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                    row[off + 1] =
-                        (row[off + 1] as f32 * inv + s[1] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                    row[off + 2] =
-                        (row[off + 2] as f32 * inv + s[2] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                }
-            });
-        }
     }
 
-    fn flush_glyph_batch(&mut self) {
-        if let Some([r, g, b, a]) = self.glyph_batch_rgba.take() {
-            if !self.glyph_batch_path.is_empty() {
-                self.ctx.set_transform(Affine::IDENTITY);
-                self.ctx
-                    .set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, b, a)));
-                self.ctx.set_fill_rule(VelloFill::NonZero);
-                self.ctx.fill_path(&self.glyph_batch_path);
-                self.glyph_batch_path.truncate(0);
-            }
+    fn flush_glyphs(&mut self) {
+        if self.batch_glyphs > 0 {
+            let [r, g, b, a] = self.batch_rgba;
+            self.ctx.set_transform(Affine::IDENTITY);
+            self.ctx
+                .set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, b, a)));
+            self.ctx.set_fill_rule(VelloFill::NonZero);
+            self.ctx.fill_path(&self.batch);
+            self.batch.truncate(0);
+            self.batch_glyphs = 0;
         }
-        self.glyph_batch_count = 0;
-    }
-
-    fn finish(mut self) -> Raster {
-        self.flush_glyph_batch();
-        let mut rgba = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
-        let mut res = hayro::vello_cpu::Resources::new();
-        self.ctx.flush();
-        self.ctx.render_to_buffer(
-            &mut res,
-            &mut rgba,
-            self.width as u16,
-            self.height as u16,
-            RenderMode::OptimizeSpeed,
-        );
-
-        if self.has_splats {
-            let splats = &self.splat_rgba;
-            let row_bytes = (self.width as usize) * 4;
-            let w_usize = self.width as usize;
-            for_each_chunk_mut(&mut rgba, row_bytes, |y, row| {
-                let row_splats = &splats[y * w_usize..(y + 1) * w_usize];
-                for (x, s) in row_splats.iter().enumerate() {
-                    let cov = s[3];
-                    if cov <= 1e-4 {
-                        continue;
-                    }
-                    // `1 - exp(-cov)` is the exact expected coverage of overlapping
-                    // sub-pixel primitives inside a pixel cell.
-                    let a = (1.0 - (-cov).exp()).clamp(0.0, 1.0);
-                    let inv_cov = a / cov;
-                    let off = x * 4;
-                    let inv = 1.0 - a;
-                    row[off] = (row[off] as f32 * inv + s[0] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                    row[off + 1] =
-                        (row[off + 1] as f32 * inv + s[1] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                    row[off + 2] =
-                        (row[off + 2] as f32 * inv + s[2] * inv_cov + 0.5).clamp(0.0, 255.0) as u8;
-                }
-            });
-        }
-
-        Raster::from_rgba(self.width, self.height, rgba)
-    }
-
-    fn fast_transformed_bbox(path: &BezPath, transform: Affine) -> Option<Rect> {
-        let c = transform.as_coeffs();
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        );
-        let mut any = false;
-        let mut push = |p: Point| {
-            let tx = c[0] * p.x + c[2] * p.y + c[4];
-            let ty = c[1] * p.x + c[3] * p.y + c[5];
-            min_x = min_x.min(tx);
-            min_y = min_y.min(ty);
-            max_x = max_x.max(tx);
-            max_y = max_y.max(ty);
-            any = true;
-        };
-        for el in path.elements() {
-            match *el {
-                PathEl::MoveTo(p) | PathEl::LineTo(p) => push(p),
-                PathEl::QuadTo(p1, p2) => {
-                    push(p1);
-                    push(p2);
-                }
-                PathEl::CurveTo(p1, p2, p3) => {
-                    push(p1);
-                    push(p2);
-                    push(p3);
-                }
-                PathEl::ClosePath => {}
-            }
-        }
-        any.then_some(Rect::new(min_x, min_y, max_x, max_y))
-    }
-
-    fn splat_subpixel(&mut self, bbox: Rect, rgba8: [u8; 4]) {
-        let cx = (0.5 * (bbox.x0 + bbox.x1)).floor() as i32;
-        let cy = (0.5 * (bbox.y0 + bbox.y1)).floor() as i32;
-        if cx < 0 || cy < 0 || cx >= self.width as i32 || cy >= self.height as i32 {
-            return;
-        }
-        let cov = ((bbox.width() * bbox.height()) * 0.78) as f32 * (rgba8[3] as f32 / 255.0);
-        if cov <= 1e-4 {
-            return;
-        }
-        if self.splat_rgba.is_empty() {
-            self.splat_rgba = vec![[0.0; 4]; (self.width * self.height) as usize];
-        }
-        self.has_splats = true;
-        let slot = &mut self.splat_rgba[(cy as usize) * (self.width as usize) + (cx as usize)];
-        slot[0] += rgba8[0] as f32 * cov;
-        slot[1] += rgba8[1] as f32 * cov;
-        slot[2] += rgba8[2] as f32 * cov;
-        slot[3] += cov;
     }
 }
 
-impl<'a> Device<'a> for TrueCoverageDevice {
-    fn set_soft_mask(&mut self, _mask: Option<SoftMask<'a>>) {}
-    fn set_blend_mode(&mut self, _blend_mode: BlendMode) {}
-
-    fn draw_path(
-        &mut self,
-        path: &BezPath,
-        transform: Affine,
-        paint: &Paint<'a>,
-        draw_mode: &PathDrawMode,
-    ) {
-        let Paint::Color(color) = paint else {
-            return;
-        };
-        let mut rgba8 = color.to_rgba().to_rgba8();
-        if rgba8[3] == 0 {
-            return;
-        }
-        if self.glyph_batch_count > 0 {
-            self.flush_glyph_batch();
-        }
-
-        match draw_mode {
-            PathDrawMode::Fill(rule) => {
-                if let Some(bbox) = Self::fast_transformed_bbox(path, transform) {
-                    if bbox.x1 < 0.0
-                        || bbox.y1 < 0.0
-                        || bbox.x0 > self.width as f64
-                        || bbox.y0 > self.height as f64
-                    {
-                        return;
-                    }
-                    if bbox.width() < 0.85 && bbox.height() < 0.85 && self.clip_depth == 0 {
-                        self.splat_subpixel(bbox, rgba8);
-                        return;
-                    }
-                }
-                self.ctx.set_transform(transform);
-                self.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                    rgba8[0], rgba8[1], rgba8[2], rgba8[3],
-                )));
-                self.ctx.set_fill_rule(match rule {
-                    FillRule::NonZero => VelloFill::NonZero,
-                    FillRule::EvenOdd => VelloFill::EvenOdd,
-                });
-                self.ctx.fill_path(path);
-            }
-            PathDrawMode::Stroke(stroke_props) => {
-                let scale = max_scale_factor(transform).max(1e-12);
-                let raw_w = stroke_props.line_width as f64;
-                let dev_w = raw_w * scale;
-
-                // True analytical sub-pixel stroke coverage: never inflate a
-                // 0.004 px stroke into a 100% opaque 1.0 px wall!
-                if dev_w < 0.015 {
-                    return;
-                }
-                let effective_w = if dev_w < 1.0 {
-                    rgba8[3] = ((rgba8[3] as f64 * dev_w).round() as u8).max(1);
-                    1.0 / scale
-                } else {
-                    raw_w
-                };
-
-                self.ctx.set_transform(transform);
-                self.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                    rgba8[0], rgba8[1], rgba8[2], rgba8[3],
-                )));
-                let mut stroke = Stroke::new(effective_w)
-                    .with_caps(stroke_props.line_cap)
-                    .with_join(stroke_props.line_join)
-                    .with_miter_limit(stroke_props.miter_limit as f64);
-                if !stroke_props.dash_array.is_empty() {
-                    let dashes: Vec<f64> =
-                        stroke_props.dash_array.iter().map(|&v| v as f64).collect();
-                    stroke = stroke.with_dashes(stroke_props.dash_offset as f64, dashes);
-                }
-                self.ctx.set_stroke(stroke);
-                self.ctx.stroke_path(path);
-            }
-        }
-    }
-
-    fn push_clip_path(&mut self, clip_path: &ClipPath) {
-        if self.glyph_batch_count > 0 {
-            self.flush_glyph_batch();
-        }
-        self.ctx.set_transform(Affine::IDENTITY);
-        self.ctx.set_fill_rule(match clip_path.fill {
-            FillRule::NonZero => VelloFill::NonZero,
-            FillRule::EvenOdd => VelloFill::EvenOdd,
-        });
-        self.ctx.push_clip_path(&clip_path.path);
-        self.clip_depth += 1;
-    }
-
-    fn pop_clip_path(&mut self) {
-        if self.glyph_batch_count > 0 {
-            self.flush_glyph_batch();
-        }
-        if self.clip_depth > 0 {
-            self.ctx.pop_clip_path();
-            self.clip_depth -= 1;
-        }
-    }
-
-    fn push_transparency_group(
-        &mut self,
-        _opacity: f32,
-        _mask: Option<SoftMask<'a>>,
-        _blend_mode: BlendMode,
-    ) {
-    }
-
-    fn pop_transparency_group(&mut self) {}
-
+impl<'a> Device<'a> for VectorLayer {
     fn draw_glyph(
         &mut self,
         glyph: &Glyph<'a>,
@@ -3994,65 +4569,61 @@ impl<'a> Device<'a> for TrueCoverageDevice {
         paint: &Paint<'a>,
         draw_mode: &GlyphDrawMode,
     ) {
-        let GlyphDrawMode::Fill = draw_mode else {
+        if matches!(draw_mode, GlyphDrawMode::Invisible) {
+            return;
+        }
+        let (Glyph::Outline(glyph), GlyphDrawMode::Fill, Paint::Color(color)) =
+            (glyph, draw_mode, paint)
+        else {
+            self.unsupported = true;
             return;
         };
-        let Glyph::Outline(o) = glyph else {
-            return;
-        };
+        let rgba = color.to_rgba().to_rgba8();
+        if rgba != self.batch_rgba || self.batch_glyphs >= 512 {
+            self.flush_glyphs();
+            self.batch_rgba = rgba;
+        }
+        let outline = self
+            .outlines
+            .entry(glyph.identifier().cache_key())
+            .or_insert_with(|| Rc::new(glyph.outline()));
         let full = transform * glyph_transform;
-        let id = o.identifier().cache_key();
-        let (outline, raw_bbox) = self
-            .outline_cache
-            .entry(id)
-            .or_insert_with(|| {
-                let p = o.outline();
-                let b = p.bounding_box();
-                (Rc::new(p), b)
-            })
-            .clone();
-
-        let scale = max_scale_factor(full);
-        if raw_bbox.width() * scale < 0.7 && raw_bbox.height() * scale < 0.7 {
-            return;
-        }
-        let Paint::Color(color) = paint else {
-            return;
-        };
-        let rgba8 = color.to_rgba().to_rgba8();
-        if rgba8[3] == 0 {
-            return;
-        }
-        if rgba8[3] == 255 {
-            if self.glyph_batch_rgba != Some(rgba8) || self.glyph_batch_count >= 512 {
-                self.flush_glyph_batch();
-                self.glyph_batch_rgba = Some(rgba8);
-            }
-            for el in outline.elements() {
-                match *el {
-                    PathEl::MoveTo(p) => self.glyph_batch_path.move_to(full * p),
-                    PathEl::LineTo(p) => self.glyph_batch_path.line_to(full * p),
-                    PathEl::QuadTo(p1, p2) => self.glyph_batch_path.quad_to(full * p1, full * p2),
-                    PathEl::CurveTo(p1, p2, p3) => {
-                        self.glyph_batch_path
-                            .curve_to(full * p1, full * p2, full * p3);
-                    }
-                    PathEl::ClosePath => self.glyph_batch_path.close_path(),
-                }
-            }
-            self.glyph_batch_count += 1;
-        } else {
-            self.flush_glyph_batch();
-            self.ctx.set_transform(full);
-            self.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                rgba8[0], rgba8[1], rgba8[2], rgba8[3],
-            )));
-            self.ctx.set_fill_rule(VelloFill::NonZero);
-            self.ctx.fill_path(outline.as_ref());
-        }
+        self.batch
+            .extend(outline.elements().iter().map(|&el| full * el));
+        self.batch_glyphs += 1;
+        self.glyph_elements += outline.elements().len();
     }
 
-    fn draw_image(&mut self, _image: InterpretImage<'a, '_>, _transform: Affine) {}
+    fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        self.flush_glyphs();
+        self.ctx.set_transform(Affine::IDENTITY);
+        self.ctx.set_fill_rule(match clip_path.fill {
+            FillRule::NonZero => VelloFill::NonZero,
+            FillRule::EvenOdd => VelloFill::EvenOdd,
+        });
+        self.ctx.push_clip_path(&clip_path.path);
+    }
+    fn pop_clip_path(&mut self) {
+        self.flush_glyphs();
+        self.ctx.pop_clip_path();
+    }
+
+    fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
+        self.unsupported |= mask.is_some();
+    }
+    fn set_blend_mode(&mut self, mode: BlendMode) {
+        self.unsupported |= mode != BlendMode::Normal;
+    }
+    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {
+        self.unsupported = true;
+    }
+    fn draw_image(&mut self, _: InterpretImage<'a, '_>, _: Affine) {
+        self.unsupported = true;
+    }
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {
+        self.unsupported = true;
+    }
+    fn pop_transparency_group(&mut self) {}
 }
 
 
@@ -4138,25 +4709,23 @@ mod tests {
         assert!(extract_axis_aligned_clip_rect(&tri_ops, Affine::IDENTITY).is_none());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn massive_chunk_parser_supports_vy_dashes_clips_dots_and_declines_unknown() {
         let valid = b"q 0 0 100 100 re W n 1 0 0 RG [10 5] 2 d 4 w 1 J \
                       10 10 m 50 10 50 10 v 50 10 50 50 y S \
                       25 25 m 25 25 l S \
                       0 J 30 30 m 30 30 l S Q";
-        let res = parse_massive_chunk_parallel(valid, Affine::IDENTITY, 100, 100);
+        let res = parse_massive_chunk_parallel(valid, Affine::IDENTITY, 100, 100, &PageFacts::default());
         assert!(res.ok);
         // First zero-length stroke (1 J) recorded; second (0 J) skipped in O(0) bytes.
         assert_eq!(res.zero_dots, vec![(25.0, 25.0)]);
 
         // Unmodelled operator must decline (`ok == false`), never silently drop.
         let bad = b"0 0 10 10 re f /Im0 Do";
-        let res_bad = parse_massive_chunk_parallel(bad, Affine::IDENTITY, 100, 100);
+        let res_bad = parse_massive_chunk_parallel(bad, Affine::IDENTITY, 100, 100, &PageFacts::default());
         assert!(!res_bad.ok);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn dot_subpixel_canvas_composites_overlapping_layers_in_order() {
         let mut grid = DotSubpixelCanvas::new(10, 10);
@@ -4171,5 +4740,477 @@ mod tests {
         let o = (5 * 10 + 5) * 4;
         // Exact 50/50 blend of [200,0,0] and [0,0,200] -> [100, 0, 100], zero background bleed.
         assert_eq!([rgba[o], rgba[o + 1], rgba[o + 2]], [100, 0, 100]);
+    }
+
+    /// One page of 100 by 100 units over a standard font.
+    fn page_of(resources: &str) -> hayro::hayro_syntax::Pdf {
+        let source = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]\n\
+             /Resources << /Font << /F 4 0 R >> {resources} >> >> endobj\n\
+             4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+             trailer << /Root 1 0 R >>\n"
+        );
+        hayro::hayro_syntax::Pdf::new(source.into_bytes()).expect("a readable document")
+    }
+
+    const SIDE: u16 = 200;
+
+    /// Draw `parts` as the consecutive chunks of one content stream.
+    fn draw_with(resources: &str, parts: &[&str]) -> Option<Vec<u8>> {
+        let pdf = page_of(resources);
+        let page = &pdf.pages()[0];
+        let base = Affine::new([2., 0., 0., -2., 0., 200.]);
+        let mut facts = PageFacts::states_of(page);
+        facts.measure_fonts(page);
+        assert!(facts.fonts.contains_key(b"F".as_slice()));
+        let chunks: Vec<_> = parts
+            .iter()
+            .map(|part| parse_massive_chunk_parallel(part.as_bytes(), base, SIDE, SIDE, &facts))
+            .collect();
+        if chunks.iter().any(|chunk| !chunk.ok) {
+            return None;
+        }
+        let chunks: Vec<_> = chunks.iter().collect();
+        paint(page, base, SIDE, SIDE, &chunks).map(|raster| raster.rgba)
+    }
+
+    fn draw(parts: &[&str]) -> Vec<u8> {
+        draw_with("", parts).expect("a page this path draws")
+    }
+
+    /// The pixel over a point of the page.
+    fn at(rgba: &[u8], x: f64, y: f64) -> [u8; 3] {
+        let i = ((200. - 2. * y) as usize * usize::from(SIDE) + (2. * x) as usize) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    }
+
+    /// Total darkness of the page, in fully black pixels.
+    fn ink(rgba: &[u8]) -> f64 {
+        rgba.chunks_exact(4)
+            .map(|px| 1. - f64::from(px[1]) / 255.)
+            .sum()
+    }
+
+    fn furthest(a: &[u8], b: &[u8]) -> u8 {
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    }
+
+    /// Enough tiny squares over [10, 40] x [10, 40] to be a layer of their own.
+    fn specks(rgb: &str) -> String {
+        let mut content = format!("{rgb} rg 1 1 1 1 re f\n");
+        for i in 0..120 {
+            for j in 0..120 {
+                let (x, y) = (10. + f64::from(i) * 0.25, 10. + f64::from(j) * 0.25);
+                content.push_str(&format!("{x} {y} .25 .25 re f\n"));
+            }
+        }
+        content
+    }
+
+    const WHITE: [u8; 3] = [255; 3];
+
+    #[test]
+    fn marks_of_every_kind_are_painted_in_stream_order() {
+        // Specks, a box over half of them, specks over part of the box, dots
+        // over those, and a letter on top.
+        let first = specks("0 0 1");
+        let second = "0 1 0 rg 25 5 40 40 re f\n";
+        let third = specks("1 0 0");
+        let last = "1 J 0 0 0 RG 3 w 0 0 m 0 0 l S 30 30 m 30 30 l S\n\
+                    1 1 0 rg BT /F 40 Tf 12 12 Td (I) Tj ET\n";
+        let page = draw(&[&first, second]);
+        // Four quarters of a pixel, each over the last, leave (3/4)^4 of the
+        // page showing.
+        assert_eq!(at(&page, 20., 20.), [81, 81, 255], "specks beside the box");
+        assert_eq!(at(&page, 35., 35.), [0, 255, 0], "the box over the specks");
+        let page = draw(&[&first, second, &third, last]);
+        assert_eq!(at(&page, 35., 35.), [174, 81, 0], "specks over the box");
+        assert_eq!(at(&page, 50., 35.), [0, 255, 0], "the box alone");
+        assert_eq!(at(&page, 30., 30.), [0, 0, 0], "a dot over the specks");
+        assert_eq!(at(&page, 17.5, 25.), [255, 255, 0], "a letter over it all");
+        // Where the page is cut must not matter.
+        let whole = [first.as_str(), second, &third, last].concat();
+        assert!(furthest(&page, &draw(&[&whole])) <= 1);
+    }
+
+    #[test]
+    fn a_few_marks_and_many_are_the_same_paint() {
+        // The same specks, whether they go through the vector layer in short
+        // runs or are composited as one.
+        let many = specks("0 0 1");
+        let few: String = many
+            .lines()
+            .enumerate()
+            .map(|(i, line)| match i % 500 {
+                0 => format!("{line}\n1 0 0 rg 80 80 5 5 re f 0 0 1 rg\n"),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        let (a, b) = (draw(&[&many]), draw(&[&few]));
+        for (x, y) in [(12., 12.), (25., 25.), (39., 39.), (60., 60.)] {
+            let (a, b) = (at(&a, x, y), at(&b, x, y));
+            assert!(furthest(&a, &b) <= 1, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn text_is_clipped_and_placed_where_it_was_shown() {
+        // The clip and the transform hold for the text between them only.
+        let page = draw(&[
+            "BT /F 40 Tf ET q 0 0 50 100 re W n q 1 0 0 1 0 20 cm 1 0 0 rg",
+            " BT 10 0 Td (HHH) Tj ET Q Q",
+            " 0 0 1 rg BT 60 60 Td (HH) Tj ET",
+        ]);
+        assert_eq!(at(&page, 14.5, 25.), [255, 0, 0], "inside the clip");
+        for x in 51..100 {
+            assert_eq!(at(&page, f64::from(x), 34.), WHITE, "outside it, {x}");
+        }
+        assert_eq!(at(&page, 64.5, 65.), [0, 0, 255], "after it");
+        // Text under paint that follows it.
+        let page = draw(&["0 g BT /F 40 Tf 10 20 Td (H) Tj ET 1 0 0 rg 0 0 50 100 re f"]);
+        assert_eq!(at(&page, 14.5, 25.), [255, 0, 0]);
+    }
+
+    #[test]
+    fn text_settings_outlive_the_text_object() {
+        let full = |state: &str| format!("0 g BT {state} 10 50 Td (HI) Tj T* (IH) Tj ET\n");
+        let expected = draw(&[&full("/F 20 Tf 2 Tc 80 Tz 15 TL 1 Ts")]);
+        assert!(ink(&expected) > 100.);
+        let set = "BT /F 20 Tf 2 Tc 80 Tz 15 TL 1 Ts ET\n";
+        let used = full("");
+        for parts in [
+            &[set, &used] as &[&str],
+            &["/F 20 Tf 2 Tc 80 Tz 15 TL 1 Ts\n", &used],
+            &[set, "q BT /F 3 Tf 0 Tc ET Q\n", &used],
+            &[&[set, &used].concat()],
+        ] {
+            assert!(expected == draw(parts), "{parts:?}");
+        }
+        // A colour set inside a text object holds after it, too.
+        let page = draw(&["BT 1 0 0 rg /F 1 Tf ET", " 10 10 30 30 re f"]);
+        assert_eq!(at(&page, 20., 20.), [255, 0, 0]);
+    }
+
+    #[test]
+    fn unreadably_small_text_still_leaves_its_ink() {
+        // 0.2 units is 0.4 pixels.
+        let line = |show: &str| {
+            let mut content = String::from("0 g\n");
+            for i in 0..60 {
+                let y = 10.1 + f64::from(i);
+                content.push_str(&format!("BT /F .2 Tf 10.03 {y} Td {show} ET\n"));
+            }
+            content
+        };
+        let text = "Haced Haced Haced Haced Haced Haced";
+        let small = draw(&[&line(&format!("({text}) Tj"))]);
+        // One line of it at ten times the size has a hundred times the ink.
+        let large = draw(&[&format!("0 g BT /F 2 Tf 10 50 Td ({text}) Tj ET")]);
+        let (small_ink, large_ink) = (ink(&small), 0.6 * ink(&large));
+        assert!(
+            (small_ink / large_ink - 1.).abs() < 0.05,
+            "{small_ink} {large_ink}"
+        );
+        // Every way of writing the same string is the same string.
+        for show in [
+            "(Haced \\110ac\\145d Haced H\\\nac\\145d Haced Haced) Tj".to_string(),
+            format!(
+                "<{}> Tj",
+                text.bytes().map(|b| format!("{b:02X} ")).collect::<String>()
+            ),
+            format!("[(Haced Haced) 0 ({})] TJ", &text[11..]),
+            format!("12 TL 0 12 Td ({text}) '"),
+            format!("0 12 Td 12 TL 0 0 ({text}) \""),
+        ] {
+            let other = draw(&[&line(&show)]);
+            assert!(furthest(&small, &other) <= 1, "{show}");
+        }
+        // The interpreter places it alike: `Q` hides the state from the
+        // parser, which then leaves the text to it. Vello rounds the coverage of
+        // outlines this small down, by a sixth of the ink here.
+        let interpreted = draw(&[&format!("q Q {}", line(&format!("({text}) Tj")))]);
+        let ratio = ink(&interpreted) / small_ink;
+        assert!((0.75..1.1).contains(&ratio), "{ratio}");
+        let spaced = "/F .2 Tf 1 Tc 2 Tw 50 Tz [(a b) -5000 (c)] TJ";
+        let (a, b) = (line(spaced), format!("q Q {}", line(spaced)));
+        let (a, b) = (draw(&[&a]), draw(&[&b]));
+        // Mean and spread of the ink across the page, in pixels.
+        let across = |page: &[u8]| {
+            let (mut sum, mut mean, mut square) = (0., 0., 0.);
+            for (i, px) in page.chunks_exact(4).enumerate() {
+                let (x, v) = ((i % 200) as f64, 1. - f64::from(px[1]) / 255.);
+                sum += v;
+                mean += x * v;
+                square += x * x * v;
+            }
+            (mean / sum, (square / sum - (mean / sum).powi(2)).sqrt())
+        };
+        let ((mean_a, spread_a), (mean_b, spread_b)) = (across(&a), across(&b));
+        assert!((mean_a - mean_b).abs() < 0.3, "{mean_a} {mean_b}");
+        assert!((spread_a - spread_b).abs() < 0.3, "{spread_a} {spread_b}");
+        assert!(spread_a > 1., "{spread_a}");
+    }
+
+    #[test]
+    fn a_chunk_parsed_on_a_false_assumption_is_declined() {
+        let small = "0 g BT /F .2 Tf 10 10 Td (Haced) Tj ET\n";
+        assert!(draw_with("", &["2 w\n", small]).is_some());
+        for leak in [
+            "3 Tc\n",
+            "BT 50 Tz ET\n",
+            "2 0 0 2 0 0 cm\n",
+            "q 10 10 5 5 re W n\n",
+        ] {
+            assert!(draw_with("", &[leak, small]).is_none(), "{leak}");
+        }
+        // These leave nothing behind, or nothing that matters.
+        for harmless in [
+            "q 3 Tc Q\n",
+            "q 2 0 0 2 0 0 cm 10 10 5 5 re W n Q\n",
+            "14 TL\n",
+            "q -5 -5 200 200 re W n\n",
+        ] {
+            assert!(draw_with("", &[harmless, small]).is_some(), "{harmless}");
+        }
+    }
+
+    #[test]
+    fn inert_operators_are_accepted_and_optional_content_is_not() {
+        let states = "/ExtGState << /Plain << /Type /ExtGState /ca 1 /SA true >>\
+                      /Faint << /ca .5 >> >>\
+                      /Properties << /P << /Type /OCG /Name (Layer) >> >>";
+        let square = "0 g 10 10 30 30 re f BT /F 20 Tf 14 TL 50 50 Td (H) Tj T* ET\n";
+        let plain = draw_with(states, &[square]).unwrap();
+        for before in [
+            "/Perceptual ri",
+            "50 i",
+            "/Span BMC EMC",
+            "/Span << /ActualText (>> BDC) /MCID 3 >> BDC EMC",
+            "/Span << /OCR true >> BDC EMC",
+            "/Plain gs",
+            "/Mark MP BX EX",
+        ] {
+            let page = draw_with(states, &[before, "\n", square]);
+            assert!(page.as_ref() == Some(&plain), "{before}");
+        }
+        for before in [
+            "/OC /P BDC EMC",
+            "/Span /P BDC EMC",
+            "/OC << /Type /OCG >> BDC EMC",
+            "/Span << /OC 5 0 R >> BDC EMC",
+            "/Span << /#4FC 5 0 R >> BDC EMC",
+            "/Faint gs",
+            "/Missing gs",
+            "BT 1 Tr ET",
+            "BT 7 Tr ET",
+            "BT 0 0 5 5 re ET",
+            "0 0 5 5 re q Q n",
+        ] {
+            assert!(draw_with(states, &[before, "\n", square]).is_none(), "{before}");
+        }
+    }
+
+    #[test]
+    fn a_colour_space_holds_across_chunks() {
+        let page = draw(&[
+            "1 0 0 rg /DeviceGray cs 5 5 10 10 re f\n",
+            "0.5 sc 50 50 10 10 re f\n",
+        ]);
+        assert_eq!(at(&page, 10., 10.), [0; 3], "the initial colour");
+        assert_eq!(at(&page, 55., 55.), [128; 3]);
+    }
+
+    #[test]
+    fn fine_dashes_have_the_ink_of_their_cycle() {
+        // [.1] is .1 on and .1 off, whichever way it is written. Half a
+        // device pixel to a cycle, drawn as a tint.
+        let line = |dash: &str| format!("0 G 10 w {dash} 0 d 10 50 m 90 50 l S");
+        let odd = draw(&[&line("[.1]")]);
+        assert_eq!(at(&odd, 50., 50.), [127; 3]);
+        assert!(odd == draw(&[&line("[.1 .1]")]));
+        // One on, two off, three on and so round: [a b c] is a duty of a half.
+        assert_eq!(at(&draw(&[&line("[.05 .02 .03]")]), 50., 50.), [127; 3]);
+        // Projecting caps close gaps no longer than the pen is wide.
+        let square = format!("2 J {}", line("[.1 .1]"));
+        assert_eq!(at(&draw(&[&square]), 50., 50.), [0; 3]);
+    }
+
+    #[test]
+    fn small_shapes_cover_exactly_the_pixels_they_touch() {
+        let cover = |ops: &[FastPathOp]| {
+            let mut cells = std::collections::BTreeMap::new();
+            let small = deposit_contour(ops, Affine::IDENTITY, 10, 10, |pixel, coverage| {
+                *cells.entry((pixel % 10, pixel / 10)).or_insert(0.) += coverage;
+            });
+            small.then_some(cells)
+        };
+        let close = |a: f32, b: f64| (f64::from(a) - b).abs() < 1e-6;
+        // Astride the corner of four pixels.
+        let square = cover(&[FastPathOp::Rect(1.75, 2.5, 0.5, 0.75)]).unwrap();
+        assert_eq!(square.len(), 4);
+        assert!(close(square[&(1, 2)], 0.25 * 0.5));
+        assert!(close(square[&(2, 2)], 0.25 * 0.5));
+        assert!(close(square[&(1, 3)], 0.25 * 0.25));
+        assert!(close(square[&(2, 3)], 0.25 * 0.25));
+        // A triangle cut by a pixel edge, either way round.
+        let mut triangle = [
+            FastPathOp::MoveTo(3.5, 3.1),
+            FastPathOp::LineTo(4.5, 3.1),
+            FastPathOp::LineTo(4.5, 3.9),
+        ];
+        triangle[0] = FastPathOp::MoveTo(3.6, 3.1);
+        let a = cover(&triangle).unwrap();
+        triangle.reverse();
+        let FastPathOp::LineTo(x, y) = triangle[0] else {
+            unreachable!()
+        };
+        let last = FastPathOp::LineTo(3.6, 3.1);
+        let b = cover(&[FastPathOp::MoveTo(x, y), triangle[1], last]).unwrap();
+        let left = 0.5 * 0.4 * 0.8 * 0.4 / 0.9;
+        for cells in [a, b] {
+            assert!(close(cells[&(3, 3)], left), "{cells:?}");
+            assert!(close(cells[&(4, 3)], 0.5 * 0.9 * 0.8 - left), "{cells:?}");
+        }
+        // Over the edge of the canvas, and a hole that needs a rasteriser.
+        assert_eq!(cover(&[FastPathOp::Rect(-0.25, 0.25, 0.5, 0.5)]).unwrap().len(), 1);
+        let hole = [
+            FastPathOp::Rect(1.1, 1.1, 0.5, 0.5),
+            FastPathOp::Rect(1.2, 1.2, 0.2, 0.2),
+        ];
+        assert!(cover(&hole).is_none());
+        // A circle of radius 0.4 in four curves.
+        let k = 0.4 * 0.552_284_75;
+        let circle = cover(&[
+            FastPathOp::MoveTo(5.4, 5.),
+            FastPathOp::CurveTo(5.4, 5. + k, 5. + k, 5.4, 5., 5.4),
+            FastPathOp::CurveTo(5. - k, 5.4, 4.6, 5. + k, 4.6, 5.),
+            FastPathOp::CurveTo(4.6, 5. - k, 5. - k, 4.6, 5., 4.6),
+            FastPathOp::CurveTo(5. + k, 4.6, 5.4, 5. - k, 5.4, 5.),
+        ])
+        .unwrap();
+        let quarter = 0.04 * std::f64::consts::PI;
+        assert_eq!(circle.len(), 4);
+        assert!(circle.values().all(|&a| (f64::from(a) - quarter).abs() < 2e-3));
+    }
+
+    #[test]
+    fn thin_lines_keep_their_ink_however_thin() {
+        let ctm = Affine::new([2., 0., 0., -1., 0., 20.]);
+        let total = |ops: &[FastPathOp], w: f64| {
+            thin_line_coverage(&[ops], ctm, w, 20, 20)
+                .map(|cells| cells.iter().map(|&v| f64::from(v)).sum::<f64>())
+        };
+        // A stretched pen: 0.001 by 5 units is 0.002 by 5 or 0.001 by 10
+        // pixels, the same area either way.
+        for (x, y) in [(5., 0.), (0., 5.), (3., 4.), (-3., 4.)] {
+            let line = [FastPathOp::MoveTo(4.3, 6.1), FastPathOp::LineTo(4.3 + x, 6.1 + y)];
+            let ink = total(&line, 0.001).unwrap();
+            assert!((ink - 0.01).abs() < 1e-6, "{x} {y} {ink}");
+        }
+        // Along the edges of pixels, off the canvas, and clean across it.
+        let square = [FastPathOp::Rect(2., 3., 4., 5.)];
+        assert!((total(&square, 0.001).unwrap() - 0.036).abs() < 1e-6);
+        let out = [FastPathOp::MoveTo(-9., 5.), FastPathOp::LineTo(-1., 5.)];
+        assert_eq!(total(&out, 0.001), Some(0.));
+        let across = [FastPathOp::MoveTo(-1e6, 5.5), FastPathOp::LineTo(1e6, 5.5)];
+        assert!((total(&across, 0.001).unwrap() - 0.02).abs() < 1e-6);
+        // A contour that goes on in the next slice.
+        let square = square_in_lines();
+        let (a, b) = square.split_at(3);
+        let cells = thin_line_coverage(&[a, b], ctm, 0.001, 20, 20).unwrap();
+        let whole = thin_line_coverage(&[&square], ctm, 0.001, 20, 20).unwrap();
+        assert_eq!(cells, whole);
+        // The same line again and again is one line, which a sum cannot tell.
+        let scribble: Vec<_> = (0..200)
+            .map(|i| match i % 2 {
+                0 => FastPathOp::MoveTo(1., 1.5),
+                _ => FastPathOp::LineTo(9., 1.5),
+            })
+            .collect();
+        assert!(total(&scribble, 0.01).is_none());
+    }
+
+    fn square_in_lines() -> [FastPathOp; 5] {
+        [
+            FastPathOp::MoveTo(2., 3.),
+            FastPathOp::LineTo(6., 3.),
+            FastPathOp::LineTo(6., 8.),
+            FastPathOp::LineTo(2., 8.),
+            FastPathOp::Close,
+        ]
+    }
+
+    #[test]
+    fn multi_stream_small_flate_does_not_deadlock_on_two_threads() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+        use std::sync::Arc;
+
+        // Build 2 Flate streams (< 8 MiB compressed each) whose inflated sizes each exceed
+        // `pool_cap * 2 MiB` (> 8 MiB) so every worker in a 2-thread pool runs a producer
+        // simultaneously and must yield for consumer tasks to return buffers.
+        let mut raw = Vec::with_capacity(10 * 1024 * 1024);
+        let line = b"0 0 0 rg 10 10 20 20 re f\n";
+        while raw.len() < 10 * 1024 * 1024 {
+            raw.extend_from_slice(line);
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw).unwrap();
+        let comp = enc.finish().unwrap();
+
+        let mut pdf = Vec::new();
+        let mut offs = vec![0usize];
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let push_obj = |pdf: &mut Vec<u8>, offs: &mut Vec<usize>, body: &[u8]| {
+            offs.push(pdf.len());
+            pdf.extend_from_slice(body);
+        };
+        push_obj(&mut pdf, &mut offs, b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        push_obj(&mut pdf, &mut offs, b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        push_obj(
+            &mut pdf,
+            &mut offs,
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [4 0 R 5 0 R] >> endobj\n",
+        );
+        for id in [4, 5] {
+            let mut obj = format!(
+                "{id} 0 obj << /Length {} /Filter /FlateDecode >>\nstream\n",
+                comp.len()
+            )
+            .into_bytes();
+            obj.extend_from_slice(&comp);
+            obj.extend_from_slice(b"\nendstream\nendobj\n");
+            push_obj(&mut pdf, &mut offs, &obj);
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes());
+        for off in &offs[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len())
+                .as_bytes(),
+        );
+
+        let doc = hayro::hayro_syntax::Pdf::new(Arc::new(pdf)).unwrap();
+        let page = &doc.pages()[0];
+        let base = Affine::new([1., 0., 0., -1., 0., 100.]);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let res = pool.install(|| {
+                    try_render_massive_flate_pipelined(page, doc.xref(), base, 100, 100)
+                });
+                let _ = done_tx.send(res.is_ok());
+            });
+            let ok = done_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("2-thread multi-stream Flate render deadlocked");
+            assert!(ok);
+        });
     }
 }
