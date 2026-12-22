@@ -2,25 +2,58 @@
 //! decoder windows it spans. Carry the current path, graphics state and text
 //! state forward. Only an unfinished instruction is copied to the next window.
 //!
+//! A form that is only a coordinate system and a clip is part of the same
+//! sequence, and is read in place.
+//!
 //! This is deliberately a subset. An unsupported instruction discards the
 //! whole attempt. The caller then uses the ordinary, preflighted page reader.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use hayro::hayro_interpret::{interpret, Context, InterpreterCache, InterpreterSettings};
 use hayro::hayro_syntax::content::{ops::TypedInstruction, TypedIter};
-use hayro::hayro_syntax::object::{Name, Object};
-use hayro::hayro_syntax::page::Page;
-use hayro::vello_cpu::kurbo::{Affine, Cap, Join, Point};
+use hayro::hayro_syntax::object::dict::keys;
+use hayro::hayro_syntax::object::{Dict, FromBytes, Name, Object, Stream};
+use hayro::hayro_syntax::page::{Page, Resources};
+use hayro::vello_cpu::kurbo::{Affine, Cap, Join, Point, Rect, Shape};
 use hayro::vello_cpu::peniko::Fill;
 
 use super::canvas::Canvas;
 use super::input::Input;
 use super::labels::Labels;
 use super::path::Path;
-use super::{push_crop_clip_if_needed, scan_parse_f64, GState, MAX_SAFE_Q_DEPTH};
+use super::{
+    check_stream_budget, ext_gstate_is_inert, plain_form, push_crop_clip_if_needed, scan_parse_f64,
+    GState, PlainForm, MAX_SAFE_CONTENT_STREAM_BYTES, MAX_SAFE_Q_DEPTH,
+};
 use crate::{Raster, ReaderError, Result};
 
 const MAX_INSTRUCTION: usize = 1024 * 1024;
 const MAX_PATH_ELEMENTS: usize = 8 * 1024 * 1024;
+const MAX_FORM_DEPTH: usize = 16;
+/// Work allowed for painting forms again, at their length plus an overhead.
+/// The first use of each is bounded by the file, but a few small forms that
+/// paint one another twice are an exponential amount of drawing.
+const MAX_REPEATED_FORM_BYTES: u64 = 32 * 1024 * 1024;
+const FORM_OVERHEAD_BYTES: u64 = 512;
+/// Decoded forms kept for their next use, each and altogether.
+const MAX_KEPT_FORM_BYTES: usize = 1024 * 1024;
+const MAX_KEPT_FORMS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DICT_DEPTH: usize = 32;
+
+/// The numeric text state, with initial values (ISO 32000-1 Table 104).
+/// Leading comes first: it is the only one that never moves a glyph on the
+/// line it is shown on.
+const TEXT_SETTINGS: [(&[u8], f64); 5] = [
+    (b"TL", 0.),
+    (b"Tc", 0.),
+    (b"Tw", 0.),
+    (b"Tz", 100.),
+    (b"Ts", 0.),
+];
+const LEADING: usize = 0;
 
 pub(super) fn render(
     page: &Page<'_>,
@@ -36,11 +69,7 @@ pub(super) fn render(
         || h == 0
         || page.raw().get::<Object<'_>>(b"Annots").is_some()
         || page.raw().get::<Object<'_>>(b"Group").is_some()
-        || [b"DefaultGray".as_slice(), b"DefaultRGB"]
-            .iter()
-            .any(|name| {
-                Name::new(name).is_some_and(|n| page.resources().get_color_space(&n).is_some())
-            })
+        || remaps_device_colors(page.resources())
     {
         return Ok(None);
     }
@@ -68,10 +97,45 @@ struct State {
     font: Vec<u8>,
     font_name: Vec<u8>,
     font_size: f64,
+    // The font was selected outside a form that has resources of its own,
+    // where the same name can stand for another font.
+    font_is_foreign: bool,
+    // The instruction that made each of TEXT_SETTINGS what it is, replayed
+    // like the font. Empty for an initial value.
+    text_settings: [Vec<u8>; TEXT_SETTINGS.len()],
+}
+
+impl State {
+    fn set_text(&mut self, index: usize, value: f64, raw: &[u8]) -> Option<()> {
+        if raw.len() > 256 {
+            return None;
+        }
+        let setting = &mut self.text_settings[index];
+        setting.clear();
+        if value != TEXT_SETTINGS[index].1 {
+            setting.extend_from_slice(raw);
+            setting.push(b'\n');
+        }
+        Some(())
+    }
+
+    fn glyphs_are_spaced(&self) -> bool {
+        self.text_settings[LEADING + 1..]
+            .iter()
+            .any(|setting| !setting.is_empty())
+    }
 }
 
 struct Renderer<'p, 'a> {
     page: &'p Page<'a>,
+    // Those of the innermost form that has any, or of the page.
+    resources: Resources<'a>,
+    form_depth: usize,
+    // Every form painted so far, with its content if that was worth keeping.
+    forms: HashMap<usize, Option<Rc<Cow<'a, [u8]>>>>,
+    kept_form_bytes: usize,
+    form_bytes: u64,
+    repeated_form_bytes: u64,
     cache: InterpreterCache<'a>,
     canvas: Canvas,
     state: State,
@@ -95,6 +159,12 @@ impl<'p, 'a> Renderer<'p, 'a> {
         state.clips = canvas.clip_depth();
         Self {
             page,
+            resources: page.resources().clone(),
+            form_depth: 0,
+            forms: HashMap::new(),
+            kept_form_bytes: 0,
+            form_bytes: 0,
+            repeated_form_bytes: 0,
             cache: InterpreterCache::new(),
             canvas,
             state,
@@ -138,14 +208,17 @@ impl<'p, 'a> Renderer<'p, 'a> {
         if !accepted
             || self.canvas.declined
             || !self.window.is_empty()
-            || self.in_text
-            || self.clip.is_some()
-            || !self.path.is_empty()
+            || !self.is_between_objects()
             || !self.stack.is_empty()
         {
             return Ok(None);
         }
         Ok(Some(self.canvas.finish()))
+    }
+
+    // Neither a path nor a text object is open.
+    fn is_between_objects(&self) -> bool {
+        !self.in_text && self.path.is_empty() && self.clip.is_none()
     }
 
     // None = unsupported. On a short read return the start of the current
@@ -156,7 +229,9 @@ impl<'p, 'a> Renderer<'p, 'a> {
         let mut start = 0;
         let mut operands = [0.; 6];
         let mut count = 0;
-        let mut object = None;
+        let mut object: Option<&[u8]> = None;
+        // The first operand of the two that marked content can have.
+        let mut tag = None;
         while pos < data.len() {
             let b = data[pos];
             if white(b) || b == b'%' {
@@ -185,14 +260,17 @@ impl<'p, 'a> Renderer<'p, 'a> {
             }
             let from = pos;
             if matches!(b, b'/' | b'(' | b'[' | b'<') {
-                if object.is_some() || count != 0 {
+                if count != 0
+                    || tag.is_some()
+                    || object.is_some_and(|first| !first.starts_with(b"/"))
+                {
                     return None;
                 }
                 let Some(end) = object_end(data, from)? else {
                     break;
                 };
                 pos = end;
-                object = Some(&data[from..end]);
+                tag = object.replace(&data[from..end]);
                 continue;
             }
             while pos < data.len() && !delimiter(data[pos]) {
@@ -206,7 +284,12 @@ impl<'p, 'a> Renderer<'p, 'a> {
             }
             let op = &data[from..pos];
             let args = &operands[..count];
-            if self.in_text || op == b"BT" {
+            if let Some(tag) = tag.take() {
+                if !self.path.is_empty() || self.clip.is_some() || !args.is_empty() {
+                    return None;
+                }
+                marked_content_is_inert(op, tag, object?).then_some(())?;
+            } else if self.in_text || op == b"BT" {
                 self.text_op(op, object, args, &data[start..pos])?;
             } else {
                 if self.canvas.declined {
@@ -229,7 +312,10 @@ impl<'p, 'a> Renderer<'p, 'a> {
         raw: &[u8],
     ) -> Option<()> {
         if object.is_some() && !matches!(op, b"d" | b"cs" | b"CS") {
-            return None;
+            if !self.is_between_objects() {
+                return None;
+            }
+            return self.state_op(op, object, args, raw);
         }
         if self.path.len() > MAX_PATH_ELEMENTS {
             return None;
@@ -288,10 +374,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 }
                 // W/W* changes the clip only after the path has been painted.
                 if let Some(rule) = self.clip.take() {
-                    self.state.clip_elements += self.path.len() + 1;
-                    if self.state.clip_elements > crate::clip_runs::MAX_ELEMENTS {
-                        return None;
-                    }
+                    self.charge_clip(self.path.len() + 1)?;
                     self.canvas.clip(
                         self.path
                             .iter()
@@ -441,9 +524,172 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 }
                 .map(|v| v.clamp(0., 1.) as f32);
             }
-            _ => return None,
+            _ => return self.state_op(op, object, args, raw),
         }
         Some(())
+    }
+
+    fn charge_clip(&mut self, elements: usize) -> Option<()> {
+        self.state.clip_elements += elements;
+        (self.state.clip_elements <= crate::clip_runs::MAX_ELEMENTS).then_some(())
+    }
+
+    // What may stand between two graphics objects and is not itself one,
+    // apart from the operators above.
+    fn state_op(
+        &mut self,
+        op: &[u8],
+        object: Option<&[u8]>,
+        args: &[f64],
+        raw: &[u8],
+    ) -> Option<()> {
+        match (op, args) {
+            (b"Do", []) => self.form(object?),
+            (b"Tf" | b"TL" | b"Tc" | b"Tw" | b"Tz" | b"Ts", _) => {
+                self.text_setting(op, object, args, raw)
+            }
+            _ => self.inert_op(op, object, args),
+        }
+    }
+
+    // Accepts what cannot change an opaque RGB raster. Every other extended
+    // graphics state is declined, so that one stating initial values never
+    // has anything to reset.
+    fn inert_op(&self, op: &[u8], object: Option<&[u8]>, args: &[f64]) -> Option<()> {
+        match (op, object, args) {
+            (b"EMC", None, []) | (b"i", None, [_]) => Some(()),
+            (b"ri" | b"BMC" | b"MP", Some(name), []) => name.starts_with(b"/").then_some(()),
+            (b"gs", Some(name), []) => {
+                let name = Name::new(name.strip_prefix(b"/")?)?;
+                let dict = self.resources.get_ext_g_state(&name)?;
+                ext_gstate_is_inert(&dict).then_some(())
+            }
+            _ => None,
+        }
+    }
+
+    // The text state belongs to the graphics state, inside a text object or
+    // out of it. Only text ever reads it, so carry the instructions along.
+    fn text_setting(
+        &mut self,
+        op: &[u8],
+        object: Option<&[u8]>,
+        args: &[f64],
+        raw: &[u8],
+    ) -> Option<()> {
+        match (op, object, args) {
+            (b"Tf", Some(name), &[size]) if name.starts_with(b"/") && raw.len() <= 4096 => {
+                let state = &mut self.state;
+                state.font_name.clear();
+                state.font_name.extend_from_slice(&name[1..]);
+                state.font_size = size;
+                state.font.clear();
+                state.font.extend_from_slice(raw);
+                state.font.push(b'\n');
+                state.font_is_foreign = false;
+                Some(())
+            }
+            (_, None, &[value]) => {
+                let index = TEXT_SETTINGS.iter().position(|(name, _)| *name == op)?;
+                self.state.set_text(index, value, raw)
+            }
+            _ => None,
+        }
+    }
+
+    // Paint a form as if its content stood here between q and Q, after
+    // concatenating its matrix and clipping to its box (ISO 32000-1 §8.10.1).
+    fn form(&mut self, name: &[u8]) -> Option<()> {
+        if self.form_depth >= MAX_FORM_DEPTH {
+            return None;
+        }
+        let name = Name::new(name.strip_prefix(b"/")?)?;
+        let stream = self.resources.get_x_object(&name)?;
+        let dict = stream.dict();
+        // The interpreter paints nothing at all without a subtype.
+        if !dict.contains_key(keys::SUBTYPE) {
+            return None;
+        }
+        let PlainForm { matrix, bbox } = plain_form(dict)?;
+        let content = self.form_content(&stream)?;
+
+        let saved = self.state.clone();
+        // A stray Q in the form must not reach the states of its parent.
+        let stack = std::mem::take(&mut self.stack);
+        let mut outer = None;
+        if let Some(own) = dict.get::<Dict<'a>>(keys::RESOURCES) {
+            let own = Resources::from_parent(own, self.resources.clone());
+            if remaps_device_colors(&own) {
+                return None;
+            }
+            outer = Some(std::mem::replace(&mut self.resources, own));
+            self.labels.forget();
+            self.state.font_is_foreign = !self.state.font.is_empty();
+        }
+
+        let ctm = self.state.style.ctm * matrix;
+        if !ctm.is_finite() || ctm.determinant() == 0. {
+            return None;
+        }
+        self.state.style.ctm = ctm;
+        if !box_covers(bbox, ctm, self.canvas.bounds()) {
+            let outline = ctm * bbox.to_path(0.1);
+            self.charge_clip(outline.elements().len() + 1)?;
+            self.canvas.clip(outline, Fill::NonZero);
+            self.state.clips = self.canvas.clip_depth();
+        }
+
+        self.form_depth += 1;
+        let used = self.consume(&content)?;
+        // The end of the stream delimits its last token.
+        let mut tail = content[used..].to_vec();
+        if tail.len() > MAX_INSTRUCTION {
+            return None;
+        }
+        tail.push(b'\n');
+        if self.consume(&tail)? != tail.len()
+            || !self.is_between_objects()
+            || !self.stack.is_empty()
+        {
+            return None;
+        }
+        self.form_depth -= 1;
+
+        if let Some(outer) = outer {
+            self.resources = outer;
+            self.labels.forget();
+        }
+        self.stack = stack;
+        self.state = saved;
+        self.canvas.restore_clips(self.state.clips);
+        Some(())
+    }
+
+    fn form_content(&mut self, stream: &Stream<'a>) -> Option<Rc<Cow<'a, [u8]>>> {
+        let id = stream.dict().data().as_ptr() as usize;
+        let known = self.forms.get(&id).cloned();
+        let content = match &known {
+            Some(Some(content)) => content.clone(),
+            _ => {
+                check_stream_budget(stream, MAX_SAFE_CONTENT_STREAM_BYTES, false).ok()?;
+                Rc::new(stream.decoded().ok()?)
+            }
+        };
+        let len = content.len();
+        if known.is_some() {
+            self.repeated_form_bytes += len as u64 + FORM_OVERHEAD_BYTES;
+        } else {
+            self.form_bytes += len as u64;
+            let keep =
+                len <= MAX_KEPT_FORM_BYTES && self.kept_form_bytes + len <= MAX_KEPT_FORMS_BYTES;
+            if keep {
+                self.kept_form_bytes += len;
+            }
+            self.forms.insert(id, keep.then(|| content.clone()));
+        }
+        (self.repeated_form_bytes <= MAX_REPEATED_FORM_BYTES
+            && self.form_bytes <= MAX_SAFE_CONTENT_STREAM_BYTES)
+            .then_some(content)
     }
 
     fn cubic(&mut self, a: Point, b: Point, end: Point) {
@@ -468,21 +714,24 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 self.in_text = true;
                 self.labels.begin();
                 self.text.extend_from_slice(&self.state.font);
+                for setting in &self.state.text_settings {
+                    self.text.extend_from_slice(setting);
+                }
             }
             (b"ET", None, []) if self.in_text => self.in_text = false,
-            (b"Tf", Some(name), &[size]) if name.starts_with(b"/") && raw.len() <= 4096 => {
-                self.state.font_name.clear();
-                self.state.font_name.extend_from_slice(&name[1..]);
-                self.state.font_size = size;
-                self.state.font.clear();
-                self.state.font.extend_from_slice(raw);
-                self.state.font.push(b'\n');
+            (b"Tf" | b"TL" | b"Tc" | b"Tw" | b"Tz" | b"Ts", ..) => {
+                self.text_setting(op, object, args, raw)?;
             }
+            // Also sets the leading to -ty. As a setting it is replayed ahead
+            // of BT, which discards the move and keeps the leading.
+            (b"TD", None, &[_, y]) => self.state.set_text(LEADING, -y, raw)?,
+            (b"Tj" | b"'" | b"TJ", ..) if self.state.font_is_foreign => return None,
             (b"Td", None, [_, _]) | (b"Tm", None, [_, _, _, _, _, _]) | (b"T*", None, []) => {}
             (b"Tj" | b"'", Some(s), []) if s.starts_with(b"(") || s.starts_with(b"<") => {}
             (b"TJ", Some(s), []) if s.starts_with(b"[") => {}
-            // Tr, TD, colour changes, and the other persistent text settings
-            // require more state than this replay carries.
+            // Tr and colour changes require more state than this replay
+            // carries. What has no effect need not be replayed.
+            _ if self.in_text => return self.inert_op(op, object, args),
             _ => return None,
         }
         if !matches!(op, b"BT" | b"ET") {
@@ -503,14 +752,17 @@ impl<'p, 'a> Renderer<'p, 'a> {
 
     fn interpret_text(&mut self) {
         self.canvas.begin_type(self.state.style.fill_rgb);
-        if self.labels.draw(
-            self.page,
-            &mut self.canvas,
-            self.state.style.ctm,
-            &self.state.font_name,
-            self.state.font_size,
-            &self.text,
-        ) {
+        // Cached advances know nothing of spacing, scale or rise.
+        if !self.state.glyphs_are_spaced()
+            && self.labels.draw(
+                &self.resources,
+                &mut self.canvas,
+                self.state.style.ctm,
+                &self.state.font_name,
+                self.state.font_size,
+                &self.text,
+            )
+        {
             return;
         }
         let mut ctx = Context::new(
@@ -522,13 +774,56 @@ impl<'p, 'a> Renderer<'p, 'a> {
         );
         interpret(
             TypedIter::new(&self.text),
-            self.page.resources(),
+            &self.resources,
             &mut ctx,
             &mut self.canvas,
         );
         if let Some(metrics) = self.canvas.measuring.take() {
             self.labels.remember(metrics);
         }
+    }
+}
+
+// The device operators then stand for other colour spaces.
+fn remaps_device_colors(resources: &Resources<'_>) -> bool {
+    [b"DefaultGray".as_slice(), b"DefaultRGB"]
+        .iter()
+        .any(|name| Name::new(name).is_some_and(|n| resources.get_color_space(&n).is_some()))
+}
+
+// Whether clipping to a transformed box would leave every pixel as it is.
+// Allow for rounding: a page wrapped in a form has the two edges coincide.
+fn box_covers(bbox: Rect, ctm: Affine, view: Rect) -> bool {
+    let view = view.inflate(-1e-3, -1e-3);
+    let inverse = ctm.inverse();
+    [
+        (view.x0, view.y0),
+        (view.x1, view.y0),
+        (view.x1, view.y1),
+        (view.x0, view.y1),
+    ]
+    .into_iter()
+    .map(|corner| inverse * Point::from(corner))
+    .all(|p| p.x >= bbox.x0 && p.x <= bbox.x1 && p.y >= bbox.y0 && p.y <= bbox.y1)
+}
+
+// Marked content with properties. A sequence can belong to a layer that is
+// switched off, through a property list named in the resources or an /OC
+// entry, so accept only an inline dictionary that states no such thing. A
+// marked point encloses nothing which could be hidden.
+fn marked_content_is_inert(op: &[u8], tag: &[u8], properties: &[u8]) -> bool {
+    let inline = properties.starts_with(b"<<");
+    match op {
+        b"DP" => inline || properties.starts_with(b"/"),
+        b"BDC" => {
+            inline
+                && tag
+                    .strip_prefix(b"/")
+                    .and_then(Name::new)
+                    .is_some_and(|tag| tag.as_ref() != b"OC")
+                && Dict::from_bytes(properties).is_some_and(|dict| !dict.contains_key(keys::OC))
+        }
+        _ => false,
     }
 }
 
@@ -551,9 +846,59 @@ fn line_end(data: &[u8], start: usize) -> Option<usize> {
         .map(|n| start + n + 1)
 }
 
-// Only names, strings and flat arrays are operands of the supported subset.
-// A literal string may contain escaped or nested parentheses, apparent
-// operators, comments and array delimiters.
+// The end of a dictionary, whose values can be dictionaries, and whose
+// strings and comments can hold anything that looks like the end of one.
+// Like object_end, Some(None) is a short read and None is not supported.
+fn dict_end(data: &[u8], start: usize) -> Option<Option<usize>> {
+    let mut i = start;
+    let mut depth = 0;
+    while i < data.len() {
+        match data[i] {
+            b @ (b'<' | b'>') => {
+                let Some(&next) = data.get(i + 1) else { break };
+                if b == b'<' && next != b'<' {
+                    let Some(end) = object_end(data, i)? else {
+                        break;
+                    };
+                    i = end;
+                    continue;
+                }
+                if next != b {
+                    return None;
+                }
+                i += 2;
+                if b == b'<' {
+                    depth += 1;
+                    if depth > MAX_DICT_DEPTH {
+                        return None;
+                    }
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(Some(i));
+                    }
+                }
+            }
+            b'(' => {
+                let Some(end) = object_end(data, i)? else {
+                    break;
+                };
+                i = end;
+            }
+            b'%' => {
+                let Some(end) = line_end(data, i) else { break };
+                i = end;
+            }
+            b')' | b'{' | b'}' => return None,
+            _ => i += 1,
+        }
+    }
+    Some(None)
+}
+
+// Only names, strings, flat arrays and the dictionaries of marked content
+// are operands of the supported subset. A literal string may contain escaped
+// or nested parentheses, apparent operators, comments and array delimiters.
 fn object_end(data: &[u8], start: usize) -> Option<Option<usize>> {
     let mut i = start + 1;
     let mut depth = 0;
@@ -567,7 +912,7 @@ fn object_end(data: &[u8], start: usize) -> Option<Option<usize>> {
         b'(' => depth = 1,
         b'<' => {
             if data.get(i) == Some(&b'<') {
-                return None;
+                return dict_end(data, start);
             }
             return Some(data[i..].iter().position(|&b| b == b'>').map(|n| i + n + 1));
         }
@@ -686,5 +1031,473 @@ BT 2 32 Td [(x]) 18 <4142>] TJ ET Q % final comment";
                 "{tail}"
             );
         }
+    }
+
+    /// The document above with a page of `size` points and other resources.
+    /// `objects` are numbered from 5.
+    fn page_with(size: u32, resources: &str, content: &str, objects: &[String]) -> Pdf {
+        let mut data = format!(
+            "%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {size} {size}] /Contents 4 0 R
+    /Resources << {resources} >> >> endobj
+4 0 obj {} endobj\n",
+            stream("", content)
+        );
+        for (i, object) in objects.iter().enumerate() {
+            data += &format!("{} 0 obj {object} endobj\n", i + 5);
+        }
+        data += "trailer << /Root 1 0 R >>\n%%EOF";
+        Pdf::new(Arc::new(data.into_bytes())).unwrap()
+    }
+
+    fn stream(entries: &str, content: &str) -> String {
+        format!(
+            "<< {entries} /Length {} >> stream\n{content}\nendstream",
+            content.len()
+        )
+    }
+
+    fn form(entries: &str, content: &str) -> String {
+        stream(&format!("/Type /XObject /Subtype /Form {entries}"), content)
+    }
+
+    /// Page one through this reader, at one pixel a point.
+    fn paint(pdf: &Pdf) -> Option<Vec<u8>> {
+        let page = &pdf.pages()[0];
+        let (w, h) = page.render_dimensions();
+        let base = super::super::page_to_device_affine(page, 1., 1.);
+        let raster = render(page, base, w as u32, h as u32, None).unwrap()?;
+        Some(raster.rgba)
+    }
+
+    /// The largest channel difference between this reader and the interpreter.
+    fn off_from_hayro(pdf: &Pdf) -> u8 {
+        let ours = paint(pdf).expect("a supported page");
+        let settings = hayro::RenderSettings {
+            bg_color: hayro::vello_cpu::color::AlphaColor::from_rgba8(255, 255, 255, 255),
+            ..Default::default()
+        };
+        let reference = hayro::render(
+            &pdf.pages()[0],
+            &hayro::RenderCache::new(),
+            &InterpreterSettings::default(),
+            &settings,
+        );
+        let reference = reference.data_as_u8_slice();
+        assert_eq!(ours.len(), reference.len());
+        assert!(
+            reference.chunks_exact(4).any(|px| px[1] < 128),
+            "blank page"
+        );
+        ours.iter()
+            .zip(reference)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap()
+    }
+
+    fn pixel(image: &[u8], side: usize, x: usize, y: usize) -> [u8; 3] {
+        let i = ((side - 1 - y) * side + x) * 4;
+        [image[i], image[i + 1], image[i + 2]]
+    }
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    const WHITE: [u8; 3] = [255, 255, 255];
+
+    const STATES: &str = "/ExtGState << /Plain << /Type /ExtGState /ca 1 /BM /Normal /SA true >>
+        /Faint << /ca .5 >> /Wide << /LW 9 >> >>
+        /Properties << /Note << /MCID 3 >> >>
+        /Font << /Text << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+
+    /// Whether `op` is accepted before a mark, and if so that it, like a
+    /// comment in its place, leaves the page alone.
+    fn is_ignored(op: &str) -> bool {
+        let draw = |op: &str| {
+            let content = format!(
+                "1 0 0 rg {op}\n5 5 20 20 re f 0 0 1 rg
+                 BT {op}\n/Text 30 Tf 8 10 Td (M) Tj ET 1 1 3 3 re f"
+            );
+            paint(&page_with(40, STATES, &content, &[]))
+        };
+        let expected = draw("% nothing").unwrap();
+        assert!(expected.chunks_exact(4).any(|px| px[..3] == RED));
+        assert!(expected.chunks_exact(4).any(|px| px[..3] == BLUE));
+        draw(op).is_some_and(|got| {
+            assert!(got == expected, "{op}");
+            true
+        })
+    }
+
+    #[test]
+    fn operators_without_effect_are_skipped() {
+        for op in [
+            "/Perceptual ri",
+            "50 i",
+            "/Artifact BMC EMC",
+            "/Point MP",
+            "/Point << /OC 9 0 R >> DP",
+            "/Point /Note DP",
+            "/Span << >> BDC EMC",
+            "/P <</MCID 0>>BDC EMC",
+            "/Span << /Lang (en) /Attached [/Top << /A 1 >>] /E << /F << >> >> >> BDC EMC",
+            "/Plain gs",
+            "/Pl#61in gs",
+        ] {
+            assert!(is_ignored(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn content_that_may_belong_to_a_layer_is_declined() {
+        for op in [
+            // A named list, whatever it holds: only the resources can tell.
+            "/OC /Note BDC EMC",
+            "/Span /Note BDC EMC",
+            "/Span /Missing BDC EMC",
+            "/Span << /OC 9 0 R >> BDC EMC",
+            "/Span << /MCID 1 /OC << /Type /OCG >> >> BDC EMC",
+            "/Span << /O#43 9 0 R >> BDC EMC",
+            "/Span << /A (>>) % >> BDC\n /OC 9 0 R >> BDC EMC",
+            "/OC << /Type /OCMD >> BDC EMC",
+            "/#4fC << >> BDC EMC",
+            // Neither of the forms a marked-content operator has.
+            "<< >> BDC EMC",
+            "/Span BDC EMC",
+            "/Span (x) BDC EMC",
+            "/A /B << >> BDC EMC",
+            "/A /B BMC EMC",
+            "/A 1 << >> BDC EMC",
+        ] {
+            assert!(!is_ignored(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn only_a_state_that_changes_nothing_is_skipped() {
+        for op in ["/Faint gs", "/Wide gs", "/Missing gs", "gs", "(Plain) gs"] {
+            assert!(!is_ignored(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn nothing_but_construction_may_interrupt_a_path() {
+        for op in [
+            "/Plain gs",
+            "/Perceptual ri",
+            "/Span << >> BDC",
+            "/A BMC",
+            "12 TL",
+            "/Fm Do",
+        ] {
+            let resources = format!("{STATES} /XObject << /Fm 5 0 R >>");
+            let forms = [form("/BBox [0 0 9 9]", "")];
+            for content in [
+                format!("1 1 m {op} 9 9 l S"),
+                format!("1 1 9 9 re W {op} n"),
+            ] {
+                let pdf = page_with(40, &resources, &content, &forms);
+                assert!(paint(&pdf).is_none(), "{content}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dictionary_ends_where_its_brackets_balance() {
+        for (data, end) in [
+            ("<<>>", 4),
+            ("<< /A << /B << >> >> /C 1 >> BDC", 28),
+            ("<</A(>>\\)>>)>> x", 14),
+            ("<</A<3e3e>>> x", 12),
+            ("<< % >> ( <<\n/A 1 %>>\r>> x", 24),
+            ("<</A[<</B 1>>(])]>> x", 19),
+        ] {
+            assert_eq!(object_end(data.as_bytes(), 0), Some(Some(end)), "{data}");
+            // Any prefix is a short read, not a different answer.
+            for i in 1..end {
+                assert_eq!(
+                    object_end(&data.as_bytes()[..i], 0),
+                    Some(None),
+                    "{data} {i}"
+                );
+            }
+        }
+        for data in ["<< /A > >>", "<< ) >>", "<< { >>"] {
+            assert_eq!(object_end(data.as_bytes(), 0), None, "{data}");
+        }
+        let deep = "<</A".repeat(MAX_DICT_DEPTH + 1);
+        assert_eq!(object_end(deep.as_bytes(), 0), None);
+    }
+
+    #[test]
+    fn marked_content_and_text_state_survive_any_window() {
+        let ops = br"/Span << /A (>>\)) % >> /OC
+ /B << /C <3E> >> >> BDC 0 0 1 rg 9 TL
+BT /Text 9 Tf 1 Tc 80 Tz 2 26 Td (AB) Tj T* (C) ' ET EMC /Plain gs /X ri 1 i
+BT 0 -11 TD (D) Tj ET BT 3 34 Td T* (E) Tj ET ";
+        let pdf = page_with(40, STATES, "", &[]);
+        let page = &pdf.pages()[0];
+        let paint = |parts: &[&[u8]]| {
+            let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40);
+            for part in parts {
+                assert!(renderer.feed(part));
+            }
+            renderer.finish(true).unwrap().unwrap().rgba
+        };
+        let expected = paint(&[ops]);
+        assert!(expected.chunks_exact(4).any(|px| px[0] < 100));
+        for i in 0..=ops.len() {
+            assert!(paint(&[&ops[..i], &ops[i..]]) == expected, "split at {i}");
+        }
+        assert!(paint(&ops.chunks(1).collect::<Vec<_>>()) == expected);
+    }
+
+    #[test]
+    fn text_settings_persist_and_are_restored() {
+        for content in [
+            // Leading, in the object that uses it, before it, and by TD.
+            "BT /Text 20 Tf 22 TL 5 70 Td (A) Tj T* (B) Tj (C) ' ET",
+            "22 TL BT /Text 20 Tf 5 70 Td (A) Tj T* (B) Tj ET",
+            "BT /Text 20 Tf 22 TL ET BT 5 70 Td (A) Tj T* (B) Tj ET",
+            "BT /Text 20 Tf 5 90 Td 0 -22 TD (A) Tj ET BT 5 60 Td T* (B) Tj ET",
+            "BT /Text 20 Tf 22 TL ET q 5 TL Q BT 5 70 Td (A) Tj T* (B) Tj ET",
+            "22 TL BT /Text 20 Tf 0 TL ET BT 5 70 Td (A) Tj T* (B) Tj ET",
+            // The rest, alone and together.
+            "/Text 20 Tf 9 Tc BT 5 40 Td (AB C) Tj ET",
+            "/Text 20 Tf 9 Tw BT 5 40 Td (A B C) Tj ET",
+            "/Text 20 Tf 50 Tz BT 5 40 Td [(AB) -500 (C)] TJ ET",
+            "/Text 20 Tf 15 Ts BT 5 40 Td (AB) Tj 0 Ts (C) Tj ET",
+            "q /Text 20 Tf 5 Tc 9 Tw 70 Tz -8 Ts BT ET BT 5 40 Td (A B) Tj ET Q
+             /Text 20 Tf BT 5 70 Td (A B) Tj ET",
+        ] {
+            let off = off_from_hayro(&page_with(100, STATES, content, &[]));
+            assert!(off <= 16, "{content}: {off}");
+        }
+        for content in [
+            "/Text 20 Tf BT 2 Tr 5 40 Td (A) Tj ET",
+            "/Text 20 Tf BT 5 40 Td 1 2 (A) \" ET",
+            "1 2 TL",
+            "(A) Tc",
+        ] {
+            assert!(
+                paint(&page_with(100, STATES, content, &[])).is_none(),
+                "{content}"
+            );
+        }
+    }
+
+    /// Labels are learned from plain text. Spaced ones must not be placed by
+    /// the same advances, nor plain ones by whatever a spaced one left.
+    #[test]
+    fn learned_labels_are_only_for_unspaced_text() {
+        // Letters of a tenth of a pixel that spacing carries far away.
+        let label = "BT /Text .1 Tf 1 0 0 1 10.2 10.2 Tm (MMMMMMMM) Tj ET\n";
+        let ink = |content: &str| {
+            let image = paint(&page_with(40, STATES, content, &[])).unwrap();
+            let row = |x: usize| 255 - u32::from(pixel(&image, 40, x, 10)[0]);
+            (row(10), (11..40).map(row).sum::<u32>())
+        };
+        // No single label is dark enough to see, so repeat them.
+        let plain = label.repeat(40);
+        let (home, away) = ink(&plain);
+        assert!(home > 40 && away == 0, "{home} {away}");
+        for spaced in ["3 Tc", "4000 Tz"] {
+            let (_, away) = ink(&format!("{plain} q {spaced} {plain} Q"));
+            assert!(away > 40, "{spaced} {away}");
+            let restored = ink(&format!("{plain} q {spaced} Q {plain}"));
+            assert_eq!(restored, ink(&format!("{plain} {plain}")), "{spaced}");
+            // Set within the text object, and set back to the initial value.
+            let inside = plain.replace("Tf", &format!("Tf {spaced}"));
+            assert!(ink(&format!("{plain} {inside}")).1 > 40, "{spaced}");
+        }
+        assert_eq!(ink(&format!("3 Tc 0 Tc {plain}")), (home, away));
+    }
+
+    #[test]
+    fn a_plain_form_is_painted_in_place() {
+        let resources = format!("/XObject << /Fm 5 0 R >> {STATES}");
+        let inner = "/Resources << /XObject << /Fm 6 0 R >> >>";
+        let cases = [
+            // The matrix, the box, and the state on either side.
+            (
+                "1 0 0 rg 0 0 1 RG 4 w 1 0 0 1 10 0 cm /Fm Do 60 60 20 20 re f",
+                vec![form(
+                    "/BBox [0 0 20 30] /Matrix [2 0 0 1 5 10]",
+                    "2 2 50 10 re B 0 1 0 rg 9 w 1 0 0 1 3 3 cm 4 14 6 30 re f",
+                )],
+            ),
+            // A box that a rotation keeps from being a rectangle on the page.
+            (
+                "0 0 1 rg .8 .6 -.6 .8 50 10 cm /Fm Do",
+                vec![form("/BBox [40 40 0 0]", "-99 -99 300 300 re f")],
+            ),
+            // The page itself in a form, twice over, and used again.
+            (
+                "/Fm Do q .5 0 0 .5 50 50 cm /Fm Do Q",
+                vec![
+                    form(&format!("/BBox [0 0 100 100] {inner}"), "/Fm Do /Fm Do"),
+                    form("/BBox [0 0 100 100]", "1 0 0 rg 10 10 50 30 re f"),
+                ],
+            ),
+            // No resources of its own: the names are those of the page. A
+            // text state set outside applies inside, and not the reverse.
+            (
+                "/Text 20 Tf 5 Tc 0 0 1 rg /Fm Do BT 5 10 Td (AB) Tj ET",
+                vec![form(
+                    "/BBox [0 0 100 100]",
+                    "BT 5 60 Td (AB) Tj 90 Tz 9 Tc 25 TL T* (AB) Tj ET /Plain gs",
+                )],
+            ),
+            // Comments, and a last token that nothing follows.
+            (
+                "/Fm % a form\n Do",
+                vec![form(
+                    "/BBox [0 0 100 100]",
+                    "1 0 0 rg 9 9 60 60 re % box\nf",
+                )],
+            ),
+        ];
+        for (content, forms) in cases {
+            let off = off_from_hayro(&page_with(100, &resources, content, &forms));
+            assert!(off <= 16, "{content}: {off}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_a_form_is_looked_up_in_the_form() {
+        // The same name, a font of large glyphs outside and a form's own.
+        let font = |name: &str| format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
+        let resources = format!(
+            "/XObject << /Fm 5 0 R >> /Font << /Text {} >>",
+            font("Helvetica")
+        );
+        let own = format!(
+            "/BBox [0 0 100 100] /Resources << /Font << /Text {} >> >>",
+            font("Courier-Bold")
+        );
+        let page = |content: &str, inside: &str| {
+            page_with(100, &resources, content, &[form(&own, inside)])
+        };
+        let show = "BT /Text 30 Tf 5 60 Td (iWi) Tj ET ";
+        let content = format!("{show} q /Fm Do Q 1 0 0 1 0 -50 cm {show}");
+        let off = off_from_hayro(&page(&content, show));
+        assert!(off <= 16, "{off}");
+
+        // The same with labels small enough to be learned by name. They must
+        // match a page on which the two fonts have names of their own.
+        let show = "BT /Text .2 Tf 10.1 60.1 Td (iWi) Tj ET ".repeat(40);
+        let content = format!("{show} /Fm Do 1 0 0 1 9 0 cm {show}");
+        let shared = paint(&page(&content, &show.replace("10.1", "30.1"))).unwrap();
+        let distinct = |inside: &str| {
+            let resources = format!("{resources} /Unused <<").replace(
+                " >> /Unused <<",
+                &format!(" /Other {} >>", font("Courier-Bold")),
+            );
+            let inside = show.replace("10.1", "30.1").replace("Text", inside);
+            let form = form("/BBox [0 0 100 100]", &inside);
+            paint(&page_with(100, &resources, &content, &[form])).unwrap()
+        };
+        assert!(shared == distinct("Other"));
+        assert!(shared != distinct("Text"), "the fonts can be told apart");
+
+        // The font in force is still the outer one, which the name inside
+        // does not reach. Unless the form shows nothing with it.
+        let shown = page("/Text 30 Tf /Fm Do", "BT 5 60 Td (iWi) Tj ET");
+        assert!(paint(&shown).is_none());
+        let unused = page("/Text 30 Tf /Fm Do", "BT ET 5 5 20 20 re f");
+        assert!(off_from_hayro(&unused) == 0);
+        let device = "/BBox [0 0 9 9] /Resources << /ColorSpace <<
+            /DefaultRGB [/CalRGB << /WhitePoint [1 1 1] >>] >> >>";
+        let remapped = page_with(100, &resources, "/Fm Do", &[form(device, "0 0 9 9 re f")]);
+        assert!(paint(&remapped).is_none());
+    }
+
+    #[test]
+    fn a_form_that_is_more_than_a_coordinate_system_is_declined() {
+        let paints = "0 0 40 40 re f";
+        let nested = "/BBox [0 0 40 40] /Resources << /XObject << /Fm 6 0 R >> >>";
+        let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1
+            /ColorSpace /DeviceGray /BitsPerComponent 8";
+        let group = "/BBox [0 0 40 40] /Group << /S /Transparency >>";
+        for (what, forms) in [
+            ("a group", vec![form(group, paints)]),
+            (
+                "a nested group",
+                vec![form(nested, "/Fm Do"), form(group, paints)],
+            ),
+            (
+                "a layer",
+                vec![form("/BBox [0 0 40 40] /OC << /Type /OCG >>", paints)],
+            ),
+            (
+                "a layer by reference",
+                vec![
+                    form("/BBox [0 0 40 40] /OC 6 0 R", paints),
+                    "<< /Type /OCG >>".into(),
+                ],
+            ),
+            ("no box", vec![form("", paints)]),
+            ("no subtype", vec![stream("/BBox [0 0 40 40]", paints)]),
+            ("an image", vec![stream(image, "x")]),
+            ("no object", vec![]),
+            (
+                "itself",
+                vec![form(nested.replace('6', "5").as_str(), "/Fm Do")],
+            ),
+            (
+                "a layer inside",
+                vec![form("/BBox [0 0 40 40]", "/OC /L BDC EMC")],
+            ),
+            ("a stray Q", vec![form("/BBox [0 0 40 40]", "Q q")]),
+            ("an open q", vec![form("/BBox [0 0 40 40]", "q")]),
+            (
+                "an open path",
+                vec![form("/BBox [0 0 40 40]", "1 1 m 5 5 l")],
+            ),
+            ("open text", vec![form("/BBox [0 0 40 40]", "BT")]),
+            ("an operand", vec![form("/BBox [0 0 40 40]", "1 0 0")]),
+        ] {
+            let content = "q /Fm Do Q 0 0 5 5 re f";
+            let pdf = page_with(40, "/XObject << /Fm 5 0 R >>", content, &forms);
+            assert!(paint(&pdf).is_none(), "{what}");
+        }
+    }
+
+    #[test]
+    fn forms_nest_to_a_limit_and_repeat_within_a_budget() {
+        // Each paints the next `uses` times, and the last a square.
+        let chain = |depth: usize, uses: usize| {
+            let mut forms: Vec<_> = (1..depth)
+                .map(|i| {
+                    let next = i + 5;
+                    form(
+                        &format!(
+                            "/BBox [0 0 40 40] /Resources << /XObject << /Fm {next} 0 R >> >>"
+                        ),
+                        &"/Fm Do ".repeat(uses),
+                    )
+                })
+                .collect();
+            forms.push(form("/BBox [0 0 40 40]", "1 0 0 rg 5 5 9 9 re f"));
+            paint(&page_with(40, "/XObject << /Fm 5 0 R >>", "/Fm Do", &forms))
+        };
+        let image = chain(MAX_FORM_DEPTH, 1).unwrap();
+        assert_eq!(pixel(&image, 40, 9, 9), RED);
+        assert_eq!(pixel(&image, 40, 30, 30), WHITE);
+        assert!(chain(MAX_FORM_DEPTH + 1, 1).is_none());
+        assert!(chain(4, 3).is_some());
+        assert!(chain(12, 8).is_none(), "eight to the eleventh squares");
+    }
+
+    #[test]
+    fn a_page_in_a_form_is_the_same_page() {
+        // Coincident edges must not cost the border a level of coverage.
+        let content = "1 0 0 rg 0 0 40 40 re f 0 0 1 rg 3 3 9 9 re f";
+        let bare = paint(&page_with(40, "", content, &[])).unwrap();
+        let forms = [form("/BBox [0 0 40 40]", content)];
+        let wrapped = page_with(40, "/XObject << /Fm 5 0 R >>", "/Fm Do", &forms);
+        assert!(paint(&wrapped).unwrap() == bare);
     }
 }

@@ -16,6 +16,7 @@ mod clip_runs;
 pub mod error;
 mod form_cache;
 mod gouraud_mesh;
+mod groups;
 #[cfg(not(target_arch = "wasm32"))]
 mod parallel_deflate;
 pub(crate) mod pdf;

@@ -31,6 +31,7 @@
 //! Any page outside these fast paths falls straight through to `hayro::render`.
 
 mod canvas;
+mod forms;
 mod graphics;
 mod input;
 mod labels;
@@ -95,6 +96,12 @@ use crate::error::{ReaderError, Result};
 use crate::ps_vm::CompiledPsFn;
 use crate::raster::Raster;
 use crate::settled::SettledContext;
+
+// Shared with the fast paths in the child modules and `form_cache`.
+#[allow(unused_imports)]
+pub(crate) use forms::{
+    ext_gstate_is_inert, gap_cap_alpha, plain_form, subpixel_dash_alpha, PlainForm,
+};
 
 /// Threshold (segments in a single filled path) above which we switch to the
 /// winding mask rasteriser.
@@ -200,6 +207,8 @@ pub enum RenderPath {
     FormDag,
     /// Technical paths, cap geometry and fine dashes.
     FastVector,
+    /// Knockout and non-isolated transparency groups.
+    Groups,
     /// The session's own `vello_cpu` device.
     Device,
     /// `hayro::render`, which draws everything.
@@ -452,6 +461,22 @@ impl FastPdf {
             return Ok(raster);
         }
 
+        // Neither renderer below knows a knockout or a non-isolated group
+        // from an isolated one.
+        if crate::groups::page_needs_groups(page) {
+            if let Some(raster) = crate::groups::try_render(
+                page,
+                self.pdf.xref(),
+                &session.interp_cache,
+                base_transform,
+                width,
+                height,
+            ) {
+                session.persistent.last_path = Some(RenderPath::Groups);
+                return Ok(raster);
+            }
+        }
+
         // `vello_cpu` renderer reusing `FastPersistentState`
         // (`InterpreterCache`, glyph outlines, Form XObject raster cache, and
         // `RenderContext`/`Resources` buffers) with zero-copy `render_to_buffer`.
@@ -467,9 +492,14 @@ impl FastPdf {
         #[cfg(not(target_arch = "wasm32"))]
         let min_vello_pixels: u64 = 200_000;
         let layer_resources = inherited_layer_resources(page);
-        if ((width as u64) * (height as u64) >= min_vello_pixels || layer_resources.is_some())
-            && !session.persistent.device_declined.contains(&index)
-            && !page_needs_general_renderer(page, &mut session.persistent.general_res)
+        // A page with dashes too fine to resolve is tried here whatever its
+        // size or resources: `hayro::render` would expand every one of them.
+        let mut suited = || {
+            ((width as u64) * (height as u64) >= min_vello_pixels || layer_resources.is_some())
+                && !page_needs_general_renderer(page, &mut session.persistent.general_res)
+        };
+        if !session.persistent.device_declined.contains(&index)
+            && (suited() || page_has_subpixel_dash(page, base_transform))
         {
             if let (Ok(w_u16), Ok(h_u16)) = (u16::try_from(width), u16::try_from(height)) {
                 let pixels = (width as u64) * (height as u64);
@@ -732,7 +762,7 @@ fn dictionary_needs_general_renderer(
 /// transformed CropBox is strictly smaller than the viewport `[0..width] × [0..height]`.
 /// When CropBox covers the full viewport (99.9% of PDFs), `vello_cpu` already
 /// clips to viewport bounds for free without a redundant full-screen clip pass.
-fn push_crop_clip_if_needed<'a, D: Device<'a>>(
+pub(crate) fn push_crop_clip_if_needed<'a, D: Device<'a>>(
     page: &Page<'a>,
     base_transform: Affine,
     width: u32,
@@ -1314,7 +1344,7 @@ pub(crate) fn try_render_page_fast(
 /// Collect all unescaped PDF `/Name` tokens present in a decoded content stream
 /// in a single O(N) byte scan. Returns `None` if any name contains a `#XX` hex
 /// escape so callers fall back conservatively to full dictionary inspection.
-fn collect_stream_names(stream: &[u8]) -> Option<HashSet<&[u8]>> {
+pub(crate) fn collect_stream_names(stream: &[u8]) -> Option<HashSet<&[u8]>> {
     let mut names = HashSet::new();
     let len = stream.len();
     let mut i = 0usize;
@@ -1532,12 +1562,15 @@ fn try_render_page_fast_with_session(
         (0, false)
     };
 
-    if has_shading {
-        // Fast-Path 1: Compiled Parallel PostScript Type 4 Shading (ShadingType 1).
+    // Fast-Path 1: Compiled Parallel PostScript Type 4 Shading (ShadingType 1),
+    // painted by the page itself or by a plain form it consists of.
+    if has_shading || has_xobject {
         if let Some(raster) = try_render_ps_shading(page, base_transform, width, height)? {
             return Ok(Some((raster, RenderPath::PsShading)));
         }
+    }
 
+    if has_shading {
         // Fast-Path 1b: Streaming Type 5 Lattice-Form Gouraud triangle meshes.
         if let Some(raster) =
             crate::gouraud_mesh::try_render_gouraud_mesh_page(page, base_transform, width, height)?
@@ -1578,14 +1611,16 @@ fn try_render_page_fast_with_session(
     // OR deep recursive Form XObject LOD culling.
     let maybe_fast_vector = max_form_nodes > 20_000
         || page.page_stream().is_some_and(|s| {
+            // The drawing may all be in a form.
+            let invokes = || s.windows(2).any(|op| op == b"Do");
             // A streamed refusal already considered every supported graphics
             // operator. Only the separate form-tree interpreter can still help.
             if streamed {
-                return s.windows(2).any(|op| op == b"Do");
+                return invokes();
             }
             // A rectangle can describe four edges with as little as ten
             // bytes. Short pages can still contain tiny strokes or glyphs.
-            s.len() >= 2 * GIANT_PATH_SEGMENTS || has_vector_operator(s)
+            s.len() >= 2 * GIANT_PATH_SEGMENTS || has_vector_operator(s) || invokes()
         });
     if maybe_fast_vector {
         if let Some(raster) =
@@ -2206,6 +2241,161 @@ pub(crate) struct ParsedPsShading {
     fns: Vec<CompiledPsFn>,
 }
 
+/// How far the scans below look into forms, and how many they open.
+///
+/// Hidden inside a form or two, a page is still one the fast paths can draw.
+/// A page built out of hundreds is not one of theirs, and opening each of
+/// those only to find that out would be paid by every such page.
+const MAX_PLAIN_FORM_DEPTH: usize = 8;
+const MAX_PLAIN_FORMS: usize = 64;
+
+/// A [`PlainForm`] with what it takes to read it.
+struct OpenForm<'a> {
+    form: PlainForm,
+    content: std::borrow::Cow<'a, [u8]>,
+    resources: Resources<'a>,
+}
+
+fn open_plain_form<'a>(resources: &Resources<'a>, name: &Name<'_>) -> Option<OpenForm<'a>> {
+    let stream = resources.get_x_object(name)?;
+    let form = plain_form(stream.dict())?;
+    check_stream_budget(&stream, MAX_SAFE_CONTENT_STREAM_BYTES, false).ok()?;
+    let content = stream.decoded().ok()?;
+    let resources = match stream.dict().get::<Dict<'a>>(keys::RESOURCES) {
+        Some(own) => Resources::from_parent(own, resources.clone()),
+        None => resources.clone(),
+    };
+    Some(OpenForm {
+        form,
+        content,
+        resources,
+    })
+}
+
+/// Whether a `BDC` only labels its content. A property list named in the
+/// resources may be an optional-content group, whatever the tag says, and an
+/// inline one may refer to it.
+fn is_plain_marked_content(tag: &Name<'_>, properties: &Object<'_>) -> bool {
+    tag.as_ref() != b"OC"
+        && matches!(properties, Object::Dict(inline) if !inline.contains_key(b"OC"))
+}
+
+/// Gathers the shadings of a page that is nothing but `sh` under a transform.
+struct PsShadingScan {
+    viewport: Rect,
+    shadings: Vec<ParsedPsShading>,
+    forms_left: usize,
+}
+
+impl PsShadingScan {
+    /// Returns whether everything in `ops` was understood.
+    fn read(
+        &mut self,
+        ops: TypedIter<'_>,
+        resources: &Resources<'_>,
+        base: Affine,
+        depth: usize,
+    ) -> Result<bool> {
+        let mut stack = Vec::new();
+        let mut ctm = base;
+        let mut ops = ops;
+        while let Some(op) = ops.next() {
+            match op {
+                TypedInstruction::SaveState(_) => stack.push(ctm),
+                TypedInstruction::RestoreState(_) => {
+                    if let Some(prev) = stack.pop() {
+                        ctm = prev;
+                    }
+                }
+                TypedInstruction::Transform(t) => {
+                    ctm *= Affine::new([
+                        t.0.as_f64(),
+                        t.1.as_f64(),
+                        t.2.as_f64(),
+                        t.3.as_f64(),
+                        t.4.as_f64(),
+                        t.5.as_f64(),
+                    ]);
+                }
+                TypedInstruction::Shading(sh) => match parse_ps_shading(resources, sh.0, ctm)? {
+                    Some(parsed) => self.shadings.push(parsed),
+                    None => return Ok(false),
+                },
+                TypedInstruction::SetGraphicsState(gs) => {
+                    if !resources
+                        .get_ext_g_state(gs.0)
+                        .is_some_and(|dict| ext_gstate_is_inert(&dict))
+                    {
+                        return Ok(false);
+                    }
+                }
+                TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
+                    if !is_plain_marked_content(bdc.0, bdc.1) {
+                        return Ok(false);
+                    }
+                }
+                TypedInstruction::XObject(x) => {
+                    if depth >= MAX_PLAIN_FORM_DEPTH || self.forms_left == 0 {
+                        return Ok(false);
+                    }
+                    self.forms_left -= 1;
+                    let Some(open) = open_plain_form(resources, x.0) else {
+                        return Ok(false);
+                    };
+                    let inner = ctm * open.form.matrix;
+                    if !self.is_covered_by(open.form.bbox, inner)
+                        || !self.read(
+                            TypedIter::new(&open.content),
+                            &open.resources,
+                            inner,
+                            depth + 1,
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                }
+                TypedInstruction::FillPathNonZero(_)
+                | TypedInstruction::FillPathNonZeroCompatibility(_)
+                | TypedInstruction::FillPathEvenOdd(_)
+                | TypedInstruction::StrokePath(_)
+                | TypedInstruction::CloseAndStrokePath(_)
+                | TypedInstruction::FillAndStrokeNonZero(_)
+                | TypedInstruction::FillAndStrokeEvenOdd(_)
+                | TypedInstruction::CloseFillAndStrokeNonZero(_)
+                | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
+                | TypedInstruction::InlineImage(_)
+                | TypedInstruction::ShowText(_)
+                | TypedInstruction::ShowTexts(_)
+                | TypedInstruction::NextLineAndShowText(_)
+                | TypedInstruction::ShowTextWithParameters(_)
+                | TypedInstruction::ClipNonZero(_)
+                | TypedInstruction::ClipEvenOdd(_) => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the clip of a form leaves every pixel of the page alone.
+    fn is_covered_by(&self, bbox: Rect, to_device: Affine) -> bool {
+        // An edge this close to the border of the page takes less than half
+        // a level off the pixels along it.
+        const SLACK_PX: f64 = 1. / 512.;
+        let view = self.viewport.inset(-SLACK_PX);
+        let to_form = to_device.inverse();
+        // Both are convex, so the corners decide.
+        [
+            (view.x0, view.y0),
+            (view.x1, view.y0),
+            (view.x1, view.y1),
+            (view.x0, view.y1),
+        ]
+        .into_iter()
+        .map(|corner| to_form * Point::from(corner))
+        .all(|p| p.x >= bbox.x0 && p.x <= bbox.x1 && p.y >= bbox.y0 && p.y <= bbox.y1)
+    }
+}
+
 fn try_render_ps_shading(
     page: &Page<'_>,
     base_transform: Affine,
@@ -2216,65 +2406,17 @@ fn try_render_ps_shading(
     // unclipped. That is the page only when the page is nothing but `sh`
     // under a transform: anything painted beside it, and anything that would
     // clip, fade or mask it, belongs to a renderer that composites.
-    let mut stack = vec![base_transform];
-    let mut ctm = base_transform;
-    let mut shadings: Vec<ParsedPsShading> = Vec::new();
-    let mut has_other_drawing = false;
-
-    let mut iter = page.typed_operations();
-    while let Some(op) = iter.next() {
-        match op {
-            TypedInstruction::SaveState(_) => stack.push(ctm),
-            TypedInstruction::RestoreState(_) => {
-                if let Some(prev) = stack.pop() {
-                    ctm = prev;
-                }
-            }
-            TypedInstruction::Transform(t) => {
-                let m = Affine::new([
-                    t.0.as_f64(),
-                    t.1.as_f64(),
-                    t.2.as_f64(),
-                    t.3.as_f64(),
-                    t.4.as_f64(),
-                    t.5.as_f64(),
-                ]);
-                ctm *= m;
-            }
-            TypedInstruction::Shading(sh) => {
-                if let Some(parsed) = parse_ps_shading(page.resources(), &sh.0, ctm)? {
-                    shadings.push(parsed);
-                } else {
-                    return Ok(None);
-                }
-            }
-            TypedInstruction::FillPathNonZero(_)
-            | TypedInstruction::FillPathNonZeroCompatibility(_)
-            | TypedInstruction::FillPathEvenOdd(_)
-            | TypedInstruction::StrokePath(_)
-            | TypedInstruction::CloseAndStrokePath(_)
-            | TypedInstruction::FillAndStrokeNonZero(_)
-            | TypedInstruction::FillAndStrokeEvenOdd(_)
-            | TypedInstruction::CloseFillAndStrokeNonZero(_)
-            | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
-            | TypedInstruction::XObject(_)
-            | TypedInstruction::InlineImage(_)
-            | TypedInstruction::ShowText(_)
-            | TypedInstruction::ShowTexts(_)
-            | TypedInstruction::NextLineAndShowText(_)
-            | TypedInstruction::ShowTextWithParameters(_)
-            | TypedInstruction::ClipNonZero(_)
-            | TypedInstruction::ClipEvenOdd(_)
-            | TypedInstruction::SetGraphicsState(_) => {
-                has_other_drawing = true;
-            }
-            _ => {}
-        }
-    }
-
-    if shadings.is_empty() || has_other_drawing {
+    let mut scan = PsShadingScan {
+        viewport: Rect::new(0., 0., f64::from(width), f64::from(height)),
+        shadings: Vec::new(),
+        forms_left: MAX_PLAIN_FORMS,
+    };
+    if !scan.read(page.typed_operations(), page.resources(), base_transform, 0)?
+        || scan.shadings.is_empty()
+    {
         return Ok(None);
     }
+    let shadings = scan.shadings;
 
     let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
     let w_usize = width as usize;
@@ -2290,43 +2432,25 @@ fn try_render_ps_shading(
             let fy = py as f64 + 0.5;
             if single_fn && sh.fns[0].is_branchless {
                 let f = &sh.fns[0];
-                let mut px = 0usize;
-                let mut batch_out = [[0.0f64; 4]; 8];
-                while px + 8 <= w_usize {
-                    let mut xs = [0.0f64; 8];
-                    let mut ys = [0.0f64; 8];
-                    let mut in_dom = [false; 8];
-                    for l in 0..8 {
-                        let fx = (px + l) as f64 + 0.5;
-                        let ux = inv_c[0] * fx + inv_c[2] * fy + inv_c[4];
-                        let uy = inv_c[1] * fx + inv_c[3] * fy + inv_c[5];
-                        xs[l] = ux;
-                        ys[l] = uy;
-                        in_dom[l] = ux >= dx0 && ux <= dx1 && uy >= dy0 && uy <= dy1;
+                const N: usize = CompiledPsFn::BATCH;
+                for (b, dst) in row.chunks_mut(N * 4).enumerate() {
+                    let len = dst.len() / 4;
+                    let (mut xs, mut ys) = ([0.0f64; N], [0.0f64; N]);
+                    let mut in_dom = [false; N];
+                    for l in 0..len {
+                        let fx = (b * N + l) as f64 + 0.5;
+                        xs[l] = inv_c[0] * fx + inv_c[2] * fy + inv_c[4];
+                        ys[l] = inv_c[1] * fx + inv_c[3] * fy + inv_c[5];
+                        in_dom[l] = xs[l] >= dx0 && xs[l] <= dx1 && ys[l] >= dy0 && ys[l] <= dy1;
                     }
-                    if in_dom.iter().any(|&b| b) {
-                        f.eval_batch8(xs, ys, &mut batch_out, comps);
-                        for l in 0..8 {
-                            if in_dom[l] {
-                                write_color_rgba(
-                                    &mut row[(px + l) * 4..(px + l + 1) * 4],
-                                    &batch_out[l][..comps],
-                                );
-                            }
-                        }
+                    if !in_dom[..len].contains(&true) {
+                        continue;
                     }
-                    px += 8;
-                }
-                let mut out = [0.0f64; 4];
-                while px < w_usize {
-                    let fx = px as f64 + 0.5;
-                    let ux = inv_c[0] * fx + inv_c[2] * fy + inv_c[4];
-                    let uy = inv_c[1] * fx + inv_c[3] * fy + inv_c[5];
-                    if ux >= dx0 && ux <= dx1 && uy >= dy0 && uy <= dy1 {
-                        f.eval_one(&[ux, uy], &mut out[..comps]);
-                        write_color_rgba(&mut row[px * 4..(px + 1) * 4], &out[..comps]);
+                    let mut out = [[0.0f64; 4]; N];
+                    f.eval_batch(&xs[..len], &ys[..len], &mut out[..len], comps);
+                    for l in (0..len).filter(|&l| in_dom[l]) {
+                        write_color_rgba(&mut dst[l * 4..l * 4 + 4], &out[l][..comps]);
                     }
-                    px += 1;
                 }
             } else {
                 let mut out = [0.0f64; 4];
@@ -2521,7 +2645,7 @@ struct TilingPatternNode {
     opaque: bool,
 }
 
-struct DeepTilingEntry {
+pub(crate) struct DeepTilingEntry {
     nodes: Vec<TilingPatternNode>,
     root_id: usize,
     /// True when `/Matrix` contains extreme (>1e14 or <1e-14) coefficients that
@@ -2781,7 +2905,7 @@ fn try_render_nested_tiling_pattern_cached(
     }
 }
 
-fn to_peniko_blend(bm: BlendMode) -> PenikoBlendMode {
+pub(crate) fn to_peniko_blend(bm: BlendMode) -> PenikoBlendMode {
     let mix = match bm {
         BlendMode::Normal => PenikoMix::Normal,
         BlendMode::Multiply => PenikoMix::Multiply,
@@ -2808,8 +2932,8 @@ fn to_peniko_blend(bm: BlendMode) -> PenikoBlendMode {
 /// exact PDF painter's order while evaluating deeply nested (`depth >= 3`)
 /// tiling patterns with `f64` 4×4 supersampled LOD strictly inside each
 /// painted path's geometry and active clip region.
-struct DeepPatternDevice<'d> {
-    ctx: SettledContext,
+pub(crate) struct DeepPatternDevice<'d> {
+    pub(crate) ctx: SettledContext,
     width: u32,
     height: u32,
     base_transform: Affine,
@@ -2817,10 +2941,35 @@ struct DeepPatternDevice<'d> {
     outline_cache: HashMap<u128, Rc<BezPath>>,
     clip_depth: usize,
     used_deep_pattern: bool,
-    hit_unsupported: bool,
+    pub(crate) hit_unsupported: bool,
 }
 
 impl<'d> DeepPatternDevice<'d> {
+    /// A device over nothing, for a caller that composites the result. It
+    /// draws on the calling thread.
+    pub(crate) fn transparent(
+        width: u16,
+        height: u16,
+        base_transform: Affine,
+        deep_patterns: &'d HashMap<u128, DeepTilingEntry>,
+    ) -> Self {
+        let settings = VelloSettings {
+            num_threads: 0,
+            ..VelloSettings::default()
+        };
+        Self {
+            ctx: SettledContext::new(width, height, settings),
+            width: width as u32,
+            height: height as u32,
+            base_transform,
+            deep_patterns,
+            outline_cache: HashMap::new(),
+            clip_depth: 0,
+            used_deep_pattern: false,
+            hit_unsupported: false,
+        }
+    }
+
     fn new(
         width: u16,
         height: u16,
@@ -2968,35 +3117,80 @@ impl<'d> DeepPatternDevice<'d> {
         Pixmap::from_parts(pixels, bw as u16, bh as u16)
     }
 
-    fn apply_stroke_props(
+    /// The stroke to draw, and the opacity to draw it with.
+    ///
+    /// A dash cycle too fine to resolve becomes a solid line at the pattern's
+    /// average ink, as in [`paint_stroke`]: `kurbo` expands every dash into a
+    /// path of its own, and a pattern can ask for more of them than there is
+    /// memory.
+    pub(crate) fn apply_stroke_props(
         stroke_props: &hayro::hayro_interpret::StrokeProps,
         transform: Affine,
         is_text: bool,
-    ) -> Stroke {
+    ) -> (Stroke, f32) {
         let scale = max_scale_factor(transform).max(1e-12);
         let min_px = if is_text { 0.25 } else { 1.0 };
         let mut width = stroke_props.line_width as f64;
         if width * scale < min_px {
             width = min_px / scale;
         }
-        let mut stroke = Stroke::new(width)
+        let stroke = Stroke::new(width)
             .with_caps(stroke_props.line_cap)
             .with_join(stroke_props.line_join)
             .with_miter_limit(stroke_props.miter_limit as f64);
-        if !stroke_props.dash_array.is_empty() {
-            let dashes: Vec<f64> = stroke_props.dash_array.iter().map(|&v| v as f64).collect();
-            stroke = stroke.with_dashes(stroke_props.dash_offset as f64, dashes);
+        let dashes: Vec<f64> = stroke_props.dash_array.iter().map(|&v| v as f64).collect();
+        if let Some(duty) = subpixel_dash_alpha(&dashes, scale) {
+            let caps = gap_cap_alpha(&dashes, stroke_props.line_cap, width);
+            return (stroke, (duty + caps).min(1.) as f32);
         }
-        stroke
+        if dashes.is_empty() {
+            return (stroke, 1.);
+        }
+        (stroke.with_dashes(stroke_props.dash_offset as f64, dashes), 1.)
     }
 
+    fn stroke(
+        &mut self,
+        path: &BezPath,
+        transform: Affine,
+        paint: &Paint<'_>,
+        stroke_props: &hayro::hayro_interpret::StrokeProps,
+        is_text: bool,
+    ) {
+        let (stroke, opacity) = Self::apply_stroke_props(stroke_props, transform, is_text);
+        let expand = stroke.width * max_scale_factor(transform) + 2.0;
+        if !self.set_paint_for_path(path, transform, paint, opacity, expand) {
+            return;
+        }
+        self.ctx.set_transform(transform);
+        self.ctx.set_stroke(stroke);
+        // `vello_cpu` cannot fade an image paint.
+        if opacity < 1. && matches!(paint, Paint::Pattern(_)) {
+            let blend = self.ctx.blend_mode();
+            self.ctx
+                .push_layer(None, Some(blend), Some(opacity), None, None);
+            self.ctx.set_blend_mode(PenikoBlendMode::default());
+            self.ctx.stroke_path(path);
+            self.ctx.set_blend_mode(blend);
+            self.ctx.pop_layer();
+        } else {
+            self.ctx.stroke_path(path);
+        }
+    }
+
+    /// `opacity` thins a plain colour. A pattern is painted whole, and
+    /// [`Self::stroke`] fades it as a layer.
     fn set_paint_for_path<'a>(
         &mut self,
         path: &BezPath,
         transform: Affine,
         paint: &Paint<'a>,
+        opacity: f32,
         expand_px: f64,
     ) -> bool {
+        if opacity <= 0. {
+            return false;
+        }
         match paint {
             Paint::Color(color) => {
                 let rgba8 = color.to_rgba().to_rgba8();
@@ -3004,9 +3198,10 @@ impl<'d> DeepPatternDevice<'d> {
                     return false;
                 }
                 self.ctx.set_paint_transform(Affine::IDENTITY);
-                self.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                    rgba8[0], rgba8[1], rgba8[2], rgba8[3],
-                )));
+                self.ctx.set_paint(PaintType::Solid(
+                    AlphaColor::from_rgba8(rgba8[0], rgba8[1], rgba8[2], rgba8[3])
+                        .multiply_alpha(opacity),
+                ));
                 true
             }
             Paint::Pattern(pat) => match pat.as_ref() {
@@ -3145,7 +3340,7 @@ impl<'a> Device<'a> for DeepPatternDevice<'_> {
         }
         match draw_mode {
             PathDrawMode::Fill(rule) => {
-                if !self.set_paint_for_path(path, transform, paint, 1.0) {
+                if !self.set_paint_for_path(path, transform, paint, 1.0, 1.0) {
                     return;
                 }
                 self.ctx.set_transform(transform);
@@ -3166,14 +3361,7 @@ impl<'a> Device<'a> for DeepPatternDevice<'_> {
                 }
             }
             PathDrawMode::Stroke(stroke_props) => {
-                let stroke = Self::apply_stroke_props(stroke_props, transform, false);
-                let expand = stroke.width * max_scale_factor(transform) + 2.0;
-                if !self.set_paint_for_path(path, transform, paint, expand) {
-                    return;
-                }
-                self.ctx.set_transform(transform);
-                self.ctx.set_stroke(stroke);
-                self.ctx.stroke_path(path);
+                self.stroke(path, transform, paint, stroke_props, false);
             }
         }
     }
@@ -3236,7 +3424,7 @@ impl<'a> Device<'a> for DeepPatternDevice<'_> {
                     .clone();
                 match draw_mode {
                     GlyphDrawMode::Fill => {
-                        if !self.set_paint_for_path(outline.as_ref(), full, paint, 1.0) {
+                        if !self.set_paint_for_path(outline.as_ref(), full, paint, 1.0, 1.0) {
                             return;
                         }
                         self.ctx.set_transform(full);
@@ -3244,14 +3432,10 @@ impl<'a> Device<'a> for DeepPatternDevice<'_> {
                         self.ctx.fill_path(outline.as_ref());
                     }
                     GlyphDrawMode::Stroke(stroke_props) => {
-                        let stroke = Self::apply_stroke_props(stroke_props, full, true);
-                        let expand = stroke.width * max_scale_factor(full) + 2.0;
-                        if !self.set_paint_for_path(outline.as_ref(), full, paint, expand) {
-                            return;
-                        }
-                        self.ctx.set_transform(full);
-                        self.ctx.set_stroke(stroke);
-                        self.ctx.stroke_path(outline.as_ref());
+                        // The pen and its dashes are measured in user space,
+                        // not in the glyph's own units.
+                        let outline = glyph_transform * outline.as_ref();
+                        self.stroke(&outline, transform, paint, stroke_props, true);
                     }
                     GlyphDrawMode::Invisible => {}
                 }
@@ -4072,10 +4256,228 @@ impl Default for GState {
     }
 }
 
-/// Inspect whether a page triggers one of our vector fast paths:
-/// - Sub-pixel dash arrays (`period_px < 0.75`)
-/// - Giant filled paths (`> 40,000` segments)
-/// - Deep exponential Form XObject trees (`> 20,000` expanded nodes)
+/// The part of the graphics state that decides whether a stroke or a glyph
+/// needs the ordered graphics reader.
+#[derive(Clone)]
+struct Pen {
+    ctm: Affine,
+    width: f64,
+    dashes: Rc<[f64]>,
+    font_size: f64,
+}
+
+impl Pen {
+    fn new(ctm: Affine) -> Self {
+        Self {
+            ctm,
+            width: 1.,
+            dashes: Rc::new([]),
+            font_size: 0.,
+        }
+    }
+}
+
+/// What a page holds that one of the vector fast paths is for:
+/// - sub-pixel dash arrays (a cycle under `SUBPIXEL_DASH_PX`),
+/// - giant filled paths (`GIANT_PATH_SEGMENTS` or more),
+/// - strokes, glyphs and clips whose geometry the general renderer rounds,
+/// - and the forms it invokes, for [`estimate_form_fanout`].
+///
+/// Plain forms are read as part of the page. Whatever the graphics reader
+/// certainly declines sets `declined`, which saves drawing half of the page
+/// to find out.
+struct VectorScan {
+    subpixel_dash: bool,
+    giant_path: bool,
+    needs_geometry: bool,
+    paint_and_clip: bool,
+    clip_count: usize,
+    declined: bool,
+    /// The page's own stream holds something [`exec_fast_vector_stream`]
+    /// does not draw.
+    page_unsupported: bool,
+    /// The forms the page's own stream invokes.
+    form_names: Vec<Vec<u8>>,
+    forms_left: usize,
+}
+
+impl VectorScan {
+    fn new() -> Self {
+        Self {
+            subpixel_dash: false,
+            giant_path: false,
+            needs_geometry: false,
+            paint_and_clip: false,
+            clip_count: 0,
+            declined: false,
+            page_unsupported: false,
+            form_names: Vec::new(),
+            forms_left: MAX_PLAIN_FORMS,
+        }
+    }
+
+    fn wants_graphics(&self) -> bool {
+        !self.declined
+            && (self.needs_geometry
+                || self.paint_and_clip
+                || self.clip_count >= canvas::CLIP_RUN
+                || self.giant_path
+                || self.subpixel_dash)
+    }
+
+    fn read(&mut self, ops: TypedIter<'_>, resources: &Resources<'_>, pen: Pen, depth: usize) {
+        let mut ops = ops;
+        let mut pen = pen;
+        let mut stack = Vec::new();
+        let mut text_matrix = Affine::IDENTITY;
+        let mut path_ops = 0usize;
+        let mut pending_clip = false;
+        let mut unsupported = false;
+        // States already found to change nothing, by name.
+        let mut inert: HashSet<Vec<u8>> = HashSet::new();
+
+        while let Some(op) = ops.next() {
+            if pending_clip {
+                self.paint_and_clip |= !matches!(op, TypedInstruction::EndPath(_));
+                pending_clip = false;
+            }
+            match op {
+                TypedInstruction::LineCap(c) => self.needs_geometry |= c.0.as_f64() != 0.,
+                TypedInstruction::LineWidth(w) => pen.width = w.0.as_f64(),
+                TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
+                    self.clip_count += 1;
+                    pending_clip = true;
+                    unsupported = true;
+                }
+                TypedInstruction::SaveState(_) => stack.push(pen.clone()),
+                TypedInstruction::RestoreState(_) => {
+                    if let Some(prev) = stack.pop() {
+                        pen = prev;
+                    }
+                }
+                TypedInstruction::Transform(t) => {
+                    pen.ctm *= Affine::new([
+                        t.0.as_f64(),
+                        t.1.as_f64(),
+                        t.2.as_f64(),
+                        t.3.as_f64(),
+                        t.4.as_f64(),
+                        t.5.as_f64(),
+                    ]);
+                }
+                TypedInstruction::DashPattern(d) => pen.dashes = d.0.iter::<f64>().collect(),
+                TypedInstruction::MoveTo(_)
+                | TypedInstruction::LineTo(_)
+                | TypedInstruction::CubicTo(_)
+                | TypedInstruction::CubicStartTo(_)
+                | TypedInstruction::CubicEndTo(_)
+                | TypedInstruction::RectPath(_) => {
+                    // The first control of v is the current point, including
+                    // the point restored by closing a rectangle.
+                    self.needs_geometry |= matches!(op, TypedInstruction::CubicStartTo(_));
+                    path_ops += if matches!(op, TypedInstruction::RectPath(_)) {
+                        4
+                    } else {
+                        1
+                    };
+                    self.giant_path |= path_ops >= GIANT_PATH_SEGMENTS;
+                }
+                TypedInstruction::FillPathNonZero(_)
+                | TypedInstruction::FillPathNonZeroCompatibility(_)
+                | TypedInstruction::FillPathEvenOdd(_)
+                | TypedInstruction::EndPath(_) => path_ops = 0,
+                TypedInstruction::StrokePath(_)
+                | TypedInstruction::CloseAndStrokePath(_)
+                | TypedInstruction::FillAndStrokeNonZero(_)
+                | TypedInstruction::FillAndStrokeEvenOdd(_)
+                | TypedInstruction::CloseFillAndStrokeNonZero(_)
+                | TypedInstruction::CloseFillAndStrokeEvenOdd(_) => {
+                    // The pen and dash lengths are in user space. A transform
+                    // between w/d and the stroke changes both device lengths.
+                    let scale = max_scale_factor(pen.ctm);
+                    self.needs_geometry |= pen.width * scale < 1.;
+                    self.subpixel_dash = self.subpixel_dash
+                        || subpixel_dash_alpha(&pen.dashes, scale).is_some();
+                    path_ops = 0;
+                }
+                TypedInstruction::XObject(x) => {
+                    if depth == 0 {
+                        self.form_names.push(x.0.as_ref().to_vec());
+                    }
+                    self.read_form(resources, x.0, &pen, depth);
+                }
+                TypedInstruction::SetGraphicsState(gs) => {
+                    if !self.declined && !inert.contains(gs.0.as_ref()) {
+                        if resources
+                            .get_ext_g_state(gs.0)
+                            .is_some_and(|dict| ext_gstate_is_inert(&dict))
+                        {
+                            inert.insert(gs.0.as_ref().to_vec());
+                        } else {
+                            self.declined = true;
+                        }
+                    }
+                }
+                TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
+                    self.declined |= !is_plain_marked_content(bdc.0, bdc.1);
+                }
+                TypedInstruction::BeginText(_) => text_matrix = Affine::IDENTITY,
+                TypedInstruction::TextFont(f) => pen.font_size = f.1.as_f64().abs(),
+                TypedInstruction::SetTextMatrix(t) => {
+                    text_matrix = Affine::new([
+                        t.0.as_f64(),
+                        t.1.as_f64(),
+                        t.2.as_f64(),
+                        t.3.as_f64(),
+                        0.,
+                        0.,
+                    ]);
+                }
+                TypedInstruction::ShowText(_)
+                | TypedInstruction::ShowTexts(_)
+                | TypedInstruction::NextLineAndShowText(_)
+                | TypedInstruction::ShowTextWithParameters(_) => {
+                    self.needs_geometry |= pen.font_size > 0.
+                        && pen.font_size * max_scale_factor(pen.ctm * text_matrix) <= 0.5;
+                    unsupported = true;
+                }
+                TypedInstruction::Shading(_) | TypedInstruction::InlineImage(_) => {
+                    unsupported = true;
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            self.page_unsupported = unsupported;
+        }
+    }
+
+    fn read_form(&mut self, resources: &Resources<'_>, name: &Name<'_>, pen: &Pen, depth: usize) {
+        if self.declined {
+            return;
+        }
+        let open = if depth < MAX_PLAIN_FORM_DEPTH && self.forms_left > 0 {
+            self.forms_left -= 1;
+            open_plain_form(resources, name)
+        } else {
+            None
+        };
+        let Some(open) = open else {
+            self.declined = true;
+            return;
+        };
+        let mut inner = pen.clone();
+        inner.ctm *= open.form.matrix;
+        self.read(
+            TypedIter::new(&open.content),
+            &open.resources,
+            inner,
+            depth + 1,
+        );
+    }
+}
+
+/// Draw a page that triggers one of the vector fast paths. See [`VectorScan`].
 fn try_render_fast_vector(
     page: &Page<'_>,
     base_transform: Affine,
@@ -4083,129 +4485,17 @@ fn try_render_fast_vector(
     height: u32,
     try_graphics: bool,
 ) -> Result<Option<Raster>> {
-    let mut has_subpixel_dash = false;
-    let mut has_giant_path = false;
-    let mut needs_geometry = false;
-    let mut clip_count = 0;
-    let mut pending_clip = false;
-    let mut paint_and_clip = false;
-    let mut has_unsupported = false;
-    let mut cur_path_ops = 0usize;
-    let mut ctm = base_transform;
-    let mut width_user = 1.;
-    let mut dash_period = 0.;
-    let mut font_size = 0.;
-    let mut text_matrix = Affine::IDENTITY;
-    let mut stack = Vec::new();
-    let mut form_names: Vec<Vec<u8>> = Vec::new();
-
-    let mut iter = page.typed_operations();
-    while let Some(op) = iter.next() {
-        if pending_clip {
-            paint_and_clip |= !matches!(op, TypedInstruction::EndPath(_));
-            pending_clip = false;
-        }
-        match op {
-            TypedInstruction::LineCap(c) => needs_geometry |= c.0.as_f64() != 0.,
-            TypedInstruction::LineWidth(w) => width_user = w.0.as_f64(),
-            TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
-                clip_count += 1;
-                pending_clip = true;
-                has_unsupported = true;
-            }
-            TypedInstruction::SaveState(_) => stack.push((ctm, width_user, dash_period, font_size)),
-            TypedInstruction::RestoreState(_) => {
-                if let Some(prev) = stack.pop() {
-                    (ctm, width_user, dash_period, font_size) = prev;
-                }
-            }
-            TypedInstruction::Transform(t) => {
-                ctm *= Affine::new([
-                    t.0.as_f64(),
-                    t.1.as_f64(),
-                    t.2.as_f64(),
-                    t.3.as_f64(),
-                    t.4.as_f64(),
-                    t.5.as_f64(),
-                ]);
-            }
-            TypedInstruction::DashPattern(d) => {
-                dash_period = d.0.iter::<f64>().sum::<f64>();
-            }
-            TypedInstruction::MoveTo(_)
-            | TypedInstruction::LineTo(_)
-            | TypedInstruction::CubicTo(_)
-            | TypedInstruction::CubicStartTo(_)
-            | TypedInstruction::CubicEndTo(_)
-            | TypedInstruction::RectPath(_) => {
-                // The first control of v is the current point, including
-                // the point restored by closing a rectangle.
-                needs_geometry |= matches!(op, TypedInstruction::CubicStartTo(_));
-                cur_path_ops += if matches!(op, TypedInstruction::RectPath(_)) {
-                    4
-                } else {
-                    1
-                };
-                if cur_path_ops >= GIANT_PATH_SEGMENTS {
-                    has_giant_path = true;
-                }
-            }
-            TypedInstruction::FillPathNonZero(_)
-            | TypedInstruction::FillPathNonZeroCompatibility(_)
-            | TypedInstruction::FillPathEvenOdd(_)
-            | TypedInstruction::EndPath(_) => cur_path_ops = 0,
-            TypedInstruction::StrokePath(_)
-            | TypedInstruction::CloseAndStrokePath(_)
-            | TypedInstruction::FillAndStrokeNonZero(_)
-            | TypedInstruction::FillAndStrokeEvenOdd(_)
-            | TypedInstruction::CloseFillAndStrokeNonZero(_)
-            | TypedInstruction::CloseFillAndStrokeEvenOdd(_) => {
-                // The pen and dash lengths are in user space. A transform
-                // between w/d and the stroke changes both device lengths.
-                let scale = max_scale_factor(ctm);
-                needs_geometry |= width_user * scale < 1.;
-                has_subpixel_dash |= dash_period > 0. && dash_period * scale < SUBPIXEL_DASH_PX;
-                cur_path_ops = 0;
-            }
-            TypedInstruction::XObject(x) => {
-                form_names.push(x.0.as_ref().to_vec());
-            }
-            TypedInstruction::BeginText(_) => text_matrix = Affine::IDENTITY,
-            TypedInstruction::TextFont(f) => font_size = f.1.as_f64().abs(),
-            TypedInstruction::SetTextMatrix(t) => {
-                text_matrix = Affine::new([
-                    t.0.as_f64(),
-                    t.1.as_f64(),
-                    t.2.as_f64(),
-                    t.3.as_f64(),
-                    0.,
-                    0.,
-                ]);
-            }
-            TypedInstruction::ShowText(_)
-            | TypedInstruction::ShowTexts(_)
-            | TypedInstruction::NextLineAndShowText(_)
-            | TypedInstruction::ShowTextWithParameters(_) => {
-                needs_geometry |=
-                    font_size > 0. && font_size * max_scale_factor(ctm * text_matrix) <= 0.5;
-                has_unsupported = true;
-            }
-            TypedInstruction::Shading(_) | TypedInstruction::InlineImage(_) => {
-                has_unsupported = true;
-            }
-            _ => {}
-        }
-    }
+    let mut scan = VectorScan::new();
+    scan.read(
+        page.typed_operations(),
+        page.resources(),
+        Pen::new(base_transform),
+        0,
+    );
 
     // Use one path model for compact and streamed geometry. A form or
     // extended graphics state can still require the interpreter below.
-    if try_graphics
-        && (needs_geometry
-            || paint_and_clip
-            || clip_count >= canvas::CLIP_RUN
-            || has_giant_path
-            || has_subpixel_dash)
-    {
+    if try_graphics && scan.wants_graphics() {
         if let Some(raster) = graphics::render(page, base_transform, width, height, None)? {
             return Ok(Some(raster));
         }
@@ -4213,12 +4503,13 @@ fn try_render_fast_vector(
 
     // Whether the XObjects fan out into an exponential graph of forms.
     let has_deep_forms =
-        !form_names.is_empty() && estimate_form_fanout(page.resources(), &form_names) > 20_000;
+        !scan.form_names.is_empty()
+            && estimate_form_fanout(page.resources(), &scan.form_names) > 20_000;
 
     // The recursive interpreter is only for large graphs of forms. A
     // declined graphics page may depend on an optional layer, an annotation
     // or a graphics state which that interpreter does not implement either.
-    if !has_deep_forms || has_unsupported {
+    if !has_deep_forms || scan.page_unsupported {
         return Ok(None);
     }
 
@@ -4442,12 +4733,15 @@ fn exec_fast_vector_stream<'a>(
                 };
                 // Hand unmodelled settings (e.g. a dash or cap) back
                 // rather than applying just the width from a state.
-                if dict.keys().any(|k| {
-                    !matches!(
-                        k.as_ref(),
-                        b"Type" | b"ca" | b"CA" | b"LW" | b"SMask" | b"BM"
-                    )
-                }) {
+                // A state that is inert throughout still resets the alphas.
+                if !ext_gstate_is_inert(&dict)
+                    && dict.keys().any(|k| {
+                        !matches!(
+                            k.as_ref(),
+                            b"Type" | b"ca" | b"CA" | b"LW" | b"SMask" | b"BM"
+                        )
+                    })
+                {
                     *declined = true;
                     return;
                 }
@@ -4532,6 +4826,8 @@ fn exec_fast_vector_stream<'a>(
                 }
             }
             // A marked-content property can hide an optional layer.
+            TypedInstruction::BeginMarkedContentWithProperties(bdc)
+                if is_plain_marked_content(bdc.0, bdc.1) => {}
             TypedInstruction::BeginMarkedContentWithProperties(_)
             | TypedInstruction::Shading(_)
             | TypedInstruction::InlineImage(_)
@@ -4770,42 +5066,16 @@ fn paint_stroke(ctx: &mut RenderContext, state: &GState, path: &BezPath) {
     let mut alpha = state.stroke_alpha;
     let mut dash_pattern: Vec<f64> = state.dash_array.clone();
 
-    if !dash_pattern.is_empty() {
-        let period: f64 = dash_pattern.iter().sum();
-        if period > 0.0 && period * scale < SUBPIXEL_DASH_PX {
-            // Integrate an on/off cycle, including the area each pair
-            // of caps covers inside a gap. Odd arrays alternate roles.
-            use hayro::vello_cpu::kurbo::Cap;
-            let width = if state.line_width == 0. {
-                1. / scale.max(1e-9)
-            } else {
-                state.line_width
-            };
-            let repeats = 1 + dash_pattern.len() % 2;
-            let mut ink = 0.;
-            for (i, &len) in dash_pattern
-                .iter()
-                .cycle()
-                .take(dash_pattern.len() * repeats)
-                .enumerate()
-            {
-                ink += if i % 2 == 0 {
-                    len
-                } else {
-                    match state.line_cap {
-                        Cap::Butt => 0.,
-                        Cap::Square => len.min(width),
-                        Cap::Round => {
-                            // Integrate the chords of two opposing half-discs.
-                            let u = (len / width).clamp(0., 1.);
-                            width * 0.5 * (u * (1. - u * u).sqrt() + u.asin())
-                        }
-                    }
-                };
-            }
-            alpha *= (ink / (period * repeats as f64)).clamp(0., 1.) as f32;
-            dash_pattern.clear();
-        }
+    if let Some(duty) = forms::subpixel_dash_alpha(&dash_pattern, scale) {
+        // A hairline is one device pixel wide, whatever its user space is.
+        let width = if state.line_width == 0. {
+            1. / scale.max(1e-9)
+        } else {
+            state.line_width
+        };
+        let caps = forms::gap_cap_alpha(&dash_pattern, state.line_cap, width);
+        alpha *= (duty + caps).min(1.) as f32;
+        dash_pattern.clear();
     }
 
     if alpha <= 0.0 {
@@ -4960,20 +5230,49 @@ pub(crate) fn page_needs_fast_raster(page: &Page<'_>) -> bool {
     false
 }
 
+/// Whether the page strokes with a dash cycle too fine to resolve, in its own
+/// stream or in a form it invokes.
+///
+/// Unlike [`VectorScan`] this also looks into forms that are groups or layers.
+/// The question is not who can draw the page but who must not: a renderer
+/// that expands each dash can run out of memory on it.
 fn page_has_subpixel_dash(page: &Page<'_>, base: Affine) -> bool {
-    let mut stack = vec![base];
-    let mut ctm = base;
-    let mut iter = page.typed_operations();
-    while let Some(op) = iter.next() {
+    page.page_stream().is_some_and(|stream| {
+        let mut forms_left = MAX_PLAIN_FORMS;
+        has_subpixel_dash(stream, page.resources(), Pen::new(base), 0, &mut forms_left)
+    })
+}
+
+fn has_subpixel_dash(
+    stream: &[u8],
+    resources: &Resources<'_>,
+    pen: Pen,
+    depth: usize,
+    forms_left: &mut usize,
+) -> bool {
+    // Most content sets no dash and invokes nothing, and a scan of the bytes
+    // is enough to say so. Text can only make this answer yes too often.
+    let may_dash = stream.windows(2).enumerate().any(|(i, pair)| {
+        pair[1] == b'd'
+            && pair[0] <= b' '
+            && stream.get(i + 2).is_none_or(|&b| b <= b' ' || b == b'%')
+    });
+    if !may_dash && pen.dashes.is_empty() && !stream.windows(2).any(|op| op == b"Do") {
+        return false;
+    }
+    let mut pen = pen;
+    let mut stack = Vec::new();
+    let mut ops = TypedIter::new(stream);
+    while let Some(op) = ops.next() {
         match op {
-            TypedInstruction::SaveState(_) => stack.push(ctm),
+            TypedInstruction::SaveState(_) => stack.push(pen.clone()),
             TypedInstruction::RestoreState(_) => {
-                if let Some(m) = stack.pop() {
-                    ctm = m;
+                if let Some(prev) = stack.pop() {
+                    pen = prev;
                 }
             }
             TypedInstruction::Transform(t) => {
-                ctm *= Affine::new([
+                pen.ctm *= Affine::new([
                     t.0.as_f64(),
                     t.1.as_f64(),
                     t.2.as_f64(),
@@ -4982,9 +5281,36 @@ fn page_has_subpixel_dash(page: &Page<'_>, base: Affine) -> bool {
                     t.5.as_f64(),
                 ]);
             }
-            TypedInstruction::DashPattern(d) => {
-                let period: f64 = d.0.iter::<f64>().sum();
-                if period > 0.0 && period * max_scale_factor(ctm) < SUBPIXEL_DASH_PX {
+            TypedInstruction::DashPattern(d) => pen.dashes = d.0.iter::<f64>().collect(),
+            TypedInstruction::StrokePath(_)
+            | TypedInstruction::CloseAndStrokePath(_)
+            | TypedInstruction::FillAndStrokeNonZero(_)
+            | TypedInstruction::FillAndStrokeEvenOdd(_)
+            | TypedInstruction::CloseFillAndStrokeNonZero(_)
+            | TypedInstruction::CloseFillAndStrokeEvenOdd(_) => {
+                if subpixel_dash_alpha(&pen.dashes, max_scale_factor(pen.ctm)).is_some() {
+                    return true;
+                }
+            }
+            TypedInstruction::XObject(x) if depth < MAX_PLAIN_FORM_DEPTH && *forms_left > 0 => {
+                let Some(form) = resources.get_x_object(x.0) else {
+                    continue;
+                };
+                let dict = form.dict();
+                if dict.get::<Name<'_>>(keys::SUBTYPE).as_deref() != Some(b"Form") {
+                    continue;
+                }
+                *forms_left -= 1;
+                let Ok(content) = form.decoded() else {
+                    continue;
+                };
+                let mut inner = pen.clone();
+                if let Some(matrix) = dict.get::<[f64; 6]>(keys::MATRIX) {
+                    inner.ctm *= Affine::new(matrix);
+                }
+                let own = dict.get::<Dict<'_>>(keys::RESOURCES).unwrap_or_default();
+                let child = Resources::from_parent(own, resources.clone());
+                if has_subpixel_dash(&content, &child, inner, depth + 1, forms_left) {
                     return true;
                 }
             }
@@ -5101,6 +5427,244 @@ fn fast_parse_f64(bytes: &[u8]) -> Option<f64> {
     let mut i = 0usize;
     let v = scan_parse_f64(bytes, &mut i)?;
     (i == bytes.len()).then_some(v)
+}
+
+/// PDFs written by hand, for the tests of this crate.
+#[cfg(test)]
+pub(crate) mod test_pdf {
+    pub(crate) fn stream(entries: &str, data: &str) -> String {
+        format!("<< {entries} /Length {} >>\nstream\n{data}\nendstream", data.len())
+    }
+
+    /// Objects 1 onwards, of which the first is the catalogue.
+    pub(crate) fn document(objects: &[String]) -> Vec<u8> {
+        let mut out = "%PDF-1.7\n".to_owned();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (i, object) in objects.iter().enumerate() {
+            xref += &format!("{:010} 00000 n \n", out.len());
+            out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let start = out.len();
+        out += &xref;
+        out += &format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n",
+            objects.len() + 1
+        );
+        out.into_bytes()
+    }
+
+    /// A 100 by 100 page: objects 1 to 4, then `extra`.
+    pub(crate) fn page(resources: &str, content: &str, extra: &[String]) -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+                 /Resources << {resources} >> >>"
+            ),
+            stream("", content),
+        ];
+        objects.extend_from_slice(extra);
+        document(&objects)
+    }
+}
+
+#[cfg(test)]
+mod plain_form_tests {
+    use super::test_pdf::{page, stream};
+    use super::*;
+    use hayro::hayro_interpret::StrokeProps;
+
+    fn draw(pdf: Vec<u8>) -> (Raster, Option<RenderPath>) {
+        let doc = FastPdf::open(pdf).unwrap();
+        let mut session = FastSessionCache::new();
+        let raster = doc.render_fit_with_session(0, 100, &mut session).unwrap();
+        (raster, session.last_path())
+    }
+
+    fn pixel(raster: &Raster, x: u32, y_down: u32) -> [u8; 3] {
+        let i = ((y_down * raster.width + x) * 4) as usize;
+        raster.rgba[i..i + 3].try_into().unwrap()
+    }
+
+    #[track_caller]
+    fn assert_near(actual: [u8; 3], expected: [u8; 3]) {
+        let near = actual.iter().zip(expected).all(|(&a, e)| a.abs_diff(e) <= 1);
+        assert!(near, "{actual:?} is not {expected:?}");
+    }
+
+    fn dashed(dashes: &[f32], cap: hayro::vello_cpu::kurbo::Cap) -> StrokeProps {
+        StrokeProps {
+            line_width: 2.,
+            line_cap: cap,
+            dash_array: dashes.iter().copied().collect(),
+            ..StrokeProps::default()
+        }
+    }
+
+    #[test]
+    fn the_device_never_expands_a_dash_it_cannot_resolve() {
+        use hayro::vello_cpu::kurbo::Cap;
+        for (dashes, cap, ink) in [
+            (&[1e-12, 3e-12][..], Cap::Butt, 0.25),
+            (&[1e-12], Cap::Butt, 0.5),
+            // The caps are wider than the gap, and close it.
+            (&[1e-12, 3e-12], Cap::Square, 1.),
+        ] {
+            let props = dashed(dashes, cap);
+            let (stroke, opacity) =
+                DeepPatternDevice::apply_stroke_props(&props, Affine::IDENTITY, false);
+            assert!(stroke.dash_pattern.is_empty());
+            assert!((opacity - ink).abs() < 1e-6, "{opacity} is not {ink}");
+        }
+        // Half a pixel on and half a pixel off is a cycle of a whole one.
+        let props = dashed(&[0.5], Cap::Butt);
+        let (stroke, opacity) =
+            DeepPatternDevice::apply_stroke_props(&props, Affine::IDENTITY, false);
+        assert_eq!((stroke.dash_pattern.len(), opacity), (1, 1.));
+    }
+
+    #[test]
+    fn fine_dashes_beside_translucent_paint_stay_off_hayro() {
+        // The alpha keeps the page from the graphics reader, and its size
+        // would normally send it to `hayro::render`.
+        let form = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>",
+            "[.0001] 0 d 20 w 1 0 0 RG 0 50 m 100 50 l S",
+        );
+        let (raster, path) = draw(page(
+            "/ExtGState << /G << /ca .5 >> >> /XObject << /F 5 0 R >>",
+            "q /G gs 0 0 1 rg 0 0 100 20 re f Q /F Do",
+            &[form],
+        ));
+        assert_eq!(path, Some(RenderPath::Device));
+        assert_near(pixel(&raster, 50, 50), [255, 128, 128]);
+        assert_near(pixel(&raster, 50, 90), [128, 128, 255]);
+    }
+
+    #[test]
+    fn a_pattern_fades_with_the_ink_of_its_dashes() {
+        let tile = stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] \
+             /XStep 10 /YStep 10 /Resources << >>",
+            "1 0 0 rg 0 0 10 10 re f",
+        );
+        let (raster, path) = draw(page(
+            "/Pattern << /P 5 0 R >>",
+            "/Pattern CS /P SCN [.0001] 0 d 20 w 0 50 m 100 50 l S",
+            &[tile],
+        ));
+        assert_eq!(path, Some(RenderPath::Device));
+        assert_near(pixel(&raster, 50, 50), [255, 128, 128]);
+    }
+
+    const PS_RESOURCES: &str = "/ExtGState << /N << /OP true /op true /OPM 1 /ca 1 >> \
+         /Faint << /ca .5 >> >> /Shading << /S << /ShadingType 1 /ColorSpace /DeviceRGB \
+         /Domain [0 100 0 100] /Function 5 0 R >> >> /XObject << /A 6 0 R /B 7 0 R >>";
+
+    /// `A` invokes `B`, which paints the shading.
+    fn wrapped(content: &str, a: &str, b: &str, inner: &str) -> (Raster, Option<RenderPath>) {
+        let function = stream(
+            "/FunctionType 4 /Domain [0 100 0 100] /Range [0 1 0 1 0 1]",
+            "{ 100 div exch 100 div exch 2 copy mul }",
+        );
+        let form = "/Type /XObject /Subtype /Form";
+        draw(page(
+            PS_RESOURCES,
+            content,
+            &[
+                function,
+                stream(&format!("{form} {a}"), "q /B Do Q"),
+                stream(&format!("{form} {b}"), inner),
+            ],
+        ))
+    }
+
+    #[test]
+    fn a_shading_is_found_inside_plain_forms() {
+        let whole = "/BBox [0 0 100 100]";
+        let (bare, path) = wrapped("/S sh", whole, whole, "");
+        assert_eq!(path, Some(RenderPath::PsShading));
+        // `A` halves and `B` doubles, about the centre.
+        let half = "/Matrix [.5 0 0 .5 25 25] /BBox [-50 -50 150 150]";
+        let double = "/Matrix [2 0 0 2 -50 -50] /BBox [0 0 100 100]";
+        let inner = "/N gs /Perceptual ri /Span << /MCID 0 >> BDC /T BMC q /S sh Q EMC EMC";
+        for (a, b) in [(whole, whole), (half, double)] {
+            let (raster, path) = wrapped("/N gs q /A Do Q", a, b, inner);
+            assert_eq!(path, Some(RenderPath::PsShading));
+            assert_eq!(raster.rgba, bare.rgba);
+        }
+    }
+
+    #[test]
+    fn a_form_that_does_more_than_place_a_shading_is_declined() {
+        let whole = "/BBox [0 0 100 100]";
+        // A rotated box whose bounds cover the page but whose corners do not.
+        let turned = "/Matrix [.7071 .7071 -.7071 .7071 50 -20.71] /BBox [0 0 100 100]";
+        for (content, a, inner) in [
+            ("/A Do", "/BBox [0 0 100 60]", "/S sh"),
+            ("/A Do", turned, "/S sh"),
+            ("/A Do", "/BBox [0 0 100 100] /Group << /S /Transparency >>", "/S sh"),
+            ("/A Do", whole, "/Faint gs /S sh"),
+            ("/A Do", whole, "/OC /Layer BDC /S sh EMC"),
+            ("/A Do", whole, "/Span /Layer BDC /S sh EMC"),
+            ("/A Do", whole, "/S sh 0 0 10 10 re f"),
+            ("/A Do 0 0 10 10 re f", whole, "/S sh"),
+        ] {
+            let (_, path) = wrapped(content, a, whole, inner);
+            assert_ne!(path, Some(RenderPath::PsShading), "{content} {a} {inner}");
+        }
+    }
+
+    fn scan(resources: &str, content: &str, extra: &[String]) -> (bool, bool) {
+        let doc = FastPdf::open(page(resources, content, extra)).unwrap();
+        let page = &doc.pdf().pages()[0];
+        let mut scan = VectorScan::new();
+        let pen = Pen::new(Affine::IDENTITY);
+        scan.read(page.typed_operations(), page.resources(), pen, 0);
+        let dash = page_has_subpixel_dash(page, Affine::IDENTITY);
+        (scan.wants_graphics(), dash)
+    }
+
+    #[test]
+    fn both_scans_agree_on_what_a_fine_dash_is() {
+        for (content, fine) in [
+            ("[.1 .1] 0 d 2 w 0 0 m 9 0 l S", true),
+            // An odd array takes two passes to repeat.
+            ("[.5] 0 d 2 w 0 0 m 9 0 l S", false),
+            ("[.3] 0 d 2 w 0 0 m 9 0 l S", true),
+            // The transform at the stroke counts, not the one at `d`.
+            ("[.1 .1] 0 d 2 w 9 0 0 9 0 0 cm 0 0 m 9 0 l S", false),
+            ("q [.1 .1] 0 d Q 2 w 0 0 m 9 0 l S", false),
+        ] {
+            assert_eq!(scan("", content, &[]), (fine, fine), "{content}");
+        }
+    }
+
+    #[test]
+    fn the_scan_reads_plain_forms_as_part_of_the_page() {
+        let states = "/ExtGState << /N << /SA true >> /Faint << /CA .5 >> >>";
+        let resources = format!("{states} /XObject << /F 5 0 R >>");
+        let line = "/N gs 2 w 0 0 m 9 0 l S";
+        for (page, entries, inner, graphics) in [
+            ("[.1 .1] 0 d /F Do", "", line, true),
+            ("[1 1] 0 d /F Do", "/Matrix [.1 0 0 .1 0 0]", line, true),
+            ("[9 9] 0 d /F Do", "", line, false),
+            ("[.1 .1] 0 d /F Do", "/Group << /S /Transparency >>", line, false),
+            ("[.1 .1] 0 d /F Do", "/OC << /Type /OCG /Name (L) >>", line, false),
+            ("[.1 .1] 0 d /F Do", "", "/Faint gs 2 w 0 0 m 9 0 l S", false),
+            ("[.1 .1] 0 d /F Do", "", "/OC /L BDC 2 w 0 0 m 9 0 l S EMC", false),
+            // It invokes itself for ever.
+            ("[.1 .1] 0 d /F Do", "", "2 w 0 0 m 9 0 l S /F Do", false),
+        ] {
+            let form = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] {entries} \
+                 /Resources << {states} /XObject << /F 5 0 R >> >>"
+            );
+            let (wants, _) = scan(&resources, page, &[stream(&form, inner)]);
+            assert_eq!(wants, graphics, "{page} {entries} {inner}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 
 use hayro::hayro_syntax::content::{ops::TypedInstruction, TypedIter};
 use hayro::hayro_syntax::object::{Name, Object};
-use hayro::hayro_syntax::page::Page;
+use hayro::hayro_syntax::page::Resources;
 use hayro::vello_cpu::kurbo::{Affine, Rect};
 
 use super::canvas::Canvas;
@@ -39,6 +39,12 @@ impl Labels {
         }
     }
 
+    /// Names may stand for other fonts from here on: the resources changed.
+    pub(super) fn forget(&mut self) {
+        self.name.clear();
+        self.simple = false;
+    }
+
     pub(super) fn begin(&mut self) {
         self.matrix = Some(Affine::IDENTITY);
         self.show = None;
@@ -46,15 +52,17 @@ impl Labels {
 
     pub(super) fn observe(&mut self, op: &[u8], args: &[f64], raw: std::ops::Range<usize>) {
         let Some(matrix) = self.matrix else { return };
-        // A single show with the default spacing, horizontal scale and
-        // rise. Leave multi-show text, leading and adjustments to hayro.
+        // A single show, placed by a matrix. Leave multi-show text, line
+        // breaks and adjustments to hayro.
         if self.show.is_some() {
             self.matrix = None;
             return;
         }
         match (op, args) {
-            (b"Tf", _) => {}
-            (b"Td", &[x, y]) => self.matrix = Some(matrix * Affine::translate((x, y))),
+            // The caller does not ask for a label to be drawn unless the
+            // spacing, scale and rise in force have their initial values.
+            (b"Tf" | b"TL" | b"Tc" | b"Tw" | b"Tz" | b"Ts", _) => {}
+            (b"Td" | b"TD", &[x, y]) => self.matrix = Some(matrix * Affine::translate((x, y))),
             (b"Tm", &[a, b, c, d, e, f]) => self.matrix = Some(Affine::new([a, b, c, d, e, f])),
             (b"Tj" | b"TJ", _) if raw.len() <= 4096 => self.show = Some(raw),
             _ => self.matrix = None,
@@ -77,9 +85,11 @@ impl Labels {
         Some(())
     }
 
+    /// Advances are the font's own, so this is only for text without
+    /// character or word spacing, horizontal scaling or rise.
     pub(super) fn draw(
         &mut self,
-        page: &Page<'_>,
+        resources: &Resources<'_>,
         canvas: &mut Canvas,
         ctm: Affine,
         name: &[u8],
@@ -101,7 +111,7 @@ impl Labels {
             self.name.extend_from_slice(name);
             self.glyphs.fill(None);
             self.simple = Name::new(name)
-                .and_then(|n| page.resources().get_font(&n))
+                .and_then(|n| resources.get_font(&n))
                 .and_then(|d| d.get::<Name<'_>>(b"Subtype"))
                 .is_some_and(|kind| matches!(kind.as_ref(), b"Type1" | b"MMType1" | b"TrueType"));
         }

@@ -30,6 +30,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use hayro::hayro_interpret::font::Glyph;
+use hayro::hayro_interpret::pattern::{Pattern, ShadingPattern};
 use hayro::hayro_interpret::{
     interpret, BlendMode, CacheKey, ClipPath, Context as InterpretContext, Device, FillRule,
     GlyphDrawMode, Image as InterpretImage, InterpreterCache, InterpreterSettings, Paint,
@@ -41,18 +42,22 @@ use hayro::hayro_syntax::object::dict::keys;
 use hayro::hayro_syntax::object::{Array, Dict, Name, Object, Rect as PdfRect, Stream};
 use hayro::hayro_syntax::page::{Page, Resources};
 use hayro::hayro_syntax::xref::XRef;
-use hayro::vello_cpu::color::AlphaColor;
+use hayro::vello_cpu::color::{AlphaColor, Srgb};
 use hayro::vello_cpu::kurbo::{Affine, BezPath, Cap, Join, Point, Rect, Shape, Stroke};
-use hayro::vello_cpu::peniko::Fill as VelloFill;
-use hayro::vello_cpu::{PaintType, Pixmap, RenderContext, RenderSettings as VelloSettings};
+use hayro::vello_cpu::peniko::{Fill as VelloFill, ImageQuality, ImageSampler};
+use hayro::vello_cpu::{
+    Image as VelloImage, ImageSource, PaintType, Pixmap, RenderContext,
+    RenderSettings as VelloSettings,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
 use crate::error::Result;
 use crate::settled::SettledContext;
 use crate::pdf_fast::{
-    affine_from_pdf_array, cmyk_to_rgb, count_form_nodes, device_components_to_rgb,
+    affine_from_pdf_array, cmyk_to_rgb, count_form_nodes, device_components_to_rgb, gap_cap_alpha,
     is_device_color_space, max_scale_factor, parse_ps_shading, render_shadings_into,
+    subpixel_dash_alpha,
 };
 use crate::raster::Raster;
 
@@ -312,6 +317,9 @@ pub(crate) fn try_render_form_dag(
     let mut clipped = false;
     let mut clip_stack: Vec<bool> = Vec::new();
     let mut painted_before = false;
+    // How many of the page's own `sh` are on the canvas already, and so must
+    // not be drawn again with the overlay.
+    let mut canvas_shadings = 0usize;
 
     let mut piter = TypedIter::new(page_stream);
     while let Some(inst) = piter.next() {
@@ -369,9 +377,23 @@ pub(crate) fn try_render_form_dag(
                 );
             }
             TypedInstruction::Shading(sh) => {
-                let parsed = parse_ps_shading(page.resources(), &sh.0, state.ctm);
-                tex_cache.declined |= clipped || !matches!(parsed, Ok(Some(_)));
-                if let Ok(Some(parsed)) = parsed {
+                // One that comes before everything the overlay holds belongs
+                // under it, on the canvas. Any other, and any the canvas
+                // cannot draw, is the overlay's, which like all of it must
+                // then come after the last baked form.
+                let parsed = if painted_before || clipped || state.smask.is_some() {
+                    None
+                } else {
+                    parse_ps_shading(page.resources(), &sh.0, state.ctm)
+                        .ok()
+                        .flatten()
+                };
+                if parsed.is_none() {
+                    has_non_heavy_draw = true;
+                    painted_before = true;
+                }
+                if let Some(parsed) = parsed {
+                    canvas_shadings += 1;
                     let mut sh_rgba = vec![0u8; w * h * 4];
                     render_shadings_into(&[parsed], width, height, &mut sh_rgba);
                     for (dst, src) in canvas.iter_mut().zip(sh_rgba.chunks_exact(4)) {
@@ -431,11 +453,13 @@ pub(crate) fn try_render_form_dag(
     }
 
     // If the page also contains text or non-heavy vector content (e.g. labels
-    // on `infinito`), render a filtered stream with only heavy `Do` calls
-    // blanked out using `hayro_interpret` onto a transparent overlay and
-    // composite it directly on top.
-    if has_non_heavy_draw {
-        let filtered = blank_heavy_do_ops(page_stream, &heavy_names);
+    // on `infinito`), render a filtered stream with only what the canvas
+    // already holds blanked out using `hayro_interpret` onto a transparent
+    // overlay and composite it directly on top.
+    if has_non_heavy_draw && !tex_cache.declined {
+        let Some(filtered) = blank_canvas_ops(page_stream, &heavy_names, canvas_shadings) else {
+            return Ok(None);
+        };
         let w_u16 = u16::try_from(width).unwrap_or(1000);
         let h_u16 = u16::try_from(height).unwrap_or(1000);
         let mut device = OverlayDevice::new(w_u16, h_u16);
@@ -1123,19 +1147,21 @@ fn bake_leaf_form<'a>(
                         ctx.push_clip_path(cp);
                     }
                     ctx.set_transform(st.ctm);
-                    let mut stroke = Stroke::new(st.line_width)
-                        .with_caps(st.cap)
-                        .with_join(st.join)
-                        .with_miter_limit(st.miter_limit);
-                    if !st.dashes.is_empty() {
-                        stroke = stroke.with_dashes(st.dash_offset, st.dashes.clone());
-                    }
-                    ctx.set_stroke(stroke);
+                    let mut dashes = st.dashes.clone();
+                    let scale = max_scale_factor(st.ctm);
+                    let ink = average_fine_dashes(&mut dashes, st.cap, st.line_width, scale);
+                    ctx.set_stroke(
+                        Stroke::new(st.line_width)
+                            .with_caps(st.cap)
+                            .with_join(st.join)
+                            .with_miter_limit(st.miter_limit)
+                            .with_dashes(st.dash_offset, dashes),
+                    );
                     ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
                         (st.stroke_rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                         (st.stroke_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                         (st.stroke_rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (st.stroke_alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        ((st.stroke_alpha * ink).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                     )));
                     ctx.stroke_path(&path);
                     for _ in 0..st.clips.len() {
@@ -1228,6 +1254,21 @@ fn bake_leaf_form<'a>(
     }
 
     out
+}
+
+/// Replace a dash pattern too fine to resolve by a solid line, returning the
+/// opacity that line needs to leave the same ink. Any other pattern is left
+/// alone, at full opacity.
+///
+/// Dashing a line costs memory for every dash, and a pattern finer than a
+/// pixel has as many as its author cares to ask for.
+fn average_fine_dashes(dashes: &mut Vec<f64>, cap: Cap, line_width: f64, device_scale: f64) -> f32 {
+    let Some(duty) = subpixel_dash_alpha(dashes, device_scale) else {
+        return 1.0;
+    };
+    let ink = duty + gap_cap_alpha(dashes, cap, line_width);
+    dashes.clear();
+    ink.min(1.0) as f32
 }
 
 /// Evaluate ISO 32000-1 §8.7.4.5.4 (ShadingType 2 Axial) and §8.7.4.5.5
@@ -1832,10 +1873,18 @@ fn set_sat(mut c: [f32; 3], s: f32) -> [f32; 3] {
 // Filtered Page Overlay (Text & Non-Heavy Vectors via `hayro_interpret`)
 // ============================================================================
 
-/// Replace `/HeavyName Do` invocations in a PDF content stream with ASCII
-/// spaces so `hayro_interpret` renders text and ordinary paths without
-/// expanding the heavy Form XObjects already composited above.
-fn blank_heavy_do_ops(stream: &[u8], heavy_names: &HashSet<Vec<u8>>) -> Vec<u8> {
+/// Replace `/HeavyName Do` invocations, and the first `shadings` uses of
+/// `/Name sh`, in a PDF content stream with ASCII spaces so `hayro_interpret`
+/// renders text and ordinary paths without repeating what is already on the
+/// canvas.
+///
+/// `None` if the stream does not hold that many `sh`: this scan and the
+/// interpreter then read it differently, and which to blank is anyone's guess.
+fn blank_canvas_ops(
+    stream: &[u8],
+    heavy_names: &HashSet<Vec<u8>>,
+    mut shadings: usize,
+) -> Option<Vec<u8>> {
     let mut out = stream.to_vec();
     let len = out.len();
     let mut i = 0usize;
@@ -1882,8 +1931,8 @@ fn blank_heavy_do_ops(stream: &[u8], heavy_names: &HashSet<Vec<u8>>) -> Vec<u8> 
                 while i < len && !is_delim(out[i]) {
                     i += 1;
                 }
-                let name = &out[name_start..i];
-                if heavy_names.contains(name) {
+                let heavy = heavy_names.contains(&out[name_start..i]);
+                if heavy || shadings > 0 {
                     let mut j = i;
                     // Skip whitespace and inline comments between `/Name` and `Do`.
                     while j < len {
@@ -1897,11 +1946,11 @@ fn blank_heavy_do_ops(stream: &[u8], heavy_names: &HashSet<Vec<u8>>) -> Vec<u8> 
                             break;
                         }
                     }
-                    if j + 2 <= len
-                        && out[j] == b'D'
-                        && out[j + 1] == b'o'
-                        && (j + 2 == len || is_delim(out[j + 2]))
-                    {
+                    let ends = j + 2 <= len && (j + 2 == len || is_delim(out[j + 2]));
+                    let is_do = ends && heavy && &out[j..j + 2] == b"Do";
+                    let is_sh = ends && shadings > 0 && &out[j..j + 2] == b"sh";
+                    if is_do || is_sh {
+                        shadings -= usize::from(is_sh);
                         for b in &mut out[start..j + 2] {
                             *b = b' ';
                         }
@@ -1913,7 +1962,7 @@ fn blank_heavy_do_ops(stream: &[u8], heavy_names: &HashSet<Vec<u8>>) -> Vec<u8> 
         }
     }
 
-    out
+    (shadings == 0).then_some(out)
 }
 
 /// Transparent-background `hayro_interpret::Device` for rendering page text
@@ -1923,7 +1972,8 @@ struct OverlayDevice {
     width: u16,
     height: u16,
     outline_cache: HashMap<u128, Rc<BezPath>>,
-    clip_depth: usize,
+    /// For each clip in force, the bounds of what it and those below it leave.
+    clip_bounds: Vec<Rect>,
     /// Set when the page asked for something this device leaves out.
     undrawn: bool,
 }
@@ -1935,9 +1985,66 @@ impl OverlayDevice {
             width,
             height,
             outline_cache: HashMap::new(),
-            clip_depth: 0,
+            clip_bounds: Vec::new(),
             undrawn: false,
         }
+    }
+
+    /// The part of the canvas a drawing can still reach.
+    fn visible(&self) -> Rect {
+        let canvas = Rect::new(0.0, 0.0, self.width.into(), self.height.into());
+        self.clip_bounds.last().copied().unwrap_or(canvas)
+    }
+
+    /// Paint with `shading`, faded by `ink`, what is drawn next under
+    /// `transform` inside `bounds`, which are in device space.
+    ///
+    /// The shading is sampled once per device pixel, at its centre, in a
+    /// pixmap laid exactly over the pixels it is for, so nothing resamples it
+    /// and its detail is the page's own. `false` if there is nothing to draw.
+    fn set_shading_paint(
+        &mut self,
+        shading: &ShadingPattern,
+        transform: Affine,
+        bounds: Rect,
+        ink: f32,
+    ) -> bool {
+        // Inside the canvas, whose edges are whole pixels, rounding outwards
+        // cannot leave it.
+        let area = bounds.intersect(self.visible()).expand();
+        let (w, h) = (area.width() as usize, area.height() as usize);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let to_user = transform.inverse();
+        if !to_user.is_finite() {
+            self.undrawn = true;
+            return false;
+        }
+
+        let encoded = shading.encode();
+        let mut samples = vec![[0.0f32; 4]; w * h];
+        for_each_row_mut(&mut samples, w, |y, row| {
+            for (x, sample) in row.iter_mut().enumerate() {
+                let centre = Point::new(area.x0 + x as f64 + 0.5, area.y0 + y as f64 + 0.5);
+                *sample = encoded.sample(encoded.base_transform * centre);
+                sample[3] *= ink;
+            }
+        });
+        let pixels = samples
+            .into_iter()
+            .map(|c| AlphaColor::<Srgb>::new(c).premultiply().to_rgba8())
+            .collect();
+        self.ctx
+            .set_paint_transform(to_user * Affine::translate((area.x0, area.y0)));
+        self.ctx.set_paint(PaintType::Image(VelloImage {
+            image: ImageSource::Pixmap(Arc::new(Pixmap::from_parts(pixels, w as u16, h as u16))),
+            sampler: ImageSampler {
+                quality: ImageQuality::Low,
+                ..ImageSampler::default()
+            },
+        }));
+        true
     }
 
     fn finish_premul(mut self) -> Vec<[f32; 4]> {
@@ -1976,18 +2083,68 @@ impl<'a> Device<'a> for OverlayDevice {
         paint: &Paint<'a>,
         draw_mode: &PathDrawMode,
     ) {
-        let Paint::Color(color) = paint else {
-            self.undrawn = true;
-            return;
-        };
-        let rgba8 = color.to_rgba().to_rgba8();
-        if rgba8[3] == 0 {
-            return;
+        // How far past the path its paint can land, in device pixels.
+        let mut reach = 0.0;
+        let mut ink = 1.0;
+        if let PathDrawMode::Stroke(props) = draw_mode {
+            let scale = max_scale_factor(transform).max(1e-12);
+            // A line thinner than a pixel covers that much less of it. Only
+            // a width of nought asks for the thinnest line there is, one
+            // pixel, as does the width `hayro` strokes with where a filled
+            // path has none.
+            let width = if props.line_width <= 0.001 {
+                1.0 / scale
+            } else {
+                props.line_width as f64
+            };
+            let mut dashes: Vec<f64> = props.dash_array.iter().map(|&v| v as f64).collect();
+            ink = average_fine_dashes(&mut dashes, props.line_cap, width, scale);
+            // A mitre reaches its limit, and a square cap its diagonal.
+            let furthest = match props.line_join {
+                Join::Miter => (props.miter_limit as f64).max(std::f64::consts::SQRT_2),
+                _ => std::f64::consts::SQRT_2,
+            };
+            // `scale` is that of the longer axis; skewed, the two can add up.
+            reach = 0.5 * width * scale * std::f64::consts::SQRT_2 * furthest;
+            self.ctx.set_stroke(
+                Stroke::new(width)
+                    .with_caps(props.line_cap)
+                    .with_join(props.line_join)
+                    .with_miter_limit(props.miter_limit as f64)
+                    .with_dashes(props.dash_offset as f64, dashes),
+            );
+        }
+
+        // A shading's `/BBox` is a clip on everything painted with it.
+        let mut shading_clip = None;
+        match paint {
+            Paint::Color(color) => {
+                let [r, g, b, a] = color.to_rgba().to_rgba8();
+                let a = (a as f32 * ink + 0.5) as u8;
+                if a == 0 {
+                    return;
+                }
+                self.ctx
+                    .set_paint(PaintType::Solid(AlphaColor::from_rgba8(r, g, b, a)));
+            }
+            Paint::Pattern(pattern) => {
+                let Pattern::Shading(shading) = pattern.as_ref() else {
+                    self.undrawn = true;
+                    return;
+                };
+                let bounds = (transform * path).control_box().inflate(reach, reach);
+                if !self.set_shading_paint(shading, transform, bounds, ink) {
+                    return;
+                }
+                shading_clip = shading.shading.clip_path.as_ref();
+            }
+        }
+        if let Some(clip) = shading_clip {
+            self.ctx.set_transform(Affine::IDENTITY);
+            self.ctx.set_fill_rule(VelloFill::NonZero);
+            self.ctx.push_clip_path(clip);
         }
         self.ctx.set_transform(transform);
-        self.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-            rgba8[0], rgba8[1], rgba8[2], rgba8[3],
-        )));
         match draw_mode {
             PathDrawMode::Fill(rule) => {
                 self.ctx.set_fill_rule(match rule {
@@ -1996,21 +2153,12 @@ impl<'a> Device<'a> for OverlayDevice {
                 });
                 self.ctx.fill_path(path);
             }
-            PathDrawMode::Stroke(stroke_props) => {
-                let scale = max_scale_factor(transform).max(1e-12);
-                let mut stroke = Stroke::new((stroke_props.line_width as f64).max(0.5 / scale))
-                    .with_caps(stroke_props.line_cap)
-                    .with_join(stroke_props.line_join)
-                    .with_miter_limit(stroke_props.miter_limit as f64);
-                if !stroke_props.dash_array.is_empty() {
-                    let dashes: Vec<f64> =
-                        stroke_props.dash_array.iter().map(|&v| v as f64).collect();
-                    stroke = stroke.with_dashes(stroke_props.dash_offset as f64, dashes);
-                }
-                self.ctx.set_stroke(stroke);
-                self.ctx.stroke_path(path);
-            }
+            PathDrawMode::Stroke(_) => self.ctx.stroke_path(path),
         }
+        if shading_clip.is_some() {
+            self.ctx.pop_clip_path();
+        }
+        self.ctx.reset_paint_transform();
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
@@ -2020,13 +2168,13 @@ impl<'a> Device<'a> for OverlayDevice {
             FillRule::EvenOdd => VelloFill::EvenOdd,
         });
         self.ctx.push_clip_path(&clip_path.path);
-        self.clip_depth += 1;
+        let bounds = self.visible().intersect(clip_path.path.control_box());
+        self.clip_bounds.push(bounds);
     }
 
     fn pop_clip_path(&mut self) {
-        if self.clip_depth > 0 {
+        if self.clip_bounds.pop().is_some() {
             self.ctx.pop_clip_path();
-            self.clip_depth -= 1;
         }
     }
 
@@ -2057,30 +2205,427 @@ impl<'a> Device<'a> for OverlayDevice {
             self.undrawn = true;
             return;
         };
-        let Paint::Color(color) = paint else {
-            self.undrawn = true;
-            return;
-        };
-        let rgba8 = color.to_rgba().to_rgba8();
-        if rgba8[3] == 0 {
-            return;
-        }
-        let full = transform * glyph_transform;
         let id = o.identifier().cache_key();
         let outline = self
             .outline_cache
             .entry(id)
             .or_insert_with(|| Rc::new(o.outline()))
             .clone();
-        self.ctx.set_transform(full);
-        self.ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-            rgba8[0], rgba8[1], rgba8[2], rgba8[3],
-        )));
-        self.ctx.set_fill_rule(VelloFill::NonZero);
-        self.ctx.fill_path(outline.as_ref());
+        self.draw_path(
+            &outline,
+            transform * glyph_transform,
+            paint,
+            &PathDrawMode::Fill(FillRule::NonZero),
+        );
     }
 
     fn draw_image(&mut self, _image: InterpretImage<'a, '_>, _transform: Affine) {
         self.undrawn = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hayro::hayro_syntax::Pdf;
+    use hayro::{RenderCache, RenderSettings};
+    use std::time::{Duration, Instant};
+
+    /// Device pixels along each side of the page, which is 200 units square.
+    const SIDE: u32 = 400;
+    /// Where the baked forms go: the top left quarter, in device pixels.
+    const BAKED: (u32, u32, u32, u32) = (0, 0, 200, 200);
+    /// Everything below them.
+    const BELOW: (u32, u32, u32, u32) = (0, 204, 400, 400);
+
+    const HEAVY: &str = "q .1 0 0 .1 0 100 cm /Heavy Do Q ";
+
+    fn stream(dict: &str, data: &str) -> String {
+        format!(
+            "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+    }
+
+    /// A page whose `/Heavy` is four levels of forms, five to a level, over a
+    /// green leaf. Besides the graphics `states`, it has the shadings `/Axial`,
+    /// `/Radial`, `/Boxed` and `/Fn`, and the first three as patterns too.
+    fn page(content: &str, states: &str, leaf: &str) -> Pdf {
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 1000 1000]";
+        let ramp = "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>";
+        let axial = format!("/ShadingType 2 /ColorSpace /DeviceRGB /Coords [20 0 180 40] {ramp}");
+        let radial = format!(
+            "/ShadingType 3 /ColorSpace /DeviceRGB /Coords [60 50 5 90 50 45] {ramp} /Extend [true false]"
+        );
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_string(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << \
+                 /XObject << /Heavy 14 0 R /Leaf 15 0 R >> \
+                 /Shading << /Axial 5 0 R /Radial 6 0 R /Boxed 7 0 R /Fn 8 0 R >> \
+                 /Pattern << /PAxial << /PatternType 2 /Shading 5 0 R >> \
+                 /PRadial << /PatternType 2 /Shading 6 0 R /Matrix [1.5 .2 0 1 -20 0] >> \
+                 /PBoxed << /PatternType 2 /Shading 7 0 R >> /Tiles 16 0 R >> \
+                 /ExtGState << /Half << /ca .5 /CA .5 >> {states} >> >> >>"
+            ),
+            stream("", content),
+            format!("<< {axial} /Extend [true true] >>"),
+            format!("<< {radial} >>"),
+            format!("<< {axial} /BBox [50 20 120 70] /Extend [true true] >>"),
+            "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 200 0 200] /Function 9 0 R >>"
+                .to_string(),
+            stream(
+                "/FunctionType 4 /Domain [0 200 0 200] /Range [0 1 0 1 0 1]",
+                "{ 8 mul sin 1 add 2 div exch 8 mul sin 1 add 2 div 0.25 }",
+            ),
+            stream(form, leaf),
+        ];
+        for level in 11..=14 {
+            objects.push(stream(
+                &format!(
+                    "{form} /Resources << /XObject << /F {} 0 R >> >>",
+                    level - 1
+                ),
+                "q .5 0 0 .5 0 0 cm /F Do Q q .5 0 0 .5 500 0 cm /F Do Q \
+                 q .5 0 0 .5 0 500 cm /F Do Q q .5 0 0 .5 500 500 cm /F Do Q \
+                 q .5 0 0 .5 250 250 cm /F Do Q",
+            ));
+        }
+        // The shape the hardened page draws once, large and turned.
+        objects.push(stream(
+            &format!("{form} /Resources << /Shading << /Fn 8 0 R >> >>"),
+            "q 100 5 m 195 100 l 100 195 l 5 100 l h W n /Fn sh Q",
+        ));
+        objects.push(stream(
+            "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 \
+             /Resources << >>",
+            "1 0 0 rg 0 0 5 5 re f",
+        ));
+
+        objects.push(stream(
+            &format!("{form} /Group << /S /Transparency /CS /DeviceGray >>"),
+            "1 g 0 0 1000 1000 re f",
+        ));
+
+        let mut out = String::from("%PDF-1.7\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+        }
+        let xref = out.len();
+        out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for offset in offsets {
+            out += &format!("{offset:010} 00000 n \n");
+        }
+        out += &format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        );
+        Pdf::new(Arc::new(out.into_bytes())).expect("a well-formed document")
+    }
+
+    const GREEN_LEAF: &str = "0 .6 0 rg 0 0 1000 1000 re f";
+
+    fn plain(content: &str) -> Pdf {
+        page(content, "", GREEN_LEAF)
+    }
+
+    fn cached(pdf: &Pdf) -> Option<Vec<u8>> {
+        let k = f64::from(SIDE) / 200.0;
+        let base = Affine::new([k, 0.0, 0.0, -k, 0.0, f64::from(SIDE)]);
+        try_render_form_dag(&pdf.pages()[0], pdf.xref(), base, SIDE, SIDE)
+            .expect("no error")
+            .map(|raster| raster.rgba)
+    }
+
+    fn stock(pdf: &Pdf) -> Vec<u8> {
+        let k = SIDE as f32 / 200.0;
+        let settings = RenderSettings {
+            x_scale: k,
+            y_scale: k,
+            width: Some(SIDE as u16),
+            height: Some(SIDE as u16),
+            bg_color: AlphaColor::from_rgba8(255, 255, 255, 255),
+        };
+        let page = &pdf.pages()[0];
+        hayro::render(
+            page,
+            &RenderCache::new(),
+            &InterpreterSettings::default(),
+            &settings,
+        )
+        .data_as_u8_slice()
+        .to_vec()
+    }
+
+    fn pixels(image: &[u8], area: (u32, u32, u32, u32)) -> impl Iterator<Item = [f64; 3]> + '_ {
+        let (x0, y0, x1, y1) = area;
+        (y0..y1).flat_map(move |y| {
+            (x0..x1).map(move |x| {
+                let i = ((y * SIDE + x) * 4) as usize;
+                [image[i], image[i + 1], image[i + 2]].map(f64::from)
+            })
+        })
+    }
+
+    /// Mean level of each channel over an area.
+    fn mean(image: &[u8], area: (u32, u32, u32, u32)) -> [f64; 3] {
+        let (mut sum, mut n) = ([0.0; 3], 0.0);
+        for p in pixels(image, area) {
+            (0..3).for_each(|c| sum[c] += p[c]);
+            n += 1.0;
+        }
+        sum.map(|v| v / n)
+    }
+
+    /// Mean difference per channel over an area.
+    fn difference(a: &[u8], b: &[u8], area: (u32, u32, u32, u32)) -> f64 {
+        let (mut sum, mut n) = (0.0, 0.0);
+        for (p, q) in pixels(a, area).zip(pixels(b, area)) {
+            sum += (0..3).map(|c| (p[c] - q[c]).abs()).sum::<f64>();
+            n += 3.0;
+        }
+        sum / n
+    }
+
+    fn assert_levels(got: [f64; 3], want: [f64; 3], within: f64, what: &str) {
+        let close = (0..3).all(|c| (got[c] - want[c]).abs() <= within);
+        assert!(close, "{what}: got {got:?}, wanted about {want:?}");
+    }
+
+    #[test]
+    fn shaded_paint_over_baked_forms_is_the_paint_hayro_draws() {
+        for (what, content) in [
+            ("axial fill", "/Pattern cs /PAxial scn 10 10 180 80 re f"),
+            (
+                "radial fill, turned",
+                "/Pattern cs /PRadial scn q .9 .3 -.3 .9 20 0 cm 10 10 130 60 re f Q",
+            ),
+            (
+                "even-odd fill",
+                "/Pattern cs /PAxial scn 10 10 180 80 re 40 30 100 40 re f*",
+            ),
+            ("shading box", "/Pattern cs /PBoxed scn 10 10 180 80 re f"),
+            (
+                "faded fill",
+                "/Half gs /Pattern cs /PAxial scn 10 10 180 80 re f",
+            ),
+            (
+                "stroke",
+                "/Pattern CS /PAxial SCN 14 w 1 J 20 20 m 100 85 l 180 20 l S",
+            ),
+            (
+                "sh in a clip",
+                "q 100 5 m 180 50 l 100 95 l 20 50 l h W n /Axial sh Q",
+            ),
+            ("faded sh", "/Half gs q 20 10 90 70 re W n /Radial sh Q"),
+            ("sh in a turned form", "q .35 .3 -.3 .35 90 0 cm /Leaf Do Q"),
+            (
+                "paint above and below",
+                "1 1 0 rg 0 0 90 90 re f /Pattern cs /PAxial scn \
+              30 30 100 40 re f 0 g 60 0 20 60 re f",
+            ),
+        ] {
+            let pdf = plain(&format!("{HEAVY} {content}"));
+            let got = cached(&pdf).unwrap_or_else(|| panic!("{what}: declined"));
+            let want = stock(&pdf);
+            let blank = vec![255u8; got.len()];
+            assert!(
+                difference(&want, &blank, BELOW) > 5.0,
+                "{what}: an empty test"
+            );
+            let off = difference(&got, &want, BELOW);
+            assert!(off < 1.0, "{what}: {off} levels from hayro");
+            assert_levels(mean(&got, BAKED), [0.0, 153.0, 0.0], 2.0, "the forms");
+        }
+    }
+
+    /// The shading's own detail, not a resampling of it.
+    #[test]
+    fn a_shaded_form_is_as_sharp_as_its_function() {
+        let pdf = plain(&format!("{HEAVY} q .5 0 0 .5 0 0 cm /Leaf Do Q"));
+        let got = cached(&pdf).expect("accepted");
+        // Unit space is one device pixel here, and y runs the other way.
+        for (x, y) in [(100u32, 100u32), (60, 100), (99, 47), (123, 131)] {
+            let wave = |v: u32| {
+                let degrees = (f64::from(v) + 0.5) * 8.0;
+                (degrees.to_radians().sin() + 1.0) / 2.0 * 255.0
+            };
+            let i = (((SIDE - 1 - y) * SIDE + x) * 4) as usize;
+            let pixel = [got[i], got[i + 1], got[i + 2]].map(f64::from);
+            assert_levels(
+                pixel,
+                [wave(y), wave(x), 63.75],
+                1.5,
+                "a pixel of the function",
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_shading_keeps_its_place_in_the_paint_order() {
+        // Under the forms and the rectangle: the canvas has it, so the
+        // overlay must not lay it over them again.
+        let under = plain(&format!(
+            "/Fn sh % /Fn sh\n {HEAVY} 1 1 0 rg 0 0 100 100 re f"
+        ));
+        let got = cached(&under).expect("accepted");
+        assert_levels(mean(&got, BAKED), [0.0, 153.0, 0.0], 2.0, "forms over sh");
+        assert_levels(
+            mean(&got, (0, 204, 200, 400)),
+            [255.0, 255.0, 0.0],
+            1.0,
+            "fill over sh",
+        );
+        assert!(difference(&got, &stock(&under), BELOW) < 1.0);
+
+        // Over the rectangle, which is in the overlay.
+        let over = plain(&format!("{HEAVY} 1 1 0 rg 0 0 200 90 re f /Fn sh"));
+        let got = cached(&over).expect("accepted");
+        assert!(difference(&got, &stock(&over), (0, 0, SIDE, SIDE)) < 1.0);
+
+        // Between a drawing and the forms, neither layer can hold it.
+        assert!(cached(&plain(&format!("0 0 50 50 re f /Fn sh {HEAVY}"))).is_none());
+        assert!(cached(&plain(&format!("q 0 0 50 50 re W n /Fn sh Q {HEAVY}"))).is_none());
+    }
+
+    #[test]
+    fn a_paint_the_overlay_lacks_still_declines_the_page() {
+        let states = "/Masked << /SMask << /S /Alpha /G 17 0 R >> >> \
+                      /Multiply << /BM /Multiply >>";
+        for (content, states) in [
+            ("/Pattern cs /Tiles scn 0 0 90 90 re f", ""),
+            ("/Masked gs /Pattern cs /PAxial scn 0 0 90 90 re f", states),
+            ("/Multiply gs q 0 0 90 90 re W n /Axial sh Q", states),
+        ] {
+            let pdf = page(&format!("{HEAVY} {content}"), states, GREEN_LEAF);
+            assert!(cached(&pdf).is_none(), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_thin_line_over_baked_forms_covers_its_own_width() {
+        // Two device pixels to the unit. Fifty lines share the band.
+        let tone = |width: &str| {
+            let lines: String = (0..50)
+                .map(|i| format!("0 {0} m 200 {0} l ", 10.0 + 0.8 * f64::from(i)))
+                .collect();
+            let pdf = plain(&format!("{HEAVY} 0 G {width} w {lines} S"));
+            255.0 - mean(&cached(&pdf).expect("accepted"), (0, 310, 400, 370))[0]
+        };
+        // Lines are 1.6 pixels apart.
+        assert!(
+            (tone(".1") - 255.0 * 0.2 / 1.6).abs() < 3.0,
+            "{}",
+            tone(".1")
+        );
+        assert!((tone("0") - 255.0 * 1.0 / 1.6).abs() < 3.0, "{}", tone("0"));
+    }
+
+    #[test]
+    fn blanking_removes_only_what_the_canvas_holds() {
+        let heavy = HashSet::from([b"H".to_vec()]);
+        let text = |s: &str, n| {
+            blank_canvas_ops(s.as_bytes(), &heavy, n).map(|v| String::from_utf8(v).unwrap())
+        };
+        assert_eq!(text("/S sh /H Do /S sh", 1).unwrap(), "            /S sh");
+        assert_eq!(text("/H Do /L Do /S sh", 0).unwrap(), "      /L Do /S sh");
+        assert_eq!(text("(/S sh) Tj /S shx", 0).unwrap(), "(/S sh) Tj /S shx");
+        assert_eq!(text("(/S sh) Tj /S shx", 1), None);
+    }
+
+    #[test]
+    fn a_dash_storm_over_baked_forms_is_its_average_tone() {
+        // Expanded, each of these lines would be two hundred million dashes.
+        for (cap, share) in [(0, 0.25), (2, 1.0)] {
+            let content = format!(
+                "{HEAVY} 0 0 1 RG {cap} J 20 w [.00000025 .00000075] 0 d 0 50 m 200 50 l S"
+            );
+            let started = Instant::now();
+            let got = cached(&plain(&content)).expect("accepted");
+            assert!(started.elapsed() < Duration::from_secs(20));
+            let rest = 255.0 * (1.0 - share);
+            assert_levels(
+                mean(&got, (10, 285, 390, 315)),
+                [rest, rest, 255.0],
+                1.0,
+                "storm",
+            );
+            assert_levels(
+                mean(&got, (10, 340, 390, 400)),
+                [255.0; 3],
+                0.0,
+                "beside it",
+            );
+        }
+        // The same average, of a shading.
+        let content = format!(
+            "{HEAVY} /Pattern CS /PAxial SCN 20 w [.00000025 .00000075] 0 d 0 50 m 200 50 l S"
+        );
+        let solid = cached(&plain(&content.replace("[.00000025 .00000075]", "[]"))).unwrap();
+        let got = cached(&plain(&content)).expect("accepted");
+        let band = (10, 285, 390, 315);
+        let want = mean(&solid, band).map(|v| 255.0 - (255.0 - v) * 0.25);
+        assert_levels(mean(&got, band), want, 1.5, "shaded storm");
+    }
+
+    #[test]
+    fn a_dash_storm_in_a_cached_leaf_is_its_average_tone() {
+        let leaf = |dash: &str| format!("0 0 1 RG 1000 w {dash} 0 d 0 500 m 1000 500 l S");
+        let bake = |leaf: &str| {
+            let pdf = page(HEAVY, "", leaf);
+            let page = &pdf.pages()[0];
+            let mut declined = false;
+            let bbox = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+            let tex = bake_leaf_form(
+                leaf.as_bytes(),
+                page.resources(),
+                bbox,
+                256,
+                256,
+                &mut declined,
+            );
+            assert!(!declined);
+            (tex, cached(&pdf).expect("accepted"))
+        };
+        let started = Instant::now();
+        let (tex, drawn) = bake(&leaf("[.000001 .000003]"));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        for p in &tex {
+            assert!(
+                (p[3] - 0.25).abs() < 0.01 && (p[2] - p[3]).abs() < 0.01,
+                "{p:?}"
+            );
+        }
+        // Overlapping a quarter at a time, the copies only build up; no gap
+        // is left white, and nothing but blue is laid down.
+        let [r, g, b] = mean(&drawn, (4, 4, 196, 196));
+        assert!((r - g).abs() < 0.5 && r < 200.0 && b > 254.0, "{r} {g} {b}");
+
+        // A pattern the texture can show is still drawn as dashes.
+        let (tex, _) = bake(&leaf("[250 250]"));
+        assert!(tex[128 * 256 + 20][3] > 0.99 && tex[128 * 256 + 90][3] < 0.01);
+    }
+
+    #[test]
+    fn only_dashes_too_fine_to_see_are_averaged() {
+        let mut coarse = vec![3.0, 1.0];
+        assert_eq!(average_fine_dashes(&mut coarse, Cap::Butt, 1.0, 1.0), 1.0);
+        assert_eq!(coarse, [3.0, 1.0]);
+
+        let mut fine = vec![0.1, 0.3];
+        assert!((average_fine_dashes(&mut fine, Cap::Butt, 9.0, 1.0) - 0.25).abs() < 1e-6);
+        assert!(fine.is_empty());
+        // Square caps wider than the gap close it.
+        assert_eq!(
+            average_fine_dashes(&mut vec![0.1, 0.3], Cap::Square, 9.0, 1.0),
+            1.0
+        );
+        assert_eq!(
+            average_fine_dashes(&mut Vec::new(), Cap::Butt, 1.0, 1.0),
+            1.0
+        );
     }
 }
