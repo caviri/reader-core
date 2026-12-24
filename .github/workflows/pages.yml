@@ -30,7 +30,9 @@ jobs:
         uses: jetli/wasm-pack-action@v0.4.0
 
       - name: Build optional WASM module for static demo
-        run: wasm-pack build --target web --out-dir demo/pkg --release --features wasm
+        run: |
+          wasm-pack build --target web --out-dir demo/pkg --release --features wasm --locked
+          cp docs/Adobe-KR-LICENSE.txt docs/DejaVu-LICENSE.txt demo/pkg/
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

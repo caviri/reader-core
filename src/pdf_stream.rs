@@ -2,29 +2,47 @@
 //!
 //! 1. **Deep / Huge Page Trees** (e.g. 1,000,000 pages at tree depth 1,000,000):
 //!    parses classic `xref` tables and compressed `/Type /XRef` streams directly
-//!    from disk, caches decompressed `/Type /ObjStm` buckets in a bounded LRU,
+//!    from disk, caches decompressed `/Type /ObjStm` buckets within a byte budget,
 //!    and walks `/Pages` iteratively (zero recursion) while tracking inherited
-//!    `/MediaBox`, `/CropBox`, `/Rotate`, `/Resources`, and `/UserUnit`.
+//!    `/MediaBox`, `/CropBox`, `/Rotate`, and `/Resources`.
 //!    Materialises just the requested page and its transitive resources into a
 //!    compact standalone 1-page PDF handed straight to [`crate::pdf_fast::FastPdf`].
-//! 2. **Gigapixel Image Streams** (e.g. 46,341 × 46,341 RGB = 6.44 GB raw):
-//!    streams compressed `/Filter /FlateDecode` image bytes straight off disk
-//!    one scanline at a time through `flate2::read::ZlibDecoder` into an exact
-//!    box-filter area-averaged output [`Raster`] using < 50 MB RAM.
+//! 2. **Large image streams**: inflate, reverse optional PNG/TIFF prediction
+//!    and area-average 8-bit Flate images with a bounded scan line buffer.
+//!    The original display list still controls placement, clips and blending.
 
+mod brotli;
+mod fields;
+pub(crate) mod filters;
+mod image;
+pub(crate) mod navigation;
+pub(crate) mod optional;
+mod pipeline;
+#[cfg(feature = "wasm")]
+mod tagged;
+pub(crate) mod transfer;
+mod tree;
+mod unicode;
+
+use hayro::hayro_interpret::InterpreterSettings;
+use image::{HugeFlateImageSpec, SampleAxis, MAX_SAMPLED_BYTES};
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use tree::PageIndex;
 
-use flate2::read::ZlibDecoder;
 use hayro::hayro_syntax::content::ops::TypedInstruction;
 use hayro::hayro_syntax::content::TypedIter;
 use hayro::hayro_syntax::object::Name;
+use hayro::hayro_syntax::PdfData;
 use hayro::vello_cpu::kurbo::Affine;
 
 use crate::error::{ReaderError, Result};
-use crate::pdf_fast::{FastPdf, FastSessionCache, RenderPath};
+use crate::pdf::PageTarget;
+use crate::pdf_fast::{FastPdf, FastSessionCache, ProgramEdits, RenderPath};
 use crate::raster::Raster;
 
 /// Threshold (uncompressed image bytes) above which an `/Image` XObject is
@@ -33,32 +51,41 @@ const HUGE_IMAGE_RAW_BYTES: u64 = 256 * 1024 * 1024;
 
 /// First read of an object's header and dictionary, and how far that read
 /// may grow for an object that does not end inside it.
-const OBJECT_WINDOW_BYTES: u64 = 64 * 1024;
+const OBJECT_WINDOW_BYTES: u64 = 4 * 1024;
 const MAX_OBJECT_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+// On wasm32 the original file, indexes, extracted page, sampled scans,
+// and output arrays share the same 32-bit address space.
+const MAX_OBJECT_CACHE_BYTES: usize = if cfg!(target_arch = "wasm32") {
+    64
+} else {
+    512
+} << 20;
+const MAX_STANDALONE_BYTES: usize = if cfg!(target_arch = "wasm32") {
+    256
+} else {
+    1024
+} << 20;
+const MAX_PAGE_IMAGE_BYTES: u64 = if cfg!(target_arch = "wasm32") { 8 } else { 64 } << 30;
 
 /// How many indirect `/Length` objects may be followed in a row.
 const MAX_LENGTH_INDIRECTION: u32 = 4;
 
 /// Ceiling on a decoded cross-reference stream, whatever the file claims.
-const MAX_XREF_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Decoded metadata for a huge `/Subtype /Image` XObject eligible for
-/// disk-streaming scanline box-filter downscaling.
-#[derive(Clone, Copy, Debug)]
-struct HugeFlateImageSpec {
-    img_w: u32,
-    img_h: u32,
-    comps: usize,
-    stream_offset: u64,
-    stream_len: u64,
-}
+const MAX_XREF_STREAM_BYTES: u64 = if cfg!(target_arch = "wasm32") {
+    128
+} else {
+    1024
+} << 20;
 
 #[derive(Clone, Copy, Debug)]
 enum XRefSlot {
+    /// No entry has been seen yet. Only these slots may inherit from /Prev.
+    Missing,
     Free,
     /// Uncompressed top-level object at byte offset `offset`.
     Raw {
         offset: u64,
+        generation: u16,
     },
     /// Compressed object inside `/Type /ObjStm` `stm_id` at index `idx`.
     Compressed {
@@ -67,12 +94,35 @@ enum XRefSlot {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ObjectRef {
+    id: u32,
+    generation: u16,
+}
+
+impl ObjectRef {
+    fn resolve(self, xref: &[XRefSlot]) -> Option<u32> {
+        let generation = match xref.get(self.id as usize)? {
+            XRefSlot::Raw { generation, .. } => *generation,
+            XRefSlot::Compressed { .. } => 0,
+            XRefSlot::Missing | XRefSlot::Free => return None,
+        };
+        (self.generation == generation).then_some(self.id)
+    }
+}
+
 struct DecodedObjStm {
     /// Contiguous decompressed ObjStm bytes (zero per-object Vec allocation!).
     data: Vec<u8>,
-    /// `(start, end)` byte range inside `data` indexed directly by `idx` from
-    /// `XRefSlot::Compressed { stm_id, idx }`.
-    ranges: Vec<(u32, u32)>,
+    /// (Object number, absolute offset). The next entry gives the end
+    /// of this object, and the last ends with the stream.
+    entries: Vec<(u32, u32)>,
+}
+
+impl DecodedObjStm {
+    fn bytes(&self) -> usize {
+        self.data.capacity() + self.entries.capacity() * size_of::<(u32, u32)>()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,30 +141,74 @@ struct InheritedProps {
     crop_box: Option<Vec<u8>>,
     rotate: Option<Vec<u8>>,
     resources: Option<Vec<u8>>,
-    user_unit: Option<Vec<u8>>,
 }
 
-/// Disk-backed streaming PDF handle for huge (> 128 MB) or deep-tree PDFs.
+/// Resource discovery is only an optimization. If it cannot see every
+/// operator, sample at page resolution instead of losing an image.
+struct ImageScan {
+    targets: HashMap<u32, (u32, u32, Option<Affine>)>,
+    bytes_left: usize,
+    calls_left: usize,
+    max_side: u32,
+}
+
+impl ImageScan {
+    fn record(&mut self, id: u32, ctm: Affine) {
+        let c = ctm.as_coeffs();
+        let side = |extent: f64| (extent.ceil() as u32).clamp(1, self.max_side);
+        let (w, h) = (side(c[0].hypot(c[1])), side(c[2].hypot(c[3])));
+        self.targets
+            .entry(id)
+            .and_modify(|(width, height, placement)| {
+                *width = (*width).max(w);
+                *height = (*height).max(h);
+                *placement = None;
+            })
+            .or_insert((w, h, Some(ctm)));
+    }
+}
+
+trait PdfSource: Read + Seek + Send + Sync {}
+impl<T: Read + Seek + Send + Sync> PdfSource for T {}
+
+/// Seekable PDF reader for large files and deep page trees. The source can
+/// be an owned byte buffer or, on native targets, an open file.
 pub struct StreamingPdf {
-    path: PathBuf,
-    file: File,
+    file: Box<dyn PdfSource>,
     file_len: u64,
     xref: Vec<XRefSlot>,
+    catalog_id: u32,
+    labels: Option<navigation::Labels>,
     pages_root_id: u32,
     page_count: usize,
     /// Initial visibility by original optional-content group number.
     layer_visibility: HashMap<u32, bool>,
+    /// Resolve ViewState only if this page actually references the group.
+    view_groups: HashMap<u32, optional::ViewRule>,
+    layer_intent: crate::pdf::annotations::Intent,
+    pub(crate) layer_zoom: f64,
     objstm_cache: HashMap<u32, DecodedObjStm>,
+    objstm_bytes: usize,
     objstm_lru: VecDeque<u32>,
     last_located: Option<(usize, u32, RawObj, InheritedProps)>,
+    page_index: PageIndex,
     length_depth: u32,
     last_path: Option<RenderPath>,
+    pub(crate) settings: InterpreterSettings,
 }
 
 impl StreamingPdf {
+    pub(crate) fn from_bytes(data: impl AsRef<[u8]> + Send + Sync + 'static) -> Result<Self> {
+        Self::from_source(Box::new(Cursor::new(data)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file =
-            File::open(path).map_err(|e| ReaderError::Pdf(format!("open failed: {e}")))?;
+        let file = File::open(path).map_err(|e| ReaderError::Pdf(format!("open failed: {e}")))?;
+        Self::from_source(Box::new(file))
+    }
+
+    fn from_source(mut file: Box<dyn PdfSource>) -> Result<Self> {
         let file_len = file
             .seek(SeekFrom::End(0))
             .map_err(|e| ReaderError::Pdf(format!("seek failed: {e}")))?;
@@ -124,18 +218,25 @@ impl StreamingPdf {
         let root_id = load_xref_chain(&mut file, file_len, startxref, &mut xref)?;
 
         let mut pdf = Self {
-            path: path.to_path_buf(),
             file,
             file_len,
             xref,
+            catalog_id: root_id,
+            labels: None,
             pages_root_id: 0,
             page_count: 0,
             layer_visibility: HashMap::new(),
+            view_groups: HashMap::new(),
+            layer_intent: crate::pdf::annotations::Intent::VIEW,
+            layer_zoom: 1.,
             objstm_cache: HashMap::new(),
+            objstm_bytes: 0,
             objstm_lru: VecDeque::new(),
             last_located: None,
+            page_index: PageIndex::default(),
             length_depth: 0,
             last_path: None,
+            settings: crate::fonts::settings(),
         };
 
         let catalog = pdf.read_object(root_id)?;
@@ -145,12 +246,26 @@ impl StreamingPdf {
         pdf.pages_root_id = pages_ref;
 
         let pages_root = pdf.read_object(pages_ref)?;
-        let count = extract_dict_int(&pages_root.body, b"Count")
+        let count = pdf
+            .resolved_entry(&pages_root.body, b"Count")
+            .as_deref()
+            .and_then(parse_plain_int)
             .ok_or_else(|| ReaderError::Pdf("/Pages root missing /Count".into()))?;
-        if count < 0 {
-            return Err(ReaderError::Pdf("negative /Count".into()));
+        // §7.7.3. The catalog, root node and every leaf need distinct
+        // live objects. Reject impossible counts before a caller reserves
+        // space for every page. Stop scanning as soon as we have enough.
+        let count =
+            usize::try_from(count).map_err(|_| ReaderError::Pdf("invalid /Count".into()))?;
+        let live = pdf
+            .xref
+            .iter()
+            .filter(|slot| matches!(slot, XRefSlot::Raw { .. } | XRefSlot::Compressed { .. }));
+        if count > pdf.xref.len() || live.take(count + 2).count() < count + 2 {
+            return Err(ReaderError::Pdf(
+                "/Count exceeds available page objects".into(),
+            ));
         }
-        pdf.page_count = count as usize;
+        pdf.page_count = count;
 
         Ok(pdf)
     }
@@ -189,45 +304,112 @@ impl StreamingPdf {
                 }
             }
         }
+        self.layer_intent = self.intent(&defaults);
+        self.read_view_rules(&defaults);
     }
 
     pub fn page_count(&self) -> usize {
         self.page_count
     }
 
-    /// Return `(width_pt, height_pt)` of 0-based `index` (accounting for `/Rotate`).
+    /// Rotated, cropped paper size in points (1/72 inch).
     pub fn page_size(&mut self, index: usize) -> Result<(f32, f32)> {
-        let (_, page_obj, inherited) = self.locate_page(index)?;
-        let (w, h) = compute_page_dimensions(&page_obj.body, &inherited)?;
-        Ok((w as f32, h as f32))
+        let (_, page, inherited) = self.locate_page(index)?;
+        let (w, h, _) = self.page_geometry(&inherited);
+        let unit = self
+            .resolved_entry(&page.body, b"UserUnit")
+            .and_then(|bytes| std::str::from_utf8(bytes.trim_ascii()).ok()?.parse().ok());
+        let unit = crate::pdf::points_per_unit(unit);
+        Ok(crate::pdf::physical_size(w, h, unit))
+    }
+
+    /// Match the fit transform before rounding or applying /UserUnit.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn page_dimensions(&mut self, index: usize) -> Result<(f64, f64)> {
+        let (_, _, inherited) = self.locate_page(index)?;
+        let (w, h, _) = self.page_geometry(&inherited);
+        Ok((w, h))
     }
 
     /// Render 0-based `index` fitted so its longest side is `side` pixels.
     pub fn render_fit(&mut self, index: usize, side: u32) -> Result<Raster> {
-        let (page_id, page_obj, inherited) = self.locate_page(index)?;
-        let (wpt, hpt) = compute_page_dimensions(&page_obj.body, &inherited)?;
-        let longest = wpt.max(hpt).max(f64::MIN_POSITIVE);
-        let out_w = ((wpt * side as f64 / longest).round() as u32).max(1);
-        let out_h = ((hpt * side as f64 / longest).round() as u32).max(1);
+        if side == 0 {
+            return Err(ReaderError::EmptyRegion);
+        }
+        self.render_page(index, PageTarget::Fit(side))
+    }
 
-        // General path: materialise this single page + its transitive resources
-        // into a compact standalone 1-page PDF — reading `/Contents` to compute
-        // exact CTM target pixel sizes for any referenced huge Flate `/Image`
-        // XObjects so they stream off disk in <24 MB RAM while preserving 100%
-        // of `/Contents`, transforms, clips, and every other page element!
-        let standalone_bytes = self.materialize_single_page_pdf_with_threshold(
+    /// A page can require a sampled image or static layer
+    /// configuration. Borrow the original compressed bytes via Arc.
+    pub(crate) fn render_standalone(
+        data: &PdfData,
+        index: usize,
+        target: PageTarget,
+        settings: &InterpreterSettings,
+        layer_zoom: f64,
+        programs: ProgramEdits,
+    ) -> Result<(Raster, Option<RenderPath>)> {
+        let mut doc = Self::from_source(Box::new(Cursor::new(data.clone())))?;
+        doc.settings = settings.clone();
+        doc.layer_zoom = layer_zoom;
+        let raster = doc.render_with_forms(index, target, programs)?;
+        Ok((raster, doc.last_path()))
+    }
+
+    #[cfg(feature = "wasm")]
+    pub(crate) fn text_view_from_bytes(
+        data: &PdfData,
+        index: usize,
+        layer_zoom: f64,
+        programs: ProgramEdits,
+    ) -> Result<FastPdf> {
+        let mut doc = Self::from_source(Box::new(Cursor::new(data.clone())))?;
+        doc.layer_zoom = layer_zoom;
+        doc.text_with_forms(index, programs)
+    }
+
+    /// Build the same resource scopes and layer states used for painting,
+    /// without allocating or decompressing image planes to copy page text.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn text_view(&mut self, index: usize) -> Result<FastPdf> {
+        self.text_with_forms(index, ProgramEdits::default())
+    }
+
+    #[cfg(feature = "wasm")]
+    fn text_with_forms(&mut self, index: usize, programs: ProgramEdits) -> Result<FastPdf> {
+        let (id, page, inherited) = self.locate_page(index)?;
+        let mut view = FastPdf::open_materialized(
+            self.materialize_page(id, &page, &inherited, None, programs)?,
+        )?;
+        view.settings = self.settings.clone();
+        Ok(view)
+    }
+
+    fn render_page(&mut self, index: usize, target: PageTarget) -> Result<Raster> {
+        self.render_with_forms(index, target, ProgramEdits::default())
+    }
+
+    fn render_with_forms(
+        &mut self,
+        index: usize,
+        target: PageTarget,
+        programs: ProgramEdits,
+    ) -> Result<Raster> {
+        let (page_id, page_obj, inherited) = self.locate_page(index)?;
+        let converted = !programs.is_empty();
+        let standalone_bytes = self.materialize_page(
             page_id,
             &page_obj,
             &inherited,
-            out_w,
-            out_h,
-            wpt,
-            hpt,
-            HUGE_IMAGE_RAW_BYTES,
+            Some((target, HUGE_IMAGE_RAW_BYTES)),
+            programs,
         )?;
-        let fast = FastPdf::open(standalone_bytes)?;
+        let mut fast = FastPdf::open_materialized(standalone_bytes)?;
+        // Converted RGB paint must not enter the device default a second time.
+        fast.form_programs_resolved = converted;
+        fast.settings = self.settings.clone();
         let mut session = FastSessionCache::new();
-        let raster = fast.render_fit_with_session(0, side, &mut session);
+        let raster = fast.render_target(0, target, &mut session);
         self.last_path = session.last_path();
         raster
     }
@@ -235,126 +417,6 @@ impl StreamingPdf {
     /// Which renderer drew the last page.
     pub fn last_path(&self) -> Option<RenderPath> {
         self.last_path
-    }
-
-    /// Iterative zero-recursion walker down `/Pages` to 0-based `target`.
-    fn locate_page(&mut self, target: usize) -> Result<(u32, RawObj, InheritedProps)> {
-        if let Some((cached_idx, pid, obj, inh)) = &self.last_located {
-            if *cached_idx == target {
-                return Ok((*pid, obj.clone(), inh.clone()));
-            }
-        }
-        if target >= self.page_count {
-            return Err(ReaderError::PageOutOfRange {
-                requested: target,
-                total: self.page_count,
-            });
-        }
-
-        let mut cur_id = self.pages_root_id;
-        let mut remaining = target;
-        let mut inherited = InheritedProps::default();
-        let mut steps = 0usize;
-
-        loop {
-            steps += 1;
-            if steps > self.page_count + 16 {
-                return Err(ReaderError::Pdf("cycle in /Pages tree".into()));
-            }
-            let obj = self.read_object(cur_id)?;
-            update_inherited(&obj.body, &mut inherited);
-
-            if is_page_leaf(&obj.body) {
-                self.last_located = Some((target, cur_id, obj.clone(), inherited.clone()));
-                return Ok((cur_id, obj, inherited));
-            }
-
-            let kids = extract_dict_ref_array(&obj.body, b"Kids")
-                .ok_or_else(|| ReaderError::Pdf("/Pages node missing /Kids".into()))?;
-            if kids.is_empty() {
-                return Err(ReaderError::Pdf("empty /Kids in /Pages node".into()));
-            }
-            if kids.len() == 1 {
-                cur_id = kids[0];
-                continue;
-            }
-
-            let mut found = None;
-            for (ki, &kid_id) in kids.iter().enumerate() {
-                if ki + 1 == kids.len() {
-                    found = Some(kid_id);
-                    break;
-                }
-                let kid_obj = self.read_object(kid_id)?;
-                let kid_count = if is_page_leaf(&kid_obj.body) {
-                    1usize
-                } else {
-                    extract_dict_int(&kid_obj.body, b"Count")
-                        .unwrap_or(0)
-                        .max(0) as usize
-                };
-                if remaining < kid_count {
-                    if is_page_leaf(&kid_obj.body) {
-                        update_inherited(&kid_obj.body, &mut inherited);
-                        self.last_located =
-                            Some((target, kid_id, kid_obj.clone(), inherited.clone()));
-                        return Ok((kid_id, kid_obj, inherited));
-                    }
-                    found = Some(kid_id);
-                    break;
-                }
-                remaining -= kid_count;
-            }
-
-            cur_id =
-                found.ok_or_else(|| ReaderError::Pdf("page index not found in /Kids".into()))?;
-        }
-    }
-
-    /// Check whether a raw PDF object is a huge 8-bpc `/Subtype /Image`
-    /// `/Filter /FlateDecode` stream eligible for disk-streaming downscaling.
-    fn inspect_huge_flate_image(obj: &RawObj, threshold_bytes: u64) -> Option<HugeFlateImageSpec> {
-        if extract_dict_name(&obj.body, b"Subtype").as_deref() != Some(b"Image") {
-            return None;
-        }
-        // Bail to full decoder if `/DecodeParms` specifies a PNG/TIFF predictor.
-        if extract_dict_value_bytes(&obj.body, b"DecodeParms").is_some() {
-            return None;
-        }
-        let img_w = extract_dict_int(&obj.body, b"Width").and_then(|v| u32::try_from(v).ok())?;
-        let img_h = extract_dict_int(&obj.body, b"Height").and_then(|v| u32::try_from(v).ok())?;
-        let bpc = extract_dict_int(&obj.body, b"BitsPerComponent").unwrap_or(8);
-        if bpc != 8 {
-            return None;
-        }
-        let cs = extract_dict_name(&obj.body, b"ColorSpace");
-        let comps = match cs.as_deref() {
-            Some(b"DeviceRGB") => 3usize,
-            Some(b"DeviceGray") => 1usize,
-            Some(b"DeviceCMYK") => 4usize,
-            _ => return None,
-        };
-        let raw_bytes = (img_w as u64)
-            .checked_mul(img_h as u64)?
-            .checked_mul(comps as u64)?;
-        if raw_bytes < threshold_bytes {
-            return None;
-        }
-        let filter_ok = extract_dict_name(&obj.body, b"Filter").as_deref()
-            == Some(b"FlateDecode")
-            || extract_dict_first_name_in_array(&obj.body, b"Filter").as_deref()
-                == Some(b"FlateDecode");
-        if !filter_ok {
-            return None;
-        }
-        let (stream_offset, stream_len) = (obj.stream_offset?, obj.stream_len?);
-        Some(HugeFlateImageSpec {
-            img_w,
-            img_h,
-            comps,
-            stream_offset,
-            stream_len,
-        })
     }
 
     /// Resolve a `/Resources` dictionary bytes slice (dereferencing indirect refs)
@@ -382,39 +444,40 @@ impl StreamingPdf {
         parse_dict_ref_entries(&xobj_dict).into_iter().collect()
     }
 
-    /// Decode a content or Form stream into memory (bounded to 64 MiB so
-    /// malicious streams never OOM).
-    fn read_decoded_stream_bounded(&mut self, obj: &RawObj, limit: usize) -> Option<Vec<u8>> {
-        let (off, len) = (obj.stream_offset?, obj.stream_len?);
-        if len > limit as u64 {
+    /// The page and its Forms share a budget. Profiles have a separate
+    /// budget. Never treat an unsupported filter chain as decoded data.
+    fn read_decoded_stream_bounded(
+        &mut self,
+        obj: &RawObj,
+        bytes_left: &mut usize,
+    ) -> Option<Vec<u8>> {
+        let decoded = self.read_lossless(obj, *bytes_left).ok()?;
+        *bytes_left = bytes_left.checked_sub(decoded.len())?;
+        Some(decoded)
+    }
+
+    fn image_page_contents(&mut self, page: &[u8], scan: &mut ImageScan) -> Option<Vec<u8>> {
+        let contents = extract_dict_value_bytes(page, b"Contents")?;
+        let array = if let Some(id) = parse_single_ref(&contents) {
+            let obj = self.read_object(id).ok()?;
+            if obj.stream_offset.is_some() {
+                return self.read_decoded_stream_bounded(&obj, &mut scan.bytes_left);
+            }
+            obj.body
+        } else {
+            contents
+        };
+        if !array.trim_ascii().starts_with(b"[") {
             return None;
         }
-        self.file.seek(SeekFrom::Start(off)).ok()?;
-        let mut raw = vec![0u8; len as usize];
-        self.file.read_exact(&mut raw).ok()?;
-        let is_flate = extract_dict_name(&obj.body, b"Filter").as_deref() == Some(b"FlateDecode")
-            || extract_dict_first_name_in_array(&obj.body, b"Filter").as_deref()
-                == Some(b"FlateDecode");
-        if is_flate {
-            let mut dec = ZlibDecoder::new(&raw[..]);
-            let mut out = Vec::new();
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                match dec.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if out.len() + n > limit {
-                            return None;
-                        }
-                        out.extend_from_slice(&buf[..n]);
-                    }
-                    Err(_) => break,
-                }
-            }
-            Some(out)
-        } else {
-            Some(raw)
+        let mut combined = Vec::new();
+        for id in find_all_refs(&array) {
+            scan.calls_left = scan.calls_left.checked_sub(1)?;
+            let obj = self.read_object(id).ok()?;
+            combined.extend(self.read_decoded_stream_bounded(&obj, &mut scan.bytes_left)?);
+            combined.push(b'\n');
         }
+        Some(combined)
     }
 
     /// Parse a page's actual `/Contents` stream(s) (and any Form XObjects they
@@ -426,22 +489,23 @@ impl StreamingPdf {
         stream_bytes: &[u8],
         xobj_map: &HashMap<Vec<u8>, u32>,
         initial_ctm: Affine,
-        sx: f64,
-        sy: f64,
-        out_w: u32,
-        out_h: u32,
         depth: usize,
-        targets: &mut HashMap<u32, (u32, u32)>,
-    ) {
+        scan: &mut ImageScan,
+    ) -> Option<()> {
         if depth > 16 {
-            return;
+            return None;
         }
         let mut ctm = initial_ctm;
         let mut stack: Vec<Affine> = Vec::with_capacity(16);
         let mut iter = TypedIter::new(stream_bytes);
         while let Some(op) = iter.next() {
             match op {
-                TypedInstruction::SaveState(_) => stack.push(ctm),
+                TypedInstruction::SaveState(_) => {
+                    if stack.len() >= 4096 {
+                        return None;
+                    }
+                    stack.push(ctm);
+                }
                 TypedInstruction::RestoreState(_) => {
                     if let Some(prev) = stack.pop() {
                         ctm = prev;
@@ -458,54 +522,36 @@ impl StreamingPdf {
                     ]);
                 }
                 TypedInstruction::XObject(name) => {
-                    let Some(&obj_id) = xobj_map.get(name.0.as_ref()) else {
-                        continue;
-                    };
-                    let Ok(obj) = self.read_object(obj_id) else {
-                        continue;
-                    };
+                    scan.calls_left = scan.calls_left.checked_sub(1)?;
+                    let &obj_id = xobj_map.get(name.0.as_ref())?;
+                    let obj = self.read_object(obj_id).ok()?;
                     match extract_dict_name(&obj.body, b"Subtype").as_deref() {
                         Some(b"Image") => {
-                            let c = ctm.as_coeffs();
-                            // Unit square [0..1]x[0..1] in image space mapped
-                            // into device pixels via `ctm` + page scale `(sx, sy)`.
-                            let dw = (c[0] * sx).hypot(c[1] * sy).ceil().max(1.0) as u32;
-                            let dh = (c[2] * sx).hypot(c[3] * sy).ceil().max(1.0) as u32;
-                            let max_side = out_w.max(out_h).saturating_mul(2).max(1);
-                            let dw = dw.min(max_side);
-                            let dh = dh.min(max_side);
-                            targets
-                                .entry(obj_id)
-                                .and_modify(|e| {
-                                    e.0 = e.0.max(dw);
-                                    e.1 = e.1.max(dh);
-                                })
-                                .or_insert((dw, dh));
+                            scan.record(obj_id, ctm);
+                            // An image's explicit masks cover the same unit
+                            // square without a separate Do instruction.
+                            for key in [b"SMask".as_slice(), b"Mask"] {
+                                if let Some(mask_id) = extract_dict_ref(&obj.body, key) {
+                                    scan.record(mask_id, ctm);
+                                }
+                            }
                         }
                         Some(b"Form") => {
-                            let form_mat = extract_dict_value_bytes(&obj.body, b"Matrix")
-                                .and_then(|b| extract_dict_f64_array(&b))
-                                .filter(|v| v.len() == 6)
-                                .map(|v| Affine::new([v[0], v[1], v[2], v[3], v[4], v[5]]))
-                                .unwrap_or(Affine::IDENTITY);
+                            let form_mat = match extract_dict_value_bytes(&obj.body, b"Matrix") {
+                                Some(matrix) => Affine::new(self.number_array(&matrix)?),
+                                None => Affine::IDENTITY,
+                            };
                             let child_map = extract_dict_value_bytes(&obj.body, b"Resources")
-                                .map(|rb| self.resolve_xobject_map(&rb))
-                                .unwrap_or_else(|| xobj_map.clone());
-                            if let Some(child_stream) =
-                                self.read_decoded_stream_bounded(&obj, 16 * 1024 * 1024)
-                            {
-                                self.scan_stream_for_image_targets(
-                                    &child_stream,
-                                    &child_map,
-                                    ctm * form_mat,
-                                    sx,
-                                    sy,
-                                    out_w,
-                                    out_h,
-                                    depth + 1,
-                                    targets,
-                                );
-                            }
+                                .map(|rb| self.resolve_xobject_map(&rb));
+                            let child_stream =
+                                self.read_decoded_stream_bounded(&obj, &mut scan.bytes_left)?;
+                            self.scan_stream_for_image_targets(
+                                &child_stream,
+                                child_map.as_ref().unwrap_or(xobj_map),
+                                ctm * form_mat,
+                                depth + 1,
+                                scan,
+                            )?;
                         }
                         _ => {}
                     }
@@ -513,218 +559,71 @@ impl StreamingPdf {
                 _ => {}
             }
         }
+        Some(())
     }
 
-    /// Stream-decompress a huge `/Filter /FlateDecode` image straight off disk
-    /// and box-filter downscale into native `comps` channels (`dst_w × dst_h`)
-    /// using < 24 MB peak RAM.
-    fn stream_downscale_flate_image(
-        &self,
-        spec: HugeFlateImageSpec,
-        dst_w: u32,
-        dst_h: u32,
-    ) -> Result<Vec<u8>> {
-        let mut f = File::open(&self.path)
-            .map_err(|e| ReaderError::Pdf(format!("reopen for image stream failed: {e}")))?;
-        f.seek(SeekFrom::Start(spec.stream_offset))
-            .map_err(|e| ReaderError::Pdf(format!("seek image stream failed: {e}")))?;
-        let limited = f.take(spec.stream_len);
-        let reader = BufReader::with_capacity(1 << 20, limited);
-        let decoder = ZlibDecoder::new(reader);
-
-        let ow = dst_w as usize;
-        let oh = dst_h as usize;
-        let iw = spec.img_w as usize;
-        let ih = spec.img_h as usize;
-        let comps = spec.comps;
-
-        let mut col_ranges: Vec<(usize, usize)> = Vec::with_capacity(ow);
-        for dx in 0..ow {
-            let x0 = (dx * iw + ow - 1) / ow;
-            let x1 = (((dx + 1) * iw + ow - 1) / ow).min(iw);
-            col_ranges.push((x0, x1));
-        }
-
-        const CHUNK_ROWS: usize = 16;
-        let row_bytes = iw * comps;
-        let chunk_cap = CHUNK_ROWS * row_bytes;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
-        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
-        for _ in 0..4 {
-            let _ = free_tx.send(vec![0u8; chunk_cap]);
-        }
-        let producer = std::thread::spawn(move || {
-            let mut decoder = decoder;
-            let mut remaining = ih;
-            while remaining > 0 {
-                let n_rows = remaining.min(CHUNK_ROWS);
-                let mut buf = free_rx
-                    .recv()
-                    .unwrap_or_else(|_| vec![0u8; n_rows * row_bytes]);
-                buf.resize(n_rows * row_bytes, 0);
-                let mut filled = 0usize;
-                while filled < buf.len() {
-                    match decoder.read(&mut buf[filled..]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(_) => break,
-                    }
-                }
-                if filled < row_bytes {
-                    break;
-                }
-                buf.truncate((filled / row_bytes) * row_bytes);
-                let got_rows = buf.len() / row_bytes;
-                remaining = remaining.saturating_sub(got_rows);
-                if tx.send(buf).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let mut out = vec![0u8; ow * oh * comps];
-        let mut band = vec![[0u64; 4]; ow];
-        let mut band_n = vec![0u64; ow];
-        let mut cur_dy = 0usize;
-
-        let flush_band = |dy: usize, band: &mut [[u64; 4]], n: &mut [u64], dst: &mut [u8]| {
-            let row_off = dy * ow * comps;
-            for x in 0..ow {
-                let cnt = n[x];
-                if cnt > 0 {
-                    let half = cnt / 2;
-                    for c in 0..comps {
-                        dst[row_off + x * comps + c] =
-                            ((band[x][c] + half) / cnt).min(255) as u8;
-                    }
-                }
-                band[x] = [0; 4];
-                n[x] = 0;
-            }
-        };
-
-        let mut sy = 0usize;
-        for chunk in rx {
-            for row_buf in chunk.chunks_exact(row_bytes) {
-                let dy = (sy * oh) / ih;
-                if dy != cur_dy {
-                    flush_band(cur_dy, &mut band, &mut band_n, &mut out);
-                    cur_dy = dy;
-                }
-                match comps {
-                    3 => {
-                        for dx in 0..ow {
-                            let (x0, x1) = col_ranges[dx];
-                            let mut s0 = 0u32;
-                            let mut s1 = 0u32;
-                            let mut s2 = 0u32;
-                            for px in row_buf[x0 * 3..x1 * 3].chunks_exact(3) {
-                                s0 += u32::from(px[0]);
-                                s1 += u32::from(px[1]);
-                                s2 += u32::from(px[2]);
-                            }
-                            band[dx][0] += u64::from(s0);
-                            band[dx][1] += u64::from(s1);
-                            band[dx][2] += u64::from(s2);
-                            band_n[dx] += (x1 - x0) as u64;
-                        }
-                    }
-                    1 => {
-                        for dx in 0..ow {
-                            let (x0, x1) = col_ranges[dx];
-                            let mut s0 = 0u32;
-                            for &v in &row_buf[x0..x1] {
-                                s0 += u32::from(v);
-                            }
-                            band[dx][0] += u64::from(s0);
-                            band_n[dx] += (x1 - x0) as u64;
-                        }
-                    }
-                    4 => {
-                        for dx in 0..ow {
-                            let (x0, x1) = col_ranges[dx];
-                            let mut s0 = 0u32;
-                            let mut s1 = 0u32;
-                            let mut s2 = 0u32;
-                            let mut s3 = 0u32;
-                            for px in row_buf[x0 * 4..x1 * 4].chunks_exact(4) {
-                                s0 += u32::from(px[0]);
-                                s1 += u32::from(px[1]);
-                                s2 += u32::from(px[2]);
-                                s3 += u32::from(px[3]);
-                            }
-                            band[dx][0] += u64::from(s0);
-                            band[dx][1] += u64::from(s1);
-                            band[dx][2] += u64::from(s2);
-                            band[dx][3] += u64::from(s3);
-                            band_n[dx] += (x1 - x0) as u64;
-                        }
-                    }
-                    _ => {}
-                }
-                sy += 1;
-            }
-            let _ = free_tx.send(chunk);
-        }
-        drop(free_tx);
-        let _ = producer.join();
-        flush_band(cur_dy, &mut band, &mut band_n, &mut out);
-
-        Ok(out)
-    }
-
-    /// Extract the target page + its transitive indirect dependencies into a
-    /// compact standalone 1-page PDF buffer (typically 10–100 KB), streaming
-    /// any huge `/Image` XObjects actually referenced by `/Contents` down to
-    /// their exact CTM device-pixel dimensions while keeping `/Contents` and
-    /// all other page objects 100% untouched.
-    #[allow(clippy::too_many_arguments)]
+    /// Extract a single page and sample oversized scans at their displayed
+    /// sizes. The PDF operators, placement and clipping are retained.
+    #[cfg(test)]
     fn materialize_single_page_pdf_with_threshold(
         &mut self,
         page_id: u32,
         page_obj: &RawObj,
         inherited: &InheritedProps,
-        out_w: u32,
-        out_h: u32,
-        wpt: f64,
-        hpt: f64,
+        target: PageTarget,
         huge_image_threshold: u64,
     ) -> Result<Vec<u8>> {
-        // Build the leaf page dict with inherited properties inlined and
-        // `/Parent` stripped (will be set to `2 0 R`).
-        let mut page_dict = strip_dict_key(&page_obj.body, b"Parent");
-        let mut extra = Vec::new();
-        if extract_dict_value_bytes(&page_dict, b"MediaBox").is_none() {
-            if let Some(mb) = &inherited.media_box {
-                extra.extend_from_slice(b" /MediaBox ");
-                extra.extend_from_slice(mb);
+        self.materialize_page(
+            page_id,
+            page_obj,
+            inherited,
+            Some((target, huge_image_threshold)),
+            ProgramEdits::default(),
+        )
+    }
+
+    fn materialize_page(
+        &mut self,
+        page_id: u32,
+        page_obj: &RawObj,
+        inherited: &InheritedProps,
+        paint: Option<(PageTarget, u64)>,
+        mut programs: ProgramEdits,
+    ) -> Result<Vec<u8>> {
+        let (target, huge_image_threshold) = paint.unwrap_or((PageTarget::Fit(1), 0));
+        let (wpt, hpt, page_transform) = self.page_geometry(inherited);
+        let (out_w, out_h, scale) = target.resolve(wpt, hpt)?;
+        // Write each effective attribute once. A null entry in the leaf
+        // is absent (§7.3.9), including when an older generation was freed.
+        // Appending another key after a null would create a duplicate key.
+        let mut page_dict = b"<< /Type /Page".to_vec();
+        for (name, start, _, end) in dictionary_entries(&page_obj.body) {
+            if name.as_ref() == b"Contents" && programs.page.is_some() {
+                continue;
+            }
+            if !matches!(
+                name.as_ref(),
+                b"Type" | b"Parent" | b"MediaBox" | b"CropBox" | b"Rotate" | b"Resources"
+                // Navigation and nonvisual associations can reference arbitrary pages.
+                | b"AA" | b"AF" | b"B" | b"PresSteps" | b"Metadata" | b"PieceInfo"
+            ) {
+                page_dict.push(b' ');
+                page_dict.extend_from_slice(&page_obj.body[start..end]);
             }
         }
-        if extract_dict_value_bytes(&page_dict, b"CropBox").is_none() {
-            if let Some(cb) = &inherited.crop_box {
-                extra.extend_from_slice(b" /CropBox ");
-                extra.extend_from_slice(cb);
+        // Only these four attributes are inheritable (§7.7.3.3 Table 30).
+        for (key, value) in [
+            (b" /MediaBox ".as_slice(), &inherited.media_box),
+            (b" /CropBox ", &inherited.crop_box),
+            (b" /Rotate ", &inherited.rotate),
+            (b" /Resources ", &inherited.resources),
+        ] {
+            if let Some(value) = value {
+                page_dict.extend_from_slice(key);
+                page_dict.extend_from_slice(value);
             }
         }
-        if extract_dict_value_bytes(&page_dict, b"Rotate").is_none() {
-            if let Some(rot) = &inherited.rotate {
-                extra.extend_from_slice(b" /Rotate ");
-                extra.extend_from_slice(rot);
-            }
-        }
-        if extract_dict_value_bytes(&page_dict, b"Resources").is_none() {
-            if let Some(res) = &inherited.resources {
-                extra.extend_from_slice(b" /Resources ");
-                extra.extend_from_slice(res);
-            }
-        }
-        if extract_dict_value_bytes(&page_dict, b"UserUnit").is_none() {
-            if let Some(uu) = &inherited.user_unit {
-                extra.extend_from_slice(b" /UserUnit ");
-                extra.extend_from_slice(uu);
-            }
-        }
-        inject_before_dict_end(&mut page_dict, &extra);
+        page_dict.extend_from_slice(b" >>");
 
         // Collect all transitively referenced indirect objects starting from `page_dict`.
         enum StreamData {
@@ -732,104 +631,317 @@ impl StreamingPdf {
             FromDisk(u64, u64),
             Inline(Vec<u8>),
         }
+        struct Dependency {
+            source: u32,
+            target: u32,
+            body: Vec<u8>,
+            stream: StreamData,
+            image: Option<HugeFlateImageSpec>,
+        }
 
         let mut remap: HashMap<u32, u32> = HashMap::new();
         remap.insert(page_id, 3);
         let mut next_id = 4u32;
         let mut queue: VecDeque<u32> = VecDeque::new();
-        let mut collected: Vec<(u32, u32, Vec<u8>, StreamData, Option<HugeFlateImageSpec>)> =
-            Vec::new();
+        let mut collected = Vec::new();
         let mut has_huge_image = false;
+        let mut profiles = image::Profiles::default();
+        let mut resource_budget = MAX_STANDALONE_BYTES;
+        let mut attachments = Vec::new();
+        let mut embedded_budget = image::embedded::MAX_BYTES;
+        let first_attachment = self.xref.len() + unicode::Maps::RESERVED;
 
-        for orig_ref in find_all_refs(&page_dict) {
-            if !remap.contains_key(&orig_ref) {
-                remap.insert(orig_ref, next_id);
-                next_id += 1;
-                queue.push_back(orig_ref);
+        // An object receives its new id when first enqueued, even if another
+        // resource references it before its turn in the queue.
+        let mut enqueue =
+            |dict: &[u8], queue: &mut VecDeque<u32>, remap: &mut HashMap<u32, u32>| {
+                for id in find_all_refs(dict) {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = remap.entry(id) {
+                        entry.insert(next_id);
+                        next_id += 1;
+                        queue.push_back(id);
+                    }
+                }
+            };
+        #[cfg(feature = "wasm")]
+        let mut text_budget = 32 << 20;
+        let mut ignored = HashSet::new();
+        let mut fields = fields::Fields::new(self, &mut page_dict);
+        let mut defaults = None;
+        enqueue(&page_dict, &mut queue, &mut remap);
+        loop {
+            if queue.is_empty() && fields.needs_defaults && defaults.is_none() {
+                defaults = fields.defaults(self);
+                if let Some(dict) = &defaults {
+                    enqueue(dict, &mut queue, &mut remap);
+                }
             }
-        }
-
-        let mut visited: HashSet<u32> = HashSet::new();
-        while let Some(orig_id) = queue.pop_front() {
-            if !visited.insert(orig_id) {
+            let Some(orig_id) = queue.pop_front() else {
+                break;
+            };
+            let obj = self.read_object(orig_id)?;
+            self.apply_view(orig_id, &obj.body, &mut ignored);
+            let new_id = remap[&orig_id];
+            if paint.is_none()
+                && obj.stream_len.is_some()
+                && extract_dict_name(&obj.body, b"Subtype").as_deref() == Some(b"Image")
+            {
+                // Image geometry is the transformed unit square. Keep it
+                // for marked-content replacement text and preserve /OC.
+                let mut body = b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1".to_vec();
+                if let Some(oc) = extract_dict_value_bytes(&obj.body, b"OC") {
+                    body.extend_from_slice(b" /OC ");
+                    body.extend_from_slice(&oc);
+                }
+                body.extend_from_slice(b" >>");
+                resource_budget = resource_budget.checked_sub(body.len() + 1).ok_or_else(|| {
+                    ReaderError::Pdf("page resources exceed streaming budget".into())
+                })?;
+                enqueue(&body, &mut queue, &mut remap);
+                collected.push(Dependency {
+                    source: orig_id,
+                    target: new_id,
+                    body,
+                    stream: StreamData::Inline(vec![0]),
+                    image: None,
+                });
                 continue;
             }
-            let obj = self.read_object(orig_id)?;
-            let new_id = remap[&orig_id];
-            let clean_body = strip_dict_key(&obj.body, b"Parent");
-            let huge_spec = Self::inspect_huge_flate_image(&obj, huge_image_threshold);
+            let mut clean_body = fields.dependency(self, orig_id, &obj.body);
+            let replacement = match self.xref.get(orig_id as usize) {
+                Some(XRefSlot::Raw { generation, .. })
+                    if obj.stream_len.is_some() && !programs.forms.is_empty() =>
+                {
+                    programs
+                        .forms
+                        .remove(&hayro::hayro_syntax::object::ObjectIdentifier::new(
+                            orig_id,
+                            i32::from(*generation),
+                        ))
+                }
+                _ => None,
+            };
+            let decoded = if let Some(bytes) = replacement {
+                set_decoded_length(&mut clean_body, bytes.len());
+                Some(bytes)
+            } else {
+                self.brotli_stream(&obj, &mut clean_body, resource_budget)?
+            };
+            #[cfg(feature = "wasm")]
+            let decoded = if paint.is_none()
+                && obj.stream_len.is_some()
+                && (extract_dict_name(&clean_body, b"Subtype").as_deref() == Some(b"Form")
+                    || find_top_level_dict_entry(&clean_body, b"StructParents").is_some())
+            {
+                self.selection_form(&obj, &mut clean_body, decoded, &mut text_budget)
+            } else {
+                decoded
+            };
+            let mut decoded = decoded;
+            let mask = if obj.stream_len.is_some() && paint.is_some() {
+                self.split_embedded_mask(
+                    &obj,
+                    &mut clean_body,
+                    &mut decoded,
+                    &mut profiles,
+                    &mut embedded_budget,
+                )
+            } else {
+                None
+            };
+            let huge_spec =
+                self.inspect_huge_flate_image(&obj, huge_image_threshold, &mut profiles);
+            // Charge every stream that the standalone renderer will need in
+            // memory, excluding scans consumed incrementally from the source.
+            resource_budget = resource_budget
+                .checked_sub(clean_body.len())
+                .and_then(|left| {
+                    if huge_spec.is_some() {
+                        Some(left)
+                    } else {
+                        let len = match &decoded {
+                            Some(data) => data.len(),
+                            None => usize::try_from(obj.stream_len.unwrap_or(0)).ok()?,
+                        };
+                        left.checked_sub(len)
+                    }
+                })
+                .ok_or_else(|| ReaderError::Pdf("page resources exceed streaming budget".into()))?;
             if huge_spec.is_some() {
                 has_huge_image = true;
             }
-            for child_ref in find_all_refs(&clean_body) {
-                if !remap.contains_key(&child_ref) {
-                    remap.insert(child_ref, next_id);
-                    next_id += 1;
-                    queue.push_back(child_ref);
+            enqueue(&clean_body, &mut queue, &mut remap);
+            if let Some(planes) = mask {
+                // These references belong to this view. Assign them only
+                // after walking the original object's dependencies.
+                let mut attach = |stream: image::embedded::Attachment| -> Result<u32> {
+                    let source = (first_attachment + attachments.len()) as u32;
+                    resource_budget = resource_budget
+                        .checked_sub(stream.body.len() + stream.data.len() + 32)
+                        .ok_or_else(|| {
+                            ReaderError::Pdf("page resources exceed streaming budget".into())
+                        })?;
+                    attachments.push((source, stream));
+                    Ok(source)
+                };
+                let alpha = attach(planes.mask)?;
+                inject_before_dict_end(&mut clean_body, format!(" /SMask {alpha} 0 R ").as_bytes());
+                if let Some(profile) = planes.profile {
+                    let id = attach(profile)?;
+                    inject_before_dict_end(
+                        &mut clean_body,
+                        format!(" /ColorSpace [/ICCBased {id} 0 R] ").as_bytes(),
+                    );
                 }
             }
-            let stream_loc = match (obj.stream_offset, obj.stream_len) {
-                (Some(off), Some(len)) => StreamData::FromDisk(off, len),
+            let stream_loc = match (decoded, obj.stream_offset, obj.stream_len) {
+                (Some(data), _, _) => StreamData::Inline(data),
+                (None, Some(off), Some(len)) => StreamData::FromDisk(off, len),
                 _ => StreamData::None,
             };
-            collected.push((orig_id, new_id, clean_body, stream_loc, huge_spec));
+            collected.push(Dependency {
+                source: orig_id,
+                target: new_id,
+                body: clean_body,
+                stream: stream_loc,
+                image: huge_spec,
+            });
         }
 
-        // If any huge Flate `/Image` XObject exists in the page's dependencies,
-        // parse the ACTUAL `/Contents` stream(s) to compute exact CTM-scaled
-        // target dimensions for every image actually painted by `Do`!
+        let mut first_membership = first_attachment + attachments.len();
+        for (source, attachment) in attachments {
+            remap.insert(source, next_id);
+            collected.push(Dependency {
+                source,
+                target: next_id,
+                body: attachment.body,
+                stream: StreamData::Inline(attachment.data),
+                image: None,
+            });
+            next_id += 1;
+        }
+
+        if let Some(data) = programs.page.take() {
+            // The original Contents may be an array or shared with another
+            // object. Replace just this page's reference, leaving all uses
+            // of the original streams intact.
+            let source = first_membership as u32;
+            first_membership += 1;
+            let body = format!("<< /Length {} >>", data.len()).into_bytes();
+            resource_budget = resource_budget
+                .checked_sub(body.len() + data.len())
+                .ok_or_else(|| ReaderError::Pdf("page resources exceed streaming budget".into()))?;
+            inject_before_dict_end(
+                &mut page_dict,
+                format!(" /Contents {source} 0 R").as_bytes(),
+            );
+            remap.insert(source, next_id);
+            collected.push(Dependency {
+                source,
+                target: next_id,
+                body,
+                stream: StreamData::Inline(data),
+                image: None,
+            });
+            next_id += 1;
+        }
+
         if has_huge_image {
+            let mut scan = ImageScan {
+                targets: HashMap::new(),
+                bytes_left: 64 * 1024 * 1024,
+                calls_left: 8192,
+                max_side: out_w.max(out_h).saturating_mul(2).max(1),
+            };
             let xobj_map = extract_dict_value_bytes(&page_dict, b"Resources")
                 .map(|rb| self.resolve_xobject_map(&rb))
                 .unwrap_or_default();
-            let mut content_ids: Vec<u32> = Vec::new();
-            if let Some(contents_val) = extract_dict_value_bytes(&page_dict, b"Contents") {
-                if let Some(single) = parse_single_ref(&contents_val) {
-                    content_ids.push(single);
-                } else {
-                    content_ids.extend(find_all_refs(&contents_val));
-                }
-            }
-            let mut combined_contents: Vec<u8> = Vec::new();
-            for cid in content_ids {
-                if let Ok(cobj) = self.read_object(cid) {
-                    if let Some(bytes) = self.read_decoded_stream_bounded(&cobj, 64 * 1024 * 1024) {
-                        if !combined_contents.is_empty() {
-                            combined_contents.push(b'\n');
-                        }
-                        combined_contents.extend_from_slice(&bytes);
-                    }
-                }
-            }
-            let sx = out_w as f64 / wpt.max(f64::MIN_POSITIVE);
-            let sy = out_h as f64 / hpt.max(f64::MIN_POSITIVE);
-            let mut used_targets: HashMap<u32, (u32, u32)> = HashMap::new();
-            if !combined_contents.is_empty() {
-                self.scan_stream_for_image_targets(
-                    &combined_contents,
-                    &xobj_map,
-                    Affine::IDENTITY,
-                    sx,
-                    sy,
-                    out_w,
-                    out_h,
-                    0,
-                    &mut used_targets,
-                );
-            }
-
-            // Replace ONLY huge Flate images with their exact CTM-downscaled
-            // native-channel buffers (or a harmless 1×1 stub if unreferenced in
-            // `/Contents`), preserving `/Contents` and all other page elements!
-            for (orig_id, _new_id, body, stream_data, huge_spec) in &mut collected {
-                let Some(spec) = *huge_spec else {
+            let complete = self
+                .image_page_contents(&page_obj.body, &mut scan)
+                .and_then(|bytes| {
+                    self.scan_stream_for_image_targets(
+                        &bytes,
+                        &xobj_map,
+                        scale * page_transform,
+                        0,
+                        &mut scan,
+                    )
+                })
+                .is_some();
+            // A shared image dictionary can list an entire book's scans.
+            // Only omit unused resources when all possible users were seen.
+            // An annotation, pattern, soft mask or Type 3 glyph can paint
+            // an image outside the page/Form streams we just inspected.
+            let indirect = find_top_level_dict_entry(&page_dict, b"Annots").is_some()
+                || find_top_level_dict_entry(&page_dict, b"Thumb").is_some()
+                || collected.iter().any(|Dependency { body, .. }| {
+                    [b"PatternType".as_slice(), b"CharProcs", b"SMask", b"Mask"]
+                        .iter()
+                        .any(|key| find_top_level_dict_entry(body, key).is_some())
+                });
+            let fallback = out_w.max(out_h).max(1);
+            let mut remaining = MAX_SAMPLED_BYTES.min(resource_budget);
+            let mut decoded_budget = MAX_PAGE_IMAGE_BYTES;
+            let mut reserve = |spec: HugeFlateImageSpec, dw: u32, dh: u32| -> Result<()> {
+                decoded_budget = decoded_budget
+                    .checked_sub(u64::from(spec.img_w) * u64::from(spec.img_h) * spec.comps as u64)
+                    .ok_or_else(|| ReaderError::Pdf("page image decode budget exceeded".into()))?;
+                remaining = (dw as usize)
+                    .checked_mul(dh as usize)
+                    .and_then(|n| n.checked_mul(spec.comps))
+                    .and_then(|n| remaining.checked_sub(n))
+                    .ok_or_else(|| ReaderError::Pdf("page image budget exceeded".into()))?;
+                Ok(())
+            };
+            let mut paired = if complete && indirect {
+                self.sample_soft_masks(
+                    &scan,
+                    &page_dict,
+                    collected
+                        .iter()
+                        .map(|r| (r.source, r.image, r.body.as_slice())),
+                    &mut reserve,
+                )?
+            } else {
+                HashMap::new()
+            };
+            for resource in &mut collected {
+                let Some(spec) = resource.image else {
                     continue;
                 };
-                let (dst_w, dst_h, raw_pixels) = if let Some(&(tw, th)) = used_targets.get(orig_id)
-                {
-                    let dw = tw.clamp(1, spec.img_w);
-                    let dh = th.clamp(1, spec.img_h);
-                    let pix = self.stream_downscale_flate_image(spec, dw, dh)?;
+                let target = match scan.targets.get(&resource.source).copied() {
+                    Some((w, h, _)) if !complete => Some((w.max(fallback), h.max(fallback), None)),
+                    None if !complete || indirect => Some((fallback, fallback, None)),
+                    size => size,
+                };
+                let (dst_w, dst_h, raw_pixels) = if let Some((tw, th, placement)) = target {
+                    let [x, y] = if let Some(grid) = placement
+                        .filter(|_| !indirect)
+                        .and_then(|ctm| spec.device_grid(ctm, scan.max_side))
+                    {
+                        // These samples already integrate the final device pixels.
+                        // A second interpolation would mix neighbouring footprints.
+                        for key in [b"Interpolate".as_slice(), b"I"] {
+                            resource.body = strip_dict_key(&resource.body, key);
+                        }
+                        grid
+                    } else {
+                        [
+                            SampleAxis::uniform(tw.min(spec.img_w)),
+                            SampleAxis::uniform(th.min(spec.img_h)),
+                        ]
+                    };
+                    let (dw, dh) = (x.count, y.count);
+                    let pix = if let Some(pixels) = paired.remove(&resource.source) {
+                        // Both streams are already charged, decoded and unblended.
+                        for key in [b"Decode".as_slice(), b"D", b"Matte"] {
+                            resource.body = strip_dict_key(&resource.body, key);
+                        }
+                        pixels
+                    } else {
+                        reserve(spec, dw, dh)?;
+                        self.stream_downscale_flate_image(spec, x, y, &mut resource.body)?
+                    };
                     (dw, dh, pix)
                 } else {
                     // Never invoked by `/Contents`: keep `/Resources` valid with
@@ -837,18 +949,95 @@ impl StreamingPdf {
                     (1u32, 1u32, vec![0u8; spec.comps])
                 };
 
-                let mut new_dict = strip_dict_key(body, b"Width");
-                new_dict = strip_dict_key(&new_dict, b"Height");
-                new_dict = strip_dict_key(&new_dict, b"Length");
-                new_dict = strip_dict_key(&new_dict, b"Filter");
-                new_dict = strip_dict_key(&new_dict, b"DecodeParms");
+                let mut new_dict = std::mem::take(&mut resource.body);
+                for key in [
+                    b"Width".as_slice(),
+                    b"W",
+                    b"Height",
+                    b"H",
+                    b"Length",
+                    b"Filter",
+                    b"F",
+                    b"DecodeParms",
+                    b"DP",
+                ] {
+                    new_dict = strip_dict_key(&new_dict, key);
+                }
                 let patch = format!(
                     " /Width {dst_w} /Height {dst_h} /Length {}",
                     raw_pixels.len()
                 );
                 inject_before_dict_end(&mut new_dict, patch.as_bytes());
-                *body = new_dict;
-                *stream_data = StreamData::Inline(raw_pixels);
+                resource.body = new_dict;
+                resource.stream = StreamData::Inline(raw_pixels);
+            }
+        }
+
+        // The compact IDs follow breadth-first dependency order. Resolve
+        // membership expressions and transfer arrays against the collected
+        // objects before remapping, without further reads or decoding.
+        {
+            let mut maps = unicode::Maps::new(self.xref.len());
+            let mut memberships = optional::Memberships::new(first_membership, ignored);
+            let mut edits = Vec::new();
+            let lookup = |id| {
+                let index = remap.get(&id)?.checked_sub(4)? as usize;
+                let found = collected.get(index)?;
+                (found.source == id).then_some(found.body.as_slice())
+            };
+            let mut normalize = |body: &[u8]| {
+                let unicode = maps.normalize(body, lookup, &mut resource_budget);
+                let policy = memberships
+                    .normalize(
+                        unicode.as_deref().unwrap_or(body),
+                        &self.layer_visibility,
+                        lookup,
+                        &mut resource_budget,
+                    )
+                    .or(unicode);
+                if paint.is_some() {
+                    if let Some(updated) = transfer::normalize(
+                        policy.as_deref().unwrap_or(body),
+                        lookup,
+                        &mut resource_budget,
+                    ) {
+                        return Some(updated);
+                    }
+                }
+                policy
+            };
+            if let Some(body) = normalize(&page_dict) {
+                page_dict = body;
+            }
+            for (i, object) in collected.iter().enumerate() {
+                if let Some(body) = normalize(&object.body) {
+                    edits.push((i, body));
+                }
+            }
+            for (i, body) in edits {
+                collected[i].body = body;
+            }
+            for (source, data) in maps.objects() {
+                remap.insert(source, next_id);
+                collected.push(Dependency {
+                    source,
+                    target: next_id,
+                    body: format!("<< /Length {} >>", data.len()).into_bytes(),
+                    stream: StreamData::Inline(data.to_vec()),
+                    image: None,
+                });
+                next_id += 1;
+            }
+            for (source, body) in memberships.into_objects() {
+                remap.insert(source, next_id);
+                collected.push(Dependency {
+                    source,
+                    target: next_id,
+                    body,
+                    stream: StreamData::None,
+                    image: None,
+                });
+                next_id += 1;
             }
         }
 
@@ -856,7 +1045,6 @@ impl StreamingPdf {
         // The original object 2 can itself be a page resource.
         let mut remapped_page = remap_refs(&page_dict, &remap);
         inject_before_dict_end(&mut remapped_page, b" /Parent 2 0 R");
-        collected.sort_by_key(|(_, id, _, _, _)| *id);
 
         // Emit valid standalone PDF with objects 1..next_id.
         let mut out: Vec<u8> = Vec::with_capacity(32 * 1024);
@@ -867,10 +1055,29 @@ impl StreamingPdf {
         // 1 0 obj: Catalog
         offsets[1] = out.len() as u64;
         out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R");
+        #[cfg(feature = "wasm")]
+        let mut owners = Vec::new();
+        #[cfg(feature = "wasm")]
+        if paint.is_none() {
+            let scopes = collected
+                .iter()
+                .filter(|d| !matches!(d.stream, StreamData::None))
+                .map(|d| (d.source, d.target, d.body.as_slice()));
+            if let Some(tree) =
+                tagged::catalog(self, page_id, &page_dict, scopes, resource_budget, next_id)
+            {
+                out.extend_from_slice(&tree.entry);
+                owners = tree.owners;
+            }
+        }
+        if let Some(defaults) = defaults {
+            out.extend_from_slice(b" /AcroForm ");
+            out.extend_from_slice(&remap_refs(&defaults, &remap));
+        }
         if !self.layer_visibility.is_empty() {
             let mut groups = String::new();
             let mut hidden = String::new();
-            for (source, target, ..) in &collected {
+            for Dependency { source, target, .. } in &collected {
                 if let Some(&visible) = self.layer_visibility.get(source) {
                     let reference = format!("{target} 0 R ");
                     groups.push_str(&reference);
@@ -879,12 +1086,15 @@ impl StreamingPdf {
                     }
                 }
             }
-            // Preserve membership dictionaries and their policies. The
-            // interpreter still evaluates them against these remapped groups.
-            if !hidden.is_empty() {
+            // Keep the catalog even when every group is enabled. A /VE
+            // expression or /AnyOff policy may still suppress content.
+            if !groups.is_empty() {
                 out.extend_from_slice(
-                    format!(" /OCProperties << /OCGs [{groups}] /D << /OFF [{hidden}] >> >>")
-                        .as_bytes(),
+                    format!(
+                        " /OCProperties << /OCGs [{groups}] /D << /Intent {} /OFF [{hidden}] >> >>",
+                        self.layer_intent.pdf()
+                    )
+                    .as_bytes(),
                 );
             }
         }
@@ -901,12 +1111,13 @@ impl StreamingPdf {
         out.extend_from_slice(b"\nendobj\n");
 
         // 4..next_id: collected dependencies
-        for (_orig_id, new_id, body, stream_data, _) in collected {
-            let remapped_body = remap_refs(&body, &remap);
+        for resource in collected {
+            let new_id = resource.target;
+            let remapped_body = remap_refs(&resource.body, &remap);
             offsets[new_id as usize] = out.len() as u64;
             out.extend_from_slice(format!("{new_id} 0 obj\n").as_bytes());
             out.extend_from_slice(&remapped_body);
-            match stream_data {
+            match resource.stream {
                 StreamData::None => {}
                 StreamData::FromDisk(off, len) => {
                     out.extend_from_slice(b"\nstream\n");
@@ -927,6 +1138,16 @@ impl StreamingPdf {
                 }
             }
             out.extend_from_slice(b"\nendobj\n");
+        }
+
+        // Replacement owners already use standalone page and Form numbers.
+        #[cfg(feature = "wasm")]
+        for body in owners {
+            offsets.push(out.len() as u64);
+            out.extend_from_slice(format!("{next_id} 0 obj\n").as_bytes());
+            out.extend_from_slice(&body);
+            out.extend_from_slice(b"\nendobj\n");
+            next_id += 1;
         }
 
         // Classic xref table
@@ -952,22 +1173,18 @@ impl StreamingPdf {
             .ok_or_else(|| ReaderError::Pdf(format!("object {obj_id} out of xref range")))?;
 
         match slot {
-            XRefSlot::Free => Err(ReaderError::Pdf(format!("object {obj_id} is free"))),
-            XRefSlot::Raw { offset } => self.read_raw_object_at(offset),
+            XRefSlot::Free | XRefSlot::Missing => {
+                Err(ReaderError::Pdf(format!("object {obj_id} is undefined")))
+            }
+            XRefSlot::Raw { offset, generation } => self.read_raw_object_at(
+                offset,
+                ObjectRef {
+                    id: obj_id,
+                    generation,
+                },
+            ),
             XRefSlot::Compressed { stm_id, idx } => {
-                if !self.objstm_cache.contains_key(&stm_id) {
-                    self.load_objstm(stm_id)?;
-                }
-                let stm = self.objstm_cache.get(&stm_id).ok_or_else(|| {
-                    ReaderError::Pdf(format!("ObjStm {stm_id} missing from cache"))
-                })?;
-                let &(start, end) = stm.ranges.get(idx as usize).ok_or_else(|| {
-                    ReaderError::Pdf(format!("index {idx} out of bounds in ObjStm {stm_id}"))
-                })?;
-                let mut body = stm.data[start as usize..end as usize].to_vec();
-                if body.contains(&b'%') {
-                    blank_pdf_comments_in_slice(&mut body);
-                }
+                let body = self.compressed_body(obj_id, stm_id, idx)?.into_owned();
                 Ok(RawObj {
                     body,
                     stream_offset: None,
@@ -979,122 +1196,77 @@ impl StreamingPdf {
 
     fn load_objstm(&mut self, stm_id: u32) -> Result<()> {
         let stm_obj = match self.xref.get(stm_id as usize).copied() {
-            Some(XRefSlot::Raw { offset }) => self.read_raw_object_at(offset)?,
+            Some(XRefSlot::Raw {
+                offset,
+                generation: 0,
+            }) => self.read_raw_object_at(
+                offset,
+                ObjectRef {
+                    id: stm_id,
+                    generation: 0,
+                },
+            )?,
             _ => return Err(ReaderError::Pdf(format!("ObjStm {stm_id} not raw"))),
         };
         let n = extract_dict_int(&stm_obj.body, b"N")
-            .ok_or_else(|| ReaderError::Pdf("ObjStm missing /N".into()))? as usize;
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| ReaderError::Pdf("invalid ObjStm /N".into()))?;
         let first = extract_dict_int(&stm_obj.body, b"First")
-            .ok_or_else(|| ReaderError::Pdf("ObjStm missing /First".into()))?
-            as usize;
-        let (off, len) = match (stm_obj.stream_offset, stm_obj.stream_len) {
-            (Some(o), Some(l)) => (o, l),
-            _ => return Err(ReaderError::Pdf("ObjStm missing stream".into())),
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| ReaderError::Pdf("invalid ObjStm /First".into()))?;
+        if first as u64 > MAX_OBJECT_WINDOW_BYTES || n > first.div_ceil(4) {
+            return Err(ReaderError::Pdf("ObjStm header out of range".into()));
+        }
+        let mut decoded = self.read_lossless(&stm_obj, MAX_OBJECT_WINDOW_BYTES as usize)?;
+
+        if first > decoded.len() || decoded.len() as u64 > MAX_OBJECT_WINDOW_BYTES {
+            return Err(ReaderError::Pdf("ObjStm length out of range".into()));
+        }
+        decoded.shrink_to_fit();
+        let header = &decoded[..first];
+        let mut pos = 0;
+        let mut entries = Vec::with_capacity(n);
+        let mut previous = first;
+        for _ in 0..n {
+            let id = header_word(header, &mut pos)
+                .and_then(parse_plain_int)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| ReaderError::Pdf("invalid ObjStm object number".into()))?;
+            let start = header_word(header, &mut pos)
+                .and_then(parse_plain_int)
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|rel| first.checked_add(rel))
+                .filter(|&start| (previous..=decoded.len()).contains(&start))
+                .ok_or_else(|| ReaderError::Pdf("invalid ObjStm offset".into()))?;
+            previous = start;
+            entries.push((id, start as u32));
+        }
+        let entry = DecodedObjStm {
+            data: decoded,
+            entries,
         };
-
-        self.file
-            .seek(SeekFrom::Start(off))
-            .map_err(|e| ReaderError::Pdf(format!("seek ObjStm: {e}")))?;
-        let mut raw = vec![0u8; len as usize];
-        self.file
-            .read_exact(&mut raw)
-            .map_err(|e| ReaderError::Pdf(format!("read ObjStm: {e}")))?;
-
-        let decoded = if extract_dict_name(&stm_obj.body, b"Filter").as_deref()
-            == Some(b"FlateDecode")
-            || extract_dict_first_name_in_array(&stm_obj.body, b"Filter").as_deref()
-                == Some(b"FlateDecode")
+        while self.objstm_cache.len() >= 4096
+            || self.objstm_bytes + entry.bytes() > MAX_OBJECT_CACHE_BYTES
         {
-            let mut z = ZlibDecoder::new(&raw[..]);
-            let mut buf = Vec::new();
-            z.read_to_end(&mut buf)
-                .map_err(|e| ReaderError::Pdf(format!("inflate ObjStm {stm_id}: {e}")))?;
-            buf
-        } else {
-            raw
-        };
-
-        if first > decoded.len() {
-            return Err(ReaderError::Pdf("ObjStm /First past end".into()));
-        }
-        let header_str = std::str::from_utf8(&decoded[..first])
-            .map_err(|_| ReaderError::Pdf("non-utf8 ObjStm header".into()))?;
-        let nums: Vec<usize> = header_str
-            .split_whitespace()
-            .filter_map(|t| t.parse::<usize>().ok())
-            .collect();
-        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(n);
-        for i in 0..n {
-            if 2 * i + 1 >= nums.len() {
+            let Some(evict) = self.objstm_lru.pop_front() else {
                 break;
-            }
-            let rel = nums[2 * i + 1];
-            let start = (first + rel).min(decoded.len()) as u32;
-            let end = if i + 1 < n && 2 * (i + 1) + 1 < nums.len() {
-                (first + nums[2 * (i + 1) + 1]).min(decoded.len()) as u32
-            } else {
-                decoded.len() as u32
             };
-            ranges.push((start, end.max(start)));
-        }
-
-        // Cache up to 4096 ObjStms (covers million-page PDFs with zero thrash).
-        if self.objstm_cache.len() >= 4096 {
-            if let Some(evict) = self.objstm_lru.pop_front() {
-                self.objstm_cache.remove(&evict);
+            if let Some(old) = self.objstm_cache.remove(&evict) {
+                self.objstm_bytes -= old.bytes();
             }
         }
-        self.objstm_cache.insert(
-            stm_id,
-            DecodedObjStm {
-                data: decoded,
-                ranges,
-            },
-        );
+        self.objstm_bytes += entry.bytes();
+        self.objstm_cache.insert(stm_id, entry);
         self.objstm_lru.push_back(stm_id);
         Ok(())
     }
 
-    fn read_raw_object_at(&mut self, offset: u64) -> Result<RawObj> {
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| ReaderError::Pdf(format!("seek obj @{offset}: {e}")))?;
+    fn read_raw_object_at(&mut self, offset: u64, expected: ObjectRef) -> Result<RawObj> {
+        let (mut body, stream_offset) =
+            read_object_window(&mut self.file, self.file_len, offset, Some(expected))?;
+        null_undefined_references(&mut body, &self.xref);
 
-        // Read enough bytes to cover the object header + dictionary (streams are
-        // NOT read into memory here; we only record their file offset & length).
-        // Most objects end within the first window; a `/Kids` array of a few
-        // thousand pages or a long `/W` array does not, so the window grows
-        // until the object ends, the file ends, or it is plainly not an object.
-        let available = self.file_len.saturating_sub(offset);
-        let mut window = available.min(OBJECT_WINDOW_BYTES) as usize;
-        let mut buf: Vec<u8> = Vec::new();
-        let (body_start, body_end, stream_rel) = loop {
-            let old = buf.len();
-            buf.resize(window, 0);
-            self.file
-                .read_exact(&mut buf[old..])
-                .map_err(|e| ReaderError::Pdf(format!("read obj @{offset}: {e}")))?;
-
-            // Skip `<id> <gen> obj`.
-            let obj_kw = find_keyword(&buf, b"obj")
-                .ok_or_else(|| ReaderError::Pdf(format!("missing `obj` keyword @{offset}")))?;
-            let body_start = skip_ws(&buf, obj_kw + 3);
-
-            // Find end of object body: either `stream` (after a dict `>>`) or `endobj`.
-            if let Some((body_end, stream_rel)) = find_body_end(&buf, body_start) {
-                break (body_start, body_end, stream_rel);
-            }
-            if window as u64 >= available.min(MAX_OBJECT_WINDOW_BYTES) {
-                return Err(ReaderError::Pdf(format!("unterminated object @{offset}")));
-            }
-            window = (window as u64 * 4).min(available).min(MAX_OBJECT_WINDOW_BYTES) as usize;
-        };
-
-        let mut body = buf[body_start..body_end].to_vec();
-        blank_pdf_comments_in_slice(&mut body);
-
-        if let Some(s_rel) = stream_rel {
-            let stream_offset = offset + s_rel as u64;
+        if let Some(stream_offset) = stream_offset {
             let stream_len = if let Some(direct_len) = extract_dict_int(&body, b"Length") {
                 Some(direct_len.max(0) as u64)
             } else if let Some(len_ref) = extract_dict_ref(&body, b"Length") {
@@ -1110,6 +1282,9 @@ impl StreamingPdf {
             } else {
                 None
             };
+            if stream_len.is_some_and(|len| len > self.file_len.saturating_sub(stream_offset)) {
+                return Err(ReaderError::Pdf("stream /Length exceeds file size".into()));
+            }
             Ok(RawObj {
                 body,
                 stream_offset: Some(stream_offset),
@@ -1129,7 +1304,61 @@ impl StreamingPdf {
 // XRef Parsing (Classic Table + Compressed XRef Stream)
 // ============================================================================
 
-fn find_startxref(file: &mut File, file_len: u64) -> Result<u64> {
+/// Read the dictionary or value without loading the stream payload.
+/// Xref streams can have long /Index arrays in an incremental update.
+fn read_object_window(
+    file: &mut impl PdfSource,
+    file_len: u64,
+    offset: u64,
+    expected: Option<ObjectRef>,
+) -> Result<(Vec<u8>, Option<u64>)> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| ReaderError::Pdf(format!("seek obj @{offset}: {e}")))?;
+
+    // Read enough bytes to cover the object header + dictionary (streams are
+    // left on disk; we only record the offset of their data).
+    // Most objects end within the first window; a `/Kids` array of a few
+    // thousand pages or a long `/W` array does not, so the window grows
+    // until the object ends, the file ends, or it is plainly not an object.
+    let available = file_len.saturating_sub(offset);
+    let mut window = available.min(OBJECT_WINDOW_BYTES) as usize;
+    let mut buf: Vec<u8> = Vec::new();
+    let (body_start, body_end, stream_rel) = loop {
+        let old = buf.len();
+        buf.resize(window, 0);
+        file.read_exact(&mut buf[old..])
+            .map_err(|e| ReaderError::Pdf(format!("read obj @{offset}: {e}")))?;
+
+        // A comment may contain the word "obj". Only a real header
+        // matching the selected revision can introduce the requested body.
+        let mut pos = 0;
+        if let Some(actual) = object_header(&buf, &mut pos) {
+            if expected.is_some_and(|r| r != actual) {
+                return Err(ReaderError::Pdf(format!(
+                    "object number or generation mismatch @{offset}"
+                )));
+            }
+            let body_start = skip_ws(&buf, pos);
+            if let Some((body_end, stream_rel)) = find_body_end(&buf, body_start) {
+                break (body_start, body_end, stream_rel);
+            }
+        } else if pos < buf.len() {
+            return Err(ReaderError::Pdf(format!("invalid object header @{offset}")));
+        }
+        if window as u64 >= available.min(MAX_OBJECT_WINDOW_BYTES) {
+            return Err(ReaderError::Pdf(format!("unterminated object @{offset}")));
+        }
+        window = (window as u64 * 4)
+            .min(available)
+            .min(MAX_OBJECT_WINDOW_BYTES) as usize;
+    };
+
+    let mut body = buf[body_start..body_end].to_vec();
+    blank_pdf_comments_in_slice(&mut body);
+    Ok((body, stream_rel.map(|n| offset + n as u64)))
+}
+
+fn find_startxref(file: &mut impl PdfSource, file_len: u64) -> Result<u64> {
     let tail_len = file_len.min(4096) as usize;
     file.seek(SeekFrom::Start(file_len - tail_len as u64))
         .map_err(|e| ReaderError::Pdf(format!("seek tail: {e}")))?;
@@ -1141,28 +1370,82 @@ fn find_startxref(file: &mut File, file_len: u64) -> Result<u64> {
         .windows(9)
         .rposition(|w| w == b"startxref")
         .ok_or_else(|| ReaderError::Pdf("missing startxref".into()))?;
-    let after = std::str::from_utf8(&tail[pos + 9..])
-        .map_err(|_| ReaderError::Pdf("non-utf8 startxref".into()))?;
-    let tok = after
-        .split_whitespace()
-        .next()
+    // The surrounding print job can contain arbitrary binary data.
+    let offset = tail[pos + 9..]
+        .split(|&b| is_ws(b))
+        .find(|part| !part.is_empty())
         .ok_or_else(|| ReaderError::Pdf("missing startxref offset".into()))?;
-    tok.parse::<u64>()
-        .map_err(|_| ReaderError::Pdf(format!("invalid startxref offset `{tok}`")))
+    std::str::from_utf8(offset)
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| ReaderError::Pdf("invalid startxref offset".into()))
+}
+
+/// Offsets in a PDF job with a printer-control preamble are measured
+/// from the PDF header. Validate the candidate against the last section
+/// so files whose producer used physical offsets still work.
+fn pdf_origin(file: &mut impl PdfSource, len: u64, startxref: u64) -> Result<u64> {
+    let read = |file: &mut dyn PdfSource, at: u64, bytes: &mut [u8]| {
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.read_exact(bytes))
+            .map_err(|e| ReaderError::Pdf(format!("read PDF prefix: {e}")))
+    };
+    let mut header = [0; 5];
+    read(file, 0, &mut header)?;
+    if &header == b"%PDF-" {
+        return Ok(0);
+    }
+    let mut prefix = vec![0; len.min(64 * 1024) as usize];
+    read(file, 0, &mut prefix)?;
+    let Some(origin) = find_bytes(&prefix, b"%PDF-").map(|p| p as u64) else {
+        return Ok(0);
+    };
+    let Some(at) = startxref.checked_add(origin).filter(|&p| p < len) else {
+        return Ok(0);
+    };
+    let mut probe = [0; 64];
+    let n = (len - at).min(probe.len() as u64) as usize;
+    read(file, at, &mut probe[..n])?;
+    let probe = &probe[..n];
+    if probe.starts_with(b"xref") || object_header(probe, &mut 0).is_some() {
+        Ok(origin)
+    } else {
+        Ok(0)
+    }
+}
+
+struct Trailer {
+    root: Option<ObjectRef>,
+    prev: Option<u64>,
+    supplement: Option<u64>,
+}
+
+impl Trailer {
+    fn new(dict: &[u8]) -> Self {
+        let offset = |key| extract_dict_int(dict, key).and_then(|n| u64::try_from(n).ok());
+        Self {
+            root: extract_dict_value_bytes(dict, b"Root")
+                .as_deref()
+                .and_then(parse_reference),
+            prev: offset(b"Prev"),
+            supplement: offset(b"XRefStm"),
+        }
+    }
 }
 
 fn load_xref_chain(
-    file: &mut File,
+    file: &mut impl PdfSource,
     file_len: u64,
     start_offset: u64,
     xref: &mut Vec<XRefSlot>,
 ) -> Result<u32> {
-    let mut cur_offset = Some(start_offset);
-    let mut root_id: Option<u32> = None;
+    let origin = pdf_origin(file, file_len, start_offset)?;
+    let physical = |n: u64| n.checked_add(origin).filter(|&p| p < file_len);
+    let mut next = physical(start_offset);
+    let mut root = None;
     let mut seen = HashSet::new();
-
-    while let Some(off) = cur_offset {
-        if !seen.insert(off) || off >= file_len {
+    while let Some(off) = next {
+        if !seen.insert(off) {
             break;
         }
         file.seek(SeekFrom::Start(off))
@@ -1172,30 +1455,32 @@ fn load_xref_chain(
             .read(&mut probe)
             .map_err(|e| ReaderError::Pdf(format!("probe xref: {e}")))?;
         let trimmed = skip_ws(&probe[..n], 0);
-        if probe[trimmed..n].starts_with(b"xref") {
-            let (r, prev, xref_stm) = parse_classic_xref(file, file_len, off, xref)?;
-            if root_id.is_none() {
-                root_id = r;
-            }
-            // Hybrid-reference file (ISO 32000-1 §7.5.8.4): the objects the
-            // classic table lists as free live in the stream `/XRefStm` names,
-            // and are looked up after this section and before `/Prev`.
-            if let Some(stm_off) = xref_stm {
-                if stm_off < file_len && seen.insert(stm_off) {
-                    parse_xref_stream(file, file_len, stm_off, xref)?;
+        let trailer = if probe[trimmed..n].starts_with(b"xref") {
+            let trailer = parse_classic_xref(file, file_len, off, xref)?;
+            // ISO 32000-1 §7.5.8.4: first this table, then its supplement,
+            // then the previous section named by this table's trailer.
+            if let Some(stm) = trailer.supplement.and_then(physical) {
+                if seen.insert(stm) {
+                    parse_xref_stream(file, file_len, stm, xref)?;
                 }
             }
-            cur_offset = prev;
+            trailer
         } else {
-            let (r, prev) = parse_xref_stream(file, file_len, off, xref)?;
-            if root_id.is_none() {
-                root_id = r;
+            parse_xref_stream(file, file_len, off, xref)?
+        };
+        root = root.or(trailer.root);
+        next = trailer.prev.and_then(physical);
+    }
+    if origin != 0 {
+        for entry in xref.iter_mut() {
+            if let XRefSlot::Raw { offset, .. } = entry {
+                *offset = physical(*offset)
+                    .ok_or_else(|| ReaderError::Pdf("object offset outside the PDF".into()))?;
             }
-            cur_offset = prev;
         }
     }
-
-    root_id.ok_or_else(|| ReaderError::Pdf("trailer missing /Root".into()))
+    root.and_then(|r| r.resolve(xref))
+        .ok_or_else(|| ReaderError::Pdf("missing or undefined trailer /Root".into()))
 }
 
 /// The streaming reader copies stream bytes as they are on disk, so it cannot
@@ -1221,9 +1506,10 @@ fn reserve_xref_slots(
     let end = start
         .checked_add(count)
         .filter(|&end| end as u64 <= file_len)
+        .filter(|&end| end as u64 <= MAX_XREF_STREAM_BYTES / size_of::<XRefSlot>() as u64)
         .ok_or_else(|| ReaderError::Pdf("xref section larger than the file".into()))?;
     if xref.len() < end {
-        xref.resize(end, XRefSlot::Free);
+        xref.resize(end, XRefSlot::Missing);
     }
     Ok(())
 }
@@ -1232,16 +1518,16 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Returns `(root, prev, xref_stm)` from a classic `xref ... trailer << >>`
+/// Returns the trailer from a classic `xref ... trailer << >>`
 /// section. The section is read as bytes: whatever follows the trailer is
 /// usually binary (the next revision's objects, or a linearised file's first
 /// page), so nothing here may assume the read window is text.
 fn parse_classic_xref(
-    file: &mut File,
+    file: &mut impl PdfSource,
     file_len: u64,
     off: u64,
     xref: &mut Vec<XRefSlot>,
-) -> Result<(Option<u32>, Option<u64>, Option<u64>)> {
+) -> Result<Trailer> {
     const STEP: usize = 1024 * 1024;
     const MAX_SECTION: usize = 64 * 1024 * 1024;
 
@@ -1285,144 +1571,106 @@ fn parse_classic_xref(
         .filter(|l| !l.is_empty());
     let parse_num = |tok: &[u8]| -> Option<u64> { std::str::from_utf8(tok).ok()?.parse().ok() };
 
-    // Skip the `xref` line.
-    for l in lines.by_ref() {
-        if l == b"xref" {
-            break;
-        }
+    let invalid = || ReaderError::Pdf("incomplete or invalid cross-reference table".into());
+    if lines.next() != Some(b"xref".as_slice()) {
+        return Err(invalid());
     }
-
+    let as_index = |token| usize::try_from(parse_num(token)?).ok();
     while let Some(line) = lines.next() {
-        let mut parts = line.split(|b| b.is_ascii_whitespace()).filter(|t| !t.is_empty());
-        let (Some(start), Some(count)) = (
-            parts.next().and_then(parse_num),
-            parts.next().and_then(parse_num),
-        ) else {
-            break;
-        };
-        let (start, count) = (start as usize, count as usize);
+        let mut parts = line.split(|&b| is_ws(b)).filter(|t| !t.is_empty());
+        let start = parts.next().and_then(as_index).ok_or_else(invalid)?;
+        let count = parts.next().and_then(as_index).ok_or_else(invalid)?;
         reserve_xref_slots(xref, start, count, file_len)?;
-        for i in 0..count {
-            let Some(entry_line) = lines.next() else {
-                break;
-            };
-            let mut ep = entry_line
-                .split(|b| b.is_ascii_whitespace())
-                .filter(|t| !t.is_empty());
-            let (Some(o_tok), Some(_gen), Some(flag)) = (ep.next(), ep.next(), ep.next()) else {
+        for slot in &mut xref[start..start + count] {
+            let entry_line = lines.next().ok_or_else(invalid)?;
+            if !matches!(slot, XRefSlot::Missing) {
                 continue;
-            };
-            if flag == b"n" {
-                if let Some(entry_off) = parse_num(o_tok) {
-                    if matches!(xref[start + i], XRefSlot::Free) {
-                        xref[start + i] = XRefSlot::Raw { offset: entry_off };
-                    }
-                }
             }
+            let mut ep = entry_line.split(|&b| is_ws(b)).filter(|t| !t.is_empty());
+            let (Some(position), Some(generation), Some(flag)) = (ep.next(), ep.next(), ep.next())
+            else {
+                return Err(invalid());
+            };
+            *slot = match flag {
+                b"f" => XRefSlot::Free,
+                b"n" => XRefSlot::Raw {
+                    offset: parse_num(position)
+                        .ok_or_else(|| ReaderError::Pdf("invalid xref offset".into()))?,
+                    generation: parse_num(generation)
+                        .and_then(|v| u16::try_from(v).ok())
+                        .ok_or_else(|| ReaderError::Pdf("invalid xref generation".into()))?,
+                },
+                _ => return Err(invalid()),
+            };
         }
     }
 
-    let Some((dict_start, dict_end)) = dict_span else {
-        return Ok((None, None, None));
-    };
+    let (dict_start, dict_end) =
+        dict_span.ok_or_else(|| ReaderError::Pdf("missing trailer dictionary".into()))?;
     let mut trailer_dict = buf[dict_start..dict_end].to_vec();
     blank_pdf_comments_in_slice(&mut trailer_dict);
     reject_encrypted(&trailer_dict)?;
-    let root = extract_dict_ref(&trailer_dict, b"Root");
-    let non_negative = |key: &[u8]| {
-        extract_dict_int(&trailer_dict, key)
-            .filter(|&v| v >= 0)
-            .map(|v| v as u64)
-    };
-    Ok((root, non_negative(b"Prev"), non_negative(b"XRefStm")))
+    Ok(Trailer::new(&trailer_dict))
 }
 
 fn parse_xref_stream(
-    file: &mut File,
+    file: &mut impl PdfSource,
     file_len: u64,
     off: u64,
     xref: &mut Vec<XRefSlot>,
-) -> Result<(Option<u32>, Option<u64>)> {
-    file.seek(SeekFrom::Start(off))
-        .map_err(|e| ReaderError::Pdf(format!("seek xref stream: {e}")))?;
-    let head_len = (file_len - off).min(4096) as usize;
-    let mut head = vec![0u8; head_len];
-    file.read_exact(&mut head)
-        .map_err(|e| ReaderError::Pdf(format!("read xref stream head: {e}")))?;
-
-    let obj_kw = find_keyword(&head, b"obj")
-        .ok_or_else(|| ReaderError::Pdf("xref stream missing obj".into()))?;
-    let body_start = skip_ws(&head, obj_kw + 3);
-    let (body_end, stream_rel) = find_body_end(&head, body_start)
-        .ok_or_else(|| ReaderError::Pdf("xref stream missing stream".into()))?;
-    let stream_rel = stream_rel.ok_or_else(|| ReaderError::Pdf("xref obj has no stream".into()))?;
-
-    let mut dict = head[body_start..body_end].to_vec();
-    blank_pdf_comments_in_slice(&mut dict);
-
+) -> Result<Trailer> {
+    let (dict, stream_offset) = read_object_window(file, file_len, off, None)?;
+    let stream_off =
+        stream_offset.ok_or_else(|| ReaderError::Pdf("xref object has no stream".into()))?;
     reject_encrypted(&dict)?;
-    let size = extract_dict_int(&dict, b"Size").unwrap_or(0).max(0) as usize;
-    let stream_off = off + stream_rel as u64;
+    let size = extract_dict_int(&dict, b"Size")
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| ReaderError::Pdf("invalid xref /Size".into()))?;
     let length = extract_dict_int(&dict, b"Length")
         .ok_or_else(|| ReaderError::Pdf("xref stream missing /Length".into()))?;
     // Everything below is sized by numbers the file states about itself.
-    if length < 0 || length as u64 > file_len.saturating_sub(stream_off) {
-        return Err(ReaderError::Pdf("xref stream /Length runs past the file".into()));
+    if length < 0
+        || length as u64
+            > file_len
+                .saturating_sub(stream_off)
+                .min(MAX_XREF_STREAM_BYTES)
+    {
+        return Err(ReaderError::Pdf(
+            "xref stream /Length runs past the file".into(),
+        ));
     }
-    let length = length as usize;
-    let w = extract_dict_int_array(&dict, b"W")
+    let mut widths = xref_integers(&dict, b"W")?
         .ok_or_else(|| ReaderError::Pdf("xref stream missing /W".into()))?;
-    if w.len() != 3 {
+    let mut width = || {
+        widths
+            .next()
+            .flatten()
+            .filter(|&n| n <= 8)
+            .ok_or_else(|| ReaderError::Pdf("invalid xref /W field width".into()))
+    };
+    let (w0, w1, w2) = (width()?, width()?, width()?);
+    if widths.next().is_some() {
         return Err(ReaderError::Pdf("xref /W must have 3 entries".into()));
     }
-    if w.iter().any(|&n| !(0..=8).contains(&n)) {
-        return Err(ReaderError::Pdf("xref /W field width out of range".into()));
-    }
-    let (w0, w1, w2) = (w[0] as usize, w[1] as usize, w[2] as usize);
     let stride = w0 + w1 + w2;
     if stride == 0 {
         return Err(ReaderError::Pdf("xref /W sum is 0".into()));
     }
 
-    let index = extract_dict_int_array(&dict, b"Index").unwrap_or_else(|| vec![0, size as i64]);
-    let root = extract_dict_ref(&dict, b"Root");
-    let prev = extract_dict_int(&dict, b"Prev").map(|v| v as u64);
+    let index = xref_integers(&dict, b"Index")?;
+    let trailer = Trailer::new(&dict);
 
-    file.seek(SeekFrom::Start(stream_off))
-        .map_err(|e| ReaderError::Pdf(format!("seek xref stream body: {e}")))?;
-    let mut compressed = vec![0u8; length];
-    file.read_exact(&mut compressed)
-        .map_err(|e| ReaderError::Pdf(format!("read xref stream body: {e}")))?;
-
-    let mut raw = if extract_dict_name(&dict, b"Filter").as_deref() == Some(b"FlateDecode")
-        || extract_dict_first_name_in_array(&dict, b"Filter").as_deref() == Some(b"FlateDecode")
-    {
-        // An entry is at most 24 bytes and there cannot be more entries than
-        // bytes in the file, so anything longer is not a table.
-        let limit = file_len.saturating_mul(24).min(MAX_XREF_STREAM_BYTES);
-        let mut z = ZlibDecoder::new(&compressed[..]).take(limit + 1);
-        let mut buf = Vec::new();
-        z.read_to_end(&mut buf)
-            .map_err(|e| ReaderError::Pdf(format!("inflate xref stream: {e}")))?;
-        if buf.len() as u64 > limit {
-            return Err(ReaderError::Pdf("xref stream inflates past any plausible table".into()));
-        }
-        buf
-    } else {
-        compressed
-    };
-
-    // Undo PNG predictor if `/DecodeParms << /Predictor >= 10 >>`.
-    if let Some(dp) = extract_dict_value_bytes(&dict, b"DecodeParms") {
-        let predictor = extract_dict_int(&dp, b"Predictor").unwrap_or(1);
-        if predictor >= 10 {
-            let cols = extract_dict_int(&dp, b"Columns").unwrap_or(stride as i64);
-            if cols <= 0 || cols as u64 > file_len {
-                return Err(ReaderError::Pdf("xref stream /Columns out of range".into()));
-            }
-            raw = undo_png_predictor(&raw, cols as usize)?;
-        }
-    }
+    // An entry is at most 24 bytes and there cannot be more useful
+    // entries than bytes in the file. Bound each filter stage as well.
+    let limit = file_len.saturating_mul(24).min(MAX_XREF_STREAM_BYTES);
+    let plan = pipeline::Plan::xref(&dict)?;
+    let raw = pipeline::Plan::read(
+        plan.as_ref(),
+        file,
+        stream_off,
+        length as u64,
+        limit as usize,
+    )?;
 
     reserve_xref_slots(xref, 0, size, file_len)?;
 
@@ -1434,15 +1682,21 @@ fn parse_xref_stream(
         v
     };
 
+    // §7.5.8.2 Table 17. Read pairs in order without allocating an
+    // integer vector proportional to a potentially very long /Index.
+    // An incomplete update must not expose a previous version of a row.
+    let invalid_index = || ReaderError::Pdf("invalid xref /Index".into());
+    let mut previous_end = 0;
     let mut pos = 0usize;
-    for pair in index.chunks_exact(2) {
-        let start = pair[0].max(0) as usize;
-        let count = pair[1].max(0) as usize;
-        reserve_xref_slots(xref, start, count, file_len)?;
-        for i in 0..count {
-            if pos + stride > raw.len() {
-                break;
-            }
+    let mut subsection = |start: usize, count: usize| -> Result<()> {
+        if start < previous_end || start > size || count > size - start {
+            return Err(invalid_index());
+        }
+        if count > (raw.len() - pos) / stride {
+            return Err(ReaderError::Pdf("truncated xref stream".into()));
+        }
+        previous_end = start + count;
+        for slot in &mut xref[start..previous_end] {
             let typ = if w0 == 0 {
                 1u64
             } else {
@@ -1452,65 +1706,35 @@ fn parse_xref_stream(
             let f2 = read_be(&raw[pos + w0 + w1..pos + stride]);
             pos += stride;
 
-            if matches!(xref[start + i], XRefSlot::Free) {
-                xref[start + i] = match typ {
-                    1 => XRefSlot::Raw { offset: f1 },
+            if matches!(slot, XRefSlot::Missing) {
+                let invalid = |_| ReaderError::Pdf("xref field out of range".into());
+                *slot = match typ {
+                    1 => XRefSlot::Raw {
+                        offset: f1,
+                        generation: u16::try_from(f2).map_err(invalid)?,
+                    },
                     2 => XRefSlot::Compressed {
-                        stm_id: f1 as u32,
-                        idx: f2 as u32,
+                        stm_id: u32::try_from(f1).map_err(invalid)?,
+                        idx: u32::try_from(f2).map_err(invalid)?,
                     },
                     _ => XRefSlot::Free,
                 };
             }
         }
-    }
-
-    Ok((root, prev))
-}
-
-fn undo_png_predictor(data: &[u8], cols: usize) -> Result<Vec<u8>> {
-    let row_in = cols + 1;
-    if cols == 0 || data.len() % row_in != 0 {
-        return Err(ReaderError::Pdf("invalid PNG predictor row length".into()));
-    }
-    let rows = data.len() / row_in;
-    let mut out = vec![0u8; rows * cols];
-    for r in 0..rows {
-        let filt = data[r * row_in];
-        let src = &data[r * row_in + 1..(r + 1) * row_in];
-        for c in 0..cols {
-            let up = if r > 0 { out[(r - 1) * cols + c] } else { 0 };
-            let left = if c > 0 { out[r * cols + c - 1] } else { 0 };
-            let up_left = if r > 0 && c > 0 {
-                out[(r - 1) * cols + c - 1]
-            } else {
-                0
-            };
-            let v = match filt {
-                0 => src[c],
-                1 => src[c].wrapping_add(left),
-                2 => src[c].wrapping_add(up),
-                3 => src[c].wrapping_add(((left as u16 + up as u16) / 2) as u8),
-                4 => {
-                    let p = left as i32 + up as i32 - up_left as i32;
-                    let pa = (p - left as i32).abs();
-                    let pb = (p - up as i32).abs();
-                    let pc = (p - up_left as i32).abs();
-                    let pr = if pa <= pb && pa <= pc {
-                        left
-                    } else if pb <= pc {
-                        up
-                    } else {
-                        up_left
-                    };
-                    src[c].wrapping_add(pr)
-                }
-                _ => src[c],
-            };
-            out[r * cols + c] = v;
+        Ok(())
+    };
+    if let Some(mut index) = index {
+        while let Some(start) = index.next() {
+            subsection(
+                start.ok_or_else(invalid_index)?,
+                index.next().flatten().ok_or_else(invalid_index)?,
+            )?;
         }
+    } else {
+        subsection(0, size)?;
     }
-    Ok(out)
+
+    Ok(trailer)
 }
 
 // ============================================================================
@@ -1570,18 +1794,29 @@ fn blank_pdf_comments_in_slice(buf: &mut [u8]) {
     }
 }
 
-fn find_keyword(buf: &[u8], kw: &[u8]) -> Option<usize> {
-    let klen = kw.len();
-    for i in 0..buf.len().saturating_sub(klen) {
-        if &buf[i..i + klen] == kw {
-            let before_ok = i == 0 || is_delim(buf[i - 1]);
-            let after_ok = i + klen == buf.len() || is_delim(buf[i + klen]);
-            if before_ok && after_ok {
-                return Some(i);
-            }
+/// Read a regular token in an indirect-object or object-stream header.
+/// Comments can contain arbitrary bytes, including non-UTF-8 text.
+fn header_word<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    loop {
+        *pos = skip_ws(buf, *pos);
+        if buf.get(*pos) != Some(&b'%') {
+            break;
+        }
+        while *pos < buf.len() && !matches!(buf[*pos], b'\n' | b'\r') {
+            *pos += 1;
         }
     }
-    None
+    let start = *pos;
+    while *pos < buf.len() && !is_delim(buf[*pos]) {
+        *pos += 1;
+    }
+    (start < *pos).then(|| &buf[start..*pos])
+}
+
+fn object_header(buf: &[u8], pos: &mut usize) -> Option<ObjectRef> {
+    let id = u32::try_from(parse_plain_int(header_word(buf, pos)?)?).ok()?;
+    let generation = u16::try_from(parse_plain_int(header_word(buf, pos)?)?).ok()?;
+    (header_word(buf, pos)? == b"obj").then_some(ObjectRef { id, generation })
 }
 
 /// Find end of an indirect object's dictionary/value before `stream` or `endobj`.
@@ -1620,6 +1855,7 @@ fn find_body_end(buf: &[u8], start: usize) -> Option<(usize, Option<usize>)> {
                 d_depth += 1;
                 i += 2;
             }
+            b'<' => i = skip_hex_string(buf, i),
             b'>' if i + 1 < len && buf[i + 1] == b'>' => {
                 d_depth = d_depth.saturating_sub(1);
                 i += 2;
@@ -1661,40 +1897,58 @@ fn find_body_end(buf: &[u8], start: usize) -> Option<(usize, Option<usize>)> {
     None
 }
 
-/// Find top-level key `/Key` inside a PDF dictionary slice `<< ... >>`,
-/// returning `(key_start, val_start, val_end)`.
-fn find_top_level_dict_entry(dict: &[u8], key: &[u8]) -> Option<(usize, usize, usize)> {
-    let mut i = skip_ws(dict, 0);
-    if !dict[i..].starts_with(b"<<") {
-        return None;
-    }
-    i += 2;
+/// A null dictionary value has the same effect as omitting the key,
+/// including for inherited page attributes (§7.3.9).
+pub(crate) fn dictionary_entries(
+    dict: &[u8],
+) -> impl Iterator<Item = (Name<'_>, usize, usize, usize)> {
+    raw_dictionary_entries(dict).filter(|&(_, _, start, end)| &dict[start..end] != b"null")
+}
 
-    while i < dict.len() {
-        i = skip_ws(dict, i);
-        // A dictionary cut off before its `>>` ends here, not one byte later.
-        if i >= dict.len() || dict[i..].starts_with(b">>") {
-            break;
-        }
-        if dict[i] != b'/' {
+/// Include nulls when replacing an entry so the result never contains
+/// two keys with the same name. The offsets preserve the original spelling.
+fn raw_dictionary_entries(dict: &[u8]) -> impl Iterator<Item = (Name<'_>, usize, usize, usize)> {
+    let start = skip_ws(dict, 0);
+    let mut i = if dict[start..].starts_with(b"<<") {
+        start + 2
+    } else {
+        dict.len()
+    };
+    std::iter::from_fn(move || {
+        while i < dict.len() {
+            i = skip_ws(dict, i);
+            if i >= dict.len() || dict[i..].starts_with(b">>") {
+                return None;
+            }
+            if dict[i] != b'/' {
+                i += 1;
+                continue;
+            }
+            let key_start = i;
             i += 1;
-            continue;
+            while i < dict.len() && !is_delim(dict[i]) {
+                i += 1;
+            }
+            let name = Name::new(&dict[key_start + 1..i]);
+            let begin = skip_ws(dict, i);
+            i = skip_pdf_value(dict, begin);
+            if let Some(name) = name {
+                return Some((name, key_start, begin, i));
+            }
         }
-        let key_start = i;
-        i += 1;
-        let name_start = i;
-        while i < dict.len() && !is_delim(dict[i]) {
-            i += 1;
-        }
-        let name = &dict[name_start..i];
-        let val_start = skip_ws(dict, i);
-        let val_end = skip_pdf_value(dict, val_start);
-        if name == key || (name.contains(&b'#') && Name::new(name).as_deref() == Some(key)) {
-            return Some((key_start, val_start, val_end));
-        }
-        i = val_end;
-    }
-    None
+        None
+    })
+}
+
+fn find_top_level_dict_entry(dict: &[u8], key: &[u8]) -> Option<(usize, usize, usize)> {
+    dictionary_entries(dict)
+        .find_map(|(name, start, begin, end)| (name.as_ref() == key).then_some((start, begin, end)))
+}
+
+/// In compact PDF syntax the end of a hex string may immediately
+/// precede a dictionary terminator, as in `<ABCD>>>`.
+fn skip_hex_string(buf: &[u8], start: usize) -> usize {
+    memchr::memchr(b'>', &buf[start..]).map_or(buf.len(), |i| start + i + 1)
 }
 
 fn skip_pdf_value(buf: &[u8], start: usize) -> usize {
@@ -1709,10 +1963,16 @@ fn skip_pdf_value(buf: &[u8], start: usize) -> usize {
             while i < len && d > 0 {
                 match buf[i] {
                     b'(' => i = skip_literal_string(buf, i),
+                    b'%' => {
+                        while i < len && !matches!(buf[i], b'\n' | b'\r') {
+                            i += 1;
+                        }
+                    }
                     b'<' if i + 1 < len && buf[i + 1] == b'<' => {
                         d += 1;
                         i += 2;
                     }
+                    b'<' => i = skip_hex_string(buf, i),
                     b'>' if i + 1 < len && buf[i + 1] == b'>' => {
                         d -= 1;
                         i += 2;
@@ -1722,19 +1982,18 @@ fn skip_pdf_value(buf: &[u8], start: usize) -> usize {
             }
             i
         }
-        b'<' => {
-            let mut i = start + 1;
-            while i < len && buf[i] != b'>' {
-                i += 1;
-            }
-            (i + 1).min(len)
-        }
+        b'<' => skip_hex_string(buf, start),
         b'[' => {
             let mut i = start + 1;
             let mut d = 1usize;
             while i < len && d > 0 {
                 match buf[i] {
                     b'(' => i = skip_literal_string(buf, i),
+                    b'%' => {
+                        while i < len && !matches!(buf[i], b'\n' | b'\r') {
+                            i += 1;
+                        }
+                    }
                     b'[' => {
                         d += 1;
                         i += 1;
@@ -1798,7 +2057,14 @@ fn skip_literal_string(buf: &[u8], start: usize) -> usize {
             _ => i += 1,
         }
     }
-    i
+    i.min(buf.len())
+}
+
+fn set_decoded_length(body: &mut Vec<u8>, len: usize) {
+    for key in [b"Filter".as_slice(), b"Length", b"DecodeParms", b"DP"] {
+        *body = strip_dict_key(body, key);
+    }
+    inject_before_dict_end(body, format!(" /Length {}", len).as_bytes());
 }
 
 fn extract_dict_value_bytes(dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
@@ -1810,27 +2076,31 @@ fn extract_dict_name(dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     let v = extract_dict_value_bytes(dict, key)?;
     let s = skip_ws(&v, 0);
     if v.get(s) == Some(&b'/') {
-        Some(v[s + 1..].to_vec())
+        Some(Name::new(&v[s + 1..])?.to_vec())
     } else {
         None
     }
 }
 
-fn extract_dict_first_name_in_array(dict: &[u8], key: &[u8]) -> Option<Vec<u8>> {
-    let v = extract_dict_value_bytes(dict, key)?;
-    let s = skip_ws(&v, 0);
-    if v.get(s) != Some(&b'[') {
-        return None;
+/// Interpret a filter or parameter object as a single value or as a
+/// bounded list. Each value may itself be an indirect reference.
+fn filter_entries(value: &[u8]) -> Option<Vec<&[u8]>> {
+    let value = value.trim_ascii();
+    let Some(array) = value.strip_prefix(b"[") else {
+        return Some(vec![value]);
+    };
+    let array = array.strip_suffix(b"]")?;
+    let mut i = skip_ws(array, 0);
+    let mut items = Vec::new();
+    while i < array.len() {
+        let end = skip_pdf_value(array, i);
+        if end <= i || items.len() >= 32 {
+            return None;
+        }
+        items.push(&array[i..end]);
+        i = skip_ws(array, end);
     }
-    let inner = skip_ws(&v, s + 1);
-    if v.get(inner) != Some(&b'/') {
-        return None;
-    }
-    let mut end = inner + 1;
-    while end < v.len() && !is_delim(v[end]) {
-        end += 1;
-    }
-    Some(v[inner + 1..end].to_vec())
+    Some(items)
 }
 
 fn extract_dict_int(dict: &[u8], key: &[u8]) -> Option<i64> {
@@ -1846,16 +2116,15 @@ fn parse_plain_int(bytes: &[u8]) -> Option<i64> {
     std::str::from_utf8(bytes).ok()?.trim().parse::<i64>().ok()
 }
 
+fn parse_reference(bytes: &[u8]) -> Option<ObjectRef> {
+    let mut parts = bytes.split(|&b| is_ws(b)).filter(|v| !v.is_empty());
+    let id = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+    let generation = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+    (parts.next()? == b"R" && parts.next().is_none()).then_some(ObjectRef { id, generation })
+}
+
 fn parse_single_ref(bytes: &[u8]) -> Option<u32> {
-    let s = std::str::from_utf8(bytes).ok()?.trim();
-    let mut parts = s.split_whitespace();
-    let id: u32 = parts.next()?.parse().ok()?;
-    let _gen: u32 = parts.next()?.parse().ok()?;
-    if parts.next()? == "R" && parts.next().is_none() {
-        Some(id)
-    } else {
-        None
-    }
+    parse_reference(bytes).map(|r| r.id)
 }
 
 fn extract_dict_ref(dict: &[u8], key: &[u8]) -> Option<u32> {
@@ -1863,122 +2132,35 @@ fn extract_dict_ref(dict: &[u8], key: &[u8]) -> Option<u32> {
     parse_single_ref(&v)
 }
 
-fn extract_dict_int_array(dict: &[u8], key: &[u8]) -> Option<Vec<i64>> {
-    let v = extract_dict_value_bytes(dict, key)?;
-    let s = std::str::from_utf8(&v).ok()?.trim();
-    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
-    let mut out = Vec::new();
-    for tok in inner.split_whitespace() {
-        out.push(tok.parse::<i64>().ok()?);
+fn xref_integers<'a>(
+    dict: &'a [u8],
+    key: &[u8],
+) -> Result<Option<impl Iterator<Item = Option<usize>> + 'a>> {
+    let Some((_, start, end)) = find_top_level_dict_entry(dict, key) else {
+        return Ok(None);
+    };
+    let value = &dict[start..end];
+    if value == b"null" {
+        return Ok(None);
     }
-    Some(out)
-}
-
-fn extract_dict_f64_array(bytes: &[u8]) -> Option<Vec<f64>> {
-    let s = std::str::from_utf8(bytes).ok()?.trim();
-    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
-    let mut out = Vec::new();
-    for tok in inner.split_whitespace() {
-        out.push(tok.parse::<f64>().ok()?);
-    }
-    Some(out)
-}
-
-fn extract_dict_ref_array(dict: &[u8], key: &[u8]) -> Option<Vec<u32>> {
-    let v = extract_dict_value_bytes(dict, key)?;
-    let s = std::str::from_utf8(&v).ok()?.trim();
-    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
-    let toks: Vec<&str> = inner.split_whitespace().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 2 < toks.len() {
-        if toks[i + 2] == "R" {
-            if let Ok(id) = toks[i].parse::<u32>() {
-                out.push(id);
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    Some(out)
+    let inner = value
+        .strip_prefix(b"[")
+        .and_then(|v| v.strip_suffix(b"]"))
+        .ok_or_else(|| ReaderError::Pdf("invalid xref array".into()))?;
+    Ok(Some(
+        inner
+            .split(|&b| is_ws(b))
+            .filter(|v| !v.is_empty())
+            .map(|v| usize::try_from(parse_plain_int(v)?).ok()),
+    ))
 }
 
 fn parse_dict_ref_entries(dict: &[u8]) -> Vec<(Vec<u8>, u32)> {
-    let mut out = Vec::new();
-    let mut i = skip_ws(dict, 0);
-    if !dict[i..].starts_with(b"<<") {
-        return out;
-    }
-    i += 2;
-    while i < dict.len() {
-        i = skip_ws(dict, i);
-        // A dictionary cut off before its `>>` ends here, not one byte later.
-        if i >= dict.len() || dict[i..].starts_with(b">>") {
-            break;
-        }
-        if dict[i] != b'/' {
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let ns = i;
-        while i < dict.len() && !is_delim(dict[i]) {
-            i += 1;
-        }
-        let name = dict[ns..i].to_vec();
-        let vs = skip_ws(dict, i);
-        let ve = skip_pdf_value(dict, vs);
-        if let Some(id) = parse_single_ref(&dict[vs..ve]) {
-            out.push((name, id));
-        }
-        i = ve;
-    }
-    out
-}
-
-fn is_page_leaf(dict: &[u8]) -> bool {
-    extract_dict_name(dict, b"Type").as_deref() == Some(b"Page")
-}
-
-fn update_inherited(dict: &[u8], inh: &mut InheritedProps) {
-    if let Some(v) = extract_dict_value_bytes(dict, b"MediaBox") {
-        inh.media_box = Some(v);
-    }
-    if let Some(v) = extract_dict_value_bytes(dict, b"CropBox") {
-        inh.crop_box = Some(v);
-    }
-    if let Some(v) = extract_dict_value_bytes(dict, b"Rotate") {
-        inh.rotate = Some(v);
-    }
-    if let Some(v) = extract_dict_value_bytes(dict, b"Resources") {
-        inh.resources = Some(v);
-    }
-    if let Some(v) = extract_dict_value_bytes(dict, b"UserUnit") {
-        inh.user_unit = Some(v);
-    }
-}
-
-fn compute_page_dimensions(page_dict: &[u8], inh: &InheritedProps) -> Result<(f64, f64)> {
-    let box_bytes = extract_dict_value_bytes(page_dict, b"CropBox")
-        .or_else(|| inh.crop_box.clone())
-        .or_else(|| extract_dict_value_bytes(page_dict, b"MediaBox"))
-        .or_else(|| inh.media_box.clone())
-        .ok_or_else(|| ReaderError::Pdf("page missing /MediaBox".into()))?;
-    let vals = extract_dict_f64_array(&box_bytes)
-        .filter(|v| v.len() == 4)
-        .ok_or_else(|| ReaderError::Pdf("invalid /MediaBox".into()))?;
-    let mut w = (vals[2] - vals[0]).abs();
-    let mut h = (vals[3] - vals[1]).abs();
-
-    let rot = extract_dict_int(page_dict, b"Rotate")
-        .or_else(|| inh.rotate.as_deref().and_then(parse_plain_int))
-        .unwrap_or(0)
-        .rem_euclid(360);
-    if rot == 90 || rot == 270 {
-        std::mem::swap(&mut w, &mut h);
-    }
-    Ok((w, h))
+    dictionary_entries(dict)
+        .filter_map(|(name, _, start, end)| {
+            Some((name.to_vec(), parse_single_ref(&dict[start..end])?))
+        })
+        .collect()
 }
 
 fn strip_dict_key(dict: &[u8], key: &[u8]) -> Vec<u8> {
@@ -2000,94 +2182,103 @@ fn inject_before_dict_end(dict: &mut Vec<u8>, extra: &[u8]) {
 
 fn find_all_refs(buf: &[u8]) -> Vec<u32> {
     let mut out = Vec::new();
-    let len = buf.len();
-    let mut i = 0;
-    while i < len {
-        if buf[i] == b'(' {
-            i = skip_literal_string(buf, i);
+    append_all_refs(buf, &mut out);
+    out
+}
+
+/// Find a reference in a comment-blanked object body, skipping strings.
+/// Stream payloads never pass through here. Look backwards from R so ordinary
+/// dictionaries and large numeric arrays can skip directly to a candidate.
+fn next_reference(buf: &[u8], mut i: usize) -> Option<(std::ops::Range<usize>, ObjectRef)> {
+    while let Some(step) = memchr::memchr2(b'R', b'(', &buf[i..]) {
+        let token = i + step;
+        if buf[token] == b'(' {
+            i = skip_literal_string(buf, token);
             continue;
         }
-        if buf[i].is_ascii_digit() && (i == 0 || is_delim(buf[i - 1])) {
-            let s1 = i;
-            while i < len && buf[i].is_ascii_digit() {
-                i += 1;
+        i = token + 1;
+        if i < buf.len() && !is_delim(buf[i]) {
+            continue;
+        }
+        let mut start = token;
+        for _ in 0..2 {
+            while start > 0 && is_ws(buf[start - 1]) {
+                start -= 1;
             }
-            let e1 = i;
-            if e1 < len && is_ws(buf[e1]) {
-                let s2 = skip_ws(buf, e1);
-                let mut e2 = s2;
-                while e2 < len && buf[e2].is_ascii_digit() {
-                    e2 += 1;
-                }
-                if e2 > s2 && e2 < len && is_ws(buf[e2]) {
-                    let r_pos = skip_ws(buf, e2);
-                    if r_pos < len
-                        && buf[r_pos] == b'R'
-                        && (r_pos + 1 == len || is_delim(buf[r_pos + 1]))
-                    {
-                        if let Ok(id) = std::str::from_utf8(&buf[s1..e1])
-                            .unwrap_or("")
-                            .parse::<u32>()
-                        {
-                            out.push(id);
-                        }
-                        i = r_pos + 1;
-                        continue;
-                    }
-                }
+            while start > 0 && buf[start - 1].is_ascii_digit() {
+                start -= 1;
             }
-        } else {
-            i += 1;
+        }
+        if start > 0 && (!is_delim(buf[start - 1]) || buf[start - 1] == b'/') {
+            continue;
+        }
+        if let Some(reference) = parse_reference(&buf[start..i]) {
+            return Some((start..i, reference));
         }
     }
-    out
+    None
+}
+
+/// The newest xref selects one generation per number. An older generation
+/// is an undefined reference (§7.3.10), even when that number has been
+/// reused. Preserve byte positions for the object-stream range cache.
+fn null_undefined_references(body: &mut [u8], xref: &[XRefSlot]) {
+    let mut i = 0;
+    while let Some((range, reference)) = next_reference(body, i) {
+        i = range.end;
+        if reference.resolve(xref).is_none() {
+            let target = &mut body[range];
+            target[..4].copy_from_slice(b"null");
+            target[4..].fill(b' ');
+        }
+    }
+}
+
+fn append_all_refs(buf: &[u8], out: &mut Vec<u32>) {
+    let mut i = 0;
+    while let Some((range, reference)) = next_reference(buf, i) {
+        out.push(reference.id);
+        i = range.end;
+    }
 }
 
 fn remap_refs(buf: &[u8], remap: &HashMap<u32, u32>) -> Vec<u8> {
     let mut out = Vec::with_capacity(buf.len());
-    let len = buf.len();
-    let mut i = 0;
-    while i < len {
-        if buf[i] == b'(' {
-            let end = skip_literal_string(buf, i);
-            out.extend_from_slice(&buf[i..end]);
-            i = end;
-            continue;
-        }
-        if buf[i].is_ascii_digit() && (i == 0 || is_delim(buf[i - 1])) {
-            let s1 = i;
-            let mut e1 = i;
-            while e1 < len && buf[e1].is_ascii_digit() {
-                e1 += 1;
-            }
-            if e1 < len && is_ws(buf[e1]) {
-                let s2 = skip_ws(buf, e1);
-                let mut e2 = s2;
-                while e2 < len && buf[e2].is_ascii_digit() {
-                    e2 += 1;
-                }
-                if e2 > s2 && e2 < len && is_ws(buf[e2]) {
-                    let r_pos = skip_ws(buf, e2);
-                    if r_pos < len
-                        && buf[r_pos] == b'R'
-                        && (r_pos + 1 == len || is_delim(buf[r_pos + 1]))
-                    {
-                        if let Ok(orig) = std::str::from_utf8(&buf[s1..e1])
-                            .unwrap_or("")
-                            .parse::<u32>()
-                        {
-                            let new_id = remap.get(&orig).copied().unwrap_or(orig);
-                            out.extend_from_slice(format!("{new_id} 0 R").as_bytes());
-                            i = r_pos + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        out.push(buf[i]);
-        i += 1;
+    let mut start = 0;
+    while let Some((range, reference)) = next_reference(buf, start) {
+        out.extend_from_slice(&buf[start..range.start]);
+        let new_id = remap.get(&reference.id).copied().unwrap_or(reference.id);
+        out.extend_from_slice(format!("{new_id} 0 R").as_bytes());
+        start = range.end;
     }
+    out.extend_from_slice(&buf[start..]);
+    out
+}
+
+#[cfg(test)]
+mod brotli_tests;
+#[cfg(test)]
+mod xref_tests;
+
+#[cfg(test)]
+mod optional_tests;
+
+#[cfg(test)]
+fn test_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let count = objects.len() + 1;
+    let mut xref = format!("xref\n0 {count}\n0000000000 65535 f \n");
+    for (i, obj) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", out.len()));
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(obj);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let start = out.len();
+    out.extend_from_slice(xref.as_bytes());
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n").as_bytes(),
+    );
     out
 }
 
@@ -2130,7 +2321,7 @@ mod tests {
 
         let mut out = Vec::new();
         out.extend_from_slice(b"%PDF-1.7\n");
-        let mut offsets = vec![0usize; 7];
+        let mut offsets = [0usize; 7];
 
         offsets[1] = out.len();
         out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
@@ -2269,7 +2460,11 @@ mod tests {
         // Trigger streaming downscale on our 64×64×3 = 12,288 B images via threshold 4096.
         let standalone = spdf
             .materialize_single_page_pdf_with_threshold(
-                page_id, &page_obj, &inherited, 400, 200, 400.0, 200.0, 4096,
+                page_id,
+                &page_obj,
+                &inherited,
+                PageTarget::Fit(400),
+                4096,
             )
             .unwrap();
         let _ = std::fs::remove_file(&tmp);

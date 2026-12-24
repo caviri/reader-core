@@ -284,7 +284,9 @@ self.onmessage = async (event) => {
     try {
       await ensureWasm();
       if (!doc) throw new Error("No document open.");
-      const json = doc.pageText(msg.page);
+      const json = msg.maxEdge && typeof doc.pageTextAtSize === "function"
+        ? doc.pageTextAtSize(msg.page, msg.maxEdge)
+        : doc.pageText(msg.page);
       self.postMessage({ id: msg.id, ok: true, json });
     } catch (err) {
       self.postMessage({

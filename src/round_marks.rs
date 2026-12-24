@@ -11,7 +11,7 @@
 
 use hayro::vello_cpu::color::PremulRgba8;
 use hayro::vello_cpu::kurbo::Point;
-use hayro::vello_cpu::{Pixmap, RenderContext};
+use hayro::vello_cpu::RenderContext;
 
 type Rgb = [u8; 3];
 const SIDE: usize = 32;
@@ -247,7 +247,7 @@ impl Tile {
         }
         let x = (self.index % columns * SIDE + self.x0) as f64;
         let y = (self.index / columns * SIDE + self.y0) as f64;
-        let pixmap = Pixmap::from_parts(pixels, width as u16, height as u16);
+        let pixmap = crate::pdf::premul_pixmap(pixels, width as u16, height as u16);
         crate::pdf::paint_patch(ctx, x, y, pixmap)
     }
 }
@@ -339,7 +339,7 @@ mod tests {
     use super::*;
     use hayro::vello_cpu::color::AlphaColor;
     use hayro::vello_cpu::kurbo::{Affine, Rect, Shape};
-    use hayro::vello_cpu::{Image, RenderSettings, Resources};
+    use hayro::vello_cpu::{Image, Pixmap, RenderSettings, Resources};
 
     const RED: Rgb = [255, 0, 0];
     const BLUE: Rgb = [0, 0, 255];
@@ -356,9 +356,9 @@ mod tests {
     }
 
     fn draw(mut ctx: RenderContext) -> Pixmap {
-        let mut result = Pixmap::new(ctx.width(), ctx.height());
+        let mut result = hayro::vello_cpu::Pixmap::new(ctx.width(), ctx.height());
         ctx.flush();
-        ctx.render_to_pixmap(&mut Resources::new(), &mut result);
+        ctx.render(&mut result, &mut Resources::new());
         result
     }
 
@@ -466,7 +466,7 @@ mod tests {
         dots.flush(&mut ctx);
         assert!(dots.is_empty());
         assert_eq!(*ctx.transform(), translation);
-        ctx.pop_clip_path();
+        ctx.pop_clip();
         ctx.fill_rect(&Rect::new(4.0, 3.0, 5.0, 4.0));
         assert!(dots.add(&mut ctx, Point::new(66.5, 44.5), 1.0, BLUE));
         dots.flush(&mut ctx);

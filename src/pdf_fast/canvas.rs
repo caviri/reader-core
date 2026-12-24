@@ -5,10 +5,9 @@
 
 use std::collections::HashMap;
 
-use hayro::hayro_interpret::font::Glyph;
+use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::{
-    BlendMode, CacheKey, ClipPath, Device, FillRule, GlyphDrawMode, Image, Paint, PathDrawMode,
-    SoftMask,
+    BlendMode, ClipPath, Device, DrawMode, DrawProps, FillRule, Image, ImageDrawProps, SoftMask,
 };
 use hayro::vello_cpu::color::{AlphaColor, PremulRgba8};
 use hayro::vello_cpu::kurbo::{
@@ -17,9 +16,10 @@ use hayro::vello_cpu::kurbo::{
 use hayro::vello_cpu::peniko::Fill;
 use hayro::vello_cpu::{Mask, PaintType, Pixmap, RenderSettings, Resources};
 
+use super::bands::Bands;
 use super::labels::Metric;
 use super::path::{Path, STROKE_ELEMENTS};
-use super::{for_each_chunk_mut, max_scale_factor, paint_fill, paint_stroke, GState};
+use super::{max_scale_factor, paint_fill, paint_stroke, GState};
 use crate::raster::Raster;
 use crate::round_marks::RoundMarks;
 use crate::settled::SettledContext;
@@ -35,7 +35,6 @@ struct Outline {
 
 pub(super) struct Canvas {
     ctx: SettledContext,
-    multi_threaded: bool,
     pixels: Option<Pixmap>,
     clips: Vec<(BezPath, Fill)>,
     // Only the prefix below applied is on Vello's clip stack. The suffix
@@ -44,8 +43,10 @@ pub(super) struct Canvas {
     // A deep prefix can be represented by a single mask layer.
     masked: Option<(usize, Mask)>,
     covers: Vec<[f32; 3]>,
+    bands: Bands,
     marks: RoundMarks,
     queued: usize,
+    dash_steps: usize,
     outlines: HashMap<u128, Outline>,
     outline_elements: usize,
     pub(super) measuring: Option<Vec<Metric>>,
@@ -103,37 +104,35 @@ impl Canvas {
     pub(super) fn new(width: u16, height: u16) -> Self {
         let mut settings = RenderSettings::default();
         #[cfg(target_arch = "wasm32")]
-        let multi_threaded = {
+        {
             settings.num_threads = 0;
-            false
-        };
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        let multi_threaded = {
+        {
             let pixels = u64::from(width) * u64::from(height);
             if pixels >= 200_000 && rayon::current_num_threads() >= 2 {
                 let avail = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1);
                 settings.num_threads = avail.saturating_sub(1).clamp(1, 12) as u16;
-                settings.num_threads > 0
             } else {
                 settings.num_threads = 0;
-                false
             }
-        };
+        }
         let mut ctx = SettledContext::new(width, height, settings);
         ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 255, 255, 255)));
         ctx.fill_rect(&Rect::new(0., 0., width.into(), height.into()));
         Self {
             ctx,
-            multi_threaded,
             pixels: None,
             clips: Vec::new(),
             applied: 0,
             masked: None,
             covers: Vec::new(),
+            bands: Bands::default(),
             marks: RoundMarks::default(),
             queued: 0,
+            dash_steps: 0,
             outlines: HashMap::new(),
             outline_elements: 0,
             measuring: None,
@@ -165,46 +164,24 @@ impl Canvas {
         self.ctx.flush();
         let mut resources = Resources::new();
         if let Some(pixels) = self.pixels.as_mut() {
-            if !self.multi_threaded {
-                self.ctx
-                    .composite_to_pixmap_at_offset(&resources, pixels, 0, 0);
-            } else {
-                let w = self.ctx.width();
-                let h = self.ctx.height();
-                let mut layer = Pixmap::new(w, h);
-                self.ctx.render_to_pixmap(&mut resources, &mut layer);
-                let src = layer.data_as_u8_slice();
-                let dst = pixels.data_as_u8_slice_mut();
-                let row_bytes = usize::from(w) * 4;
-                for_each_chunk_mut(dst, row_bytes, |y, drow| {
-                    let srow = &src[y * row_bytes..(y + 1) * row_bytes];
-                    for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
-                        let sa = sp[3];
-                        if sa == 0 {
-                            continue;
-                        }
-                        if sa == 255 {
-                            dp.copy_from_slice(sp);
-                        } else {
-                            let inv = 255 - u16::from(sa);
-                            dp[0] = sp[0].saturating_add(((u16::from(dp[0]) * inv + 127) / 255) as u8);
-                            dp[1] = sp[1].saturating_add(((u16::from(dp[1]) * inv + 127) / 255) as u8);
-                            dp[2] = sp[2].saturating_add(((u16::from(dp[2]) * inv + 127) / 255) as u8);
-                            dp[3] = sp[3].saturating_add(((u16::from(dp[3]) * inv + 127) / 255) as u8);
-                        }
-                    }
-                });
-            }
+            self.ctx.render_with(
+                pixels,
+                &mut resources,
+                hayro::vello_cpu::RasterizerSettings {
+                    target_init: hayro::vello_cpu::TargetInit::SrcOver,
+                    ..Default::default()
+                },
+            );
         } else {
             let mut pixels = Pixmap::new(self.ctx.width(), self.ctx.height());
-            self.ctx.render_to_pixmap(&mut resources, &mut pixels);
+            self.ctx.render(&mut pixels, &mut resources);
             self.pixels = Some(pixels);
         }
     }
 
     fn charge(&mut self, n: usize) {
         self.queued += n;
-        if self.queued >= BATCH_ELEMENTS {
+        if self.queued >= BATCH_ELEMENTS || self.dash_steps >= super::work_limits::MAX_DASH_STEPS {
             // Vello allows a pending clip stack at rasterization, but
             // requires every mask layer to be closed first.
             let depth = self.applied;
@@ -219,10 +196,15 @@ impl Canvas {
             }
             self.push_to(depth);
             self.queued = 0;
+            self.dash_steps = 0;
         }
     }
 
     fn flush_marks(&mut self) {
+        let n = self.bands.flush(&mut self.ctx);
+        if n != 0 {
+            self.charge(n);
+        }
         if !self.marks.is_empty() {
             let bytes = self.marks.flush(&mut self.ctx);
             self.charge(bytes.div_ceil(size_of::<PathEl>()));
@@ -260,7 +242,7 @@ impl Canvas {
                 self.masked = None;
                 self.applied = 0;
             } else {
-                self.ctx.pop_clip_path();
+                self.ctx.pop_clip();
                 self.applied -= 1;
             }
         }
@@ -360,6 +342,22 @@ impl Canvas {
     pub(super) fn stroke_path(&mut self, path: &Path, state: &GState) {
         self.flush_type();
         self.apply_clips();
+        if let Some(line) = path.small().filter(|p| p.elements().len() == 2) {
+            if !self.marks.is_empty() {
+                self.flush_marks();
+            }
+            if self.bands.add(line, state) {
+                return;
+            }
+            if !self.bands.is_empty() {
+                self.flush_marks();
+                if self.bands.add(line, state) {
+                    return;
+                }
+            }
+        } else if !self.bands.is_empty() {
+            self.flush_marks();
+        }
         if self.stroke_union(path, state) {
             return;
         }
@@ -465,7 +463,7 @@ impl Canvas {
                 &mut self.ctx,
                 bounds.x0,
                 bounds.y0,
-                Pixmap::from_parts(pixels, w, h),
+                crate::pdf::premul_pixmap(pixels, w, h),
             )
         };
         self.charge(bytes.div_ceil(size_of::<PathEl>()));
@@ -513,7 +511,14 @@ impl Canvas {
     fn stroke_batch(&mut self, path: &BezPath, state: &GState) {
         if !path.elements().is_empty() {
             self.flush_marks();
-            paint_stroke(&mut self.ctx, state, path);
+            let Some((path, steps)) =
+                super::work_limits::bounded_stroke(path, state, self.bounds())
+            else {
+                self.declined = true;
+                return;
+            };
+            paint_stroke(&mut self.ctx, state, &path);
+            self.dash_steps += steps;
             self.charge(path.elements().len());
         }
     }
@@ -635,30 +640,29 @@ impl Canvas {
 // positioning. The streamed subset only admits fill text. Other callbacks
 // decline the entire attempt instead of returning a partially drawn page.
 impl<'a> Device<'a> for Canvas {
-    fn draw_glyph(
-        &mut self,
-        glyph: &Glyph<'a>,
-        transform: Affine,
-        glyph_transform: Affine,
-        _paint: &Paint<'a>,
-        mode: &GlyphDrawMode,
-    ) {
-        let (Glyph::Outline(glyph), GlyphDrawMode::Fill) = (glyph, mode) else {
-            self.declined = true;
-            return;
-        };
-        let full = transform * glyph_transform;
-        // Keep at most one drawing batch of glyph geometry, even on a
-        // single page that switches among many embedded fonts.
-        if self.outline_elements >= BATCH_ELEMENTS || self.outlines.len() >= 4096 {
-            self.outlines.clear();
-            self.outline_elements = 0;
-        }
-        let outline = self
-            .outlines
-            .entry(glyph.identifier().cache_key())
-            .or_insert_with(|| {
-                let path = glyph.outline();
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        self.declined |= props.soft_mask.is_some() || props.blend_mode != BlendMode::Normal;
+        let transform = props.transform;
+
+        let selector = crate::pdf::glyph::Selector::new(run);
+        for positioned in run.glyphs() {
+            let glyph_transform = positioned.transform();
+            let glyph: &Glyph<'a> = positioned;
+
+            let (Glyph::Outline(glyph), DrawMode::Fill(_)) = (glyph, mode) else {
+                self.declined = true;
+                continue;
+            };
+            let full = transform * glyph_transform;
+            // Keep at most one drawing batch of glyph geometry, even on a
+            // single page that switches among many embedded fonts.
+            if self.outline_elements >= BATCH_ELEMENTS || self.outlines.len() >= 4096 {
+                self.outlines.clear();
+                self.outline_elements = 0;
+            }
+            let selected = selector.select(glyph);
+            let outline = self.outlines.entry(selected.key()).or_insert_with(|| {
+                let path = selected.outline();
                 self.outline_elements += path.elements().len();
                 Outline {
                     bbox: path.bounding_box(),
@@ -666,46 +670,41 @@ impl<'a> Device<'a> for Canvas {
                     path,
                 }
             });
-        if let Some(metrics) = &mut self.measuring {
-            metrics.push(Metric {
-                bbox: outline.bbox,
-                area: outline.area,
-                advance: f64::from(glyph.advance_width().unwrap_or(0.)),
-            });
+            if let Some(metrics) = &mut self.measuring {
+                metrics.push(Metric {
+                    bbox: outline.bbox,
+                    area: outline.area,
+                    advance: f64::from(glyph.advance_width().unwrap_or(0.)),
+                });
+            }
+            let bbox = full.transform_rect_bbox(outline.bbox);
+            let w = usize::from(self.ctx.width());
+            let h = usize::from(self.ctx.height());
+            if bbox.x1 <= 0. || bbox.y1 <= 0. || bbox.x0 >= w as f64 || bbox.y0 >= h as f64 {
+                continue;
+            }
+            // A sub-pixel glyph is still ink. Scale its actual outline area by
+            // the transform determinant and apportion it across touched pixels.
+            if bbox.width().max(bbox.height()) < 0.5 && w * h <= 16 * 1024 * 1024 {
+                let area = full.determinant().abs() * outline.area;
+                self.deposit(bbox, area);
+                continue;
+            }
+            let [r, g, b] = self.type_color;
+            self.ctx.set_transform(full);
+            self.ctx
+                .set_paint(PaintType::Solid(AlphaColor::new([r, g, b, 1.])));
+            self.ctx.set_fill_rule(Fill::NonZero);
+            self.ctx.fill_path(&outline.path);
+            let count = outline.path.elements().len();
+            self.charge(count);
         }
-        let bbox = full.transform_rect_bbox(outline.bbox);
-        let w = usize::from(self.ctx.width());
-        let h = usize::from(self.ctx.height());
-        if bbox.x1 <= 0. || bbox.y1 <= 0. || bbox.x0 >= w as f64 || bbox.y0 >= h as f64 {
-            return;
-        }
-        // A sub-pixel glyph is still ink. Scale its actual outline area by
-        // the transform determinant and apportion it across touched pixels.
-        if bbox.width().max(bbox.height()) < 0.5 && w * h <= 16 * 1024 * 1024 {
-            let area = full.determinant().abs() * outline.area;
-            self.deposit(bbox, area);
-            return;
-        }
-        let [r, g, b] = self.type_color;
-        self.ctx.set_transform(full);
-        self.ctx
-            .set_paint(PaintType::Solid(AlphaColor::new([r, g, b, 1.])));
-        self.ctx.set_fill_rule(Fill::NonZero);
-        self.ctx.fill_path(&outline.path);
-        let count = outline.path.elements().len();
-        self.charge(count);
     }
 
-    fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
-        self.declined |= mask.is_some();
-    }
-    fn set_blend_mode(&mut self, mode: BlendMode) {
-        self.declined |= mode != BlendMode::Normal;
-    }
-    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {
         self.declined = true;
     }
-    fn draw_image(&mut self, _: Image<'a, '_>, _: Affine) {
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {
         self.declined = true;
     }
     fn push_clip_path(&mut self, clip: &ClipPath) {
@@ -717,10 +716,17 @@ impl<'a> Device<'a> for Canvas {
             },
         );
     }
-    fn pop_clip_path(&mut self) {
+    fn pop_clip(&mut self) {
         self.restore_clips(self.clips.len().saturating_sub(1));
     }
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
         self.declined = true;
     }
     fn pop_transparency_group(&mut self) {

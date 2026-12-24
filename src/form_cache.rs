@@ -21,20 +21,20 @@
 //!    the finished canvas — so only when all of it comes after the last baked
 //!    form.
 //!
-//! A texture is resampled once for every level of form above it. Detail finer
-//! than a pixel survives that as its tone; detail a reader could see does not
-//! come through as sharp as it was drawn.
+//! A texture is resampled once for every level of form above it. Resolve
+//! detail across the projected pixel footprint before compositing, while
+//! its colour and coverage are still premultiplied.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use hayro::hayro_interpret::font::Glyph;
+use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::pattern::{Pattern, ShadingPattern};
 use hayro::hayro_interpret::{
-    interpret, BlendMode, CacheKey, ClipPath, Context as InterpretContext, Device, FillRule,
-    GlyphDrawMode, Image as InterpretImage, InterpreterCache, InterpreterSettings, Paint,
-    PathDrawMode, SoftMask,
+    interpret, BlendMode, ClipPath, Context as InterpretContext, Device, DrawMode, DrawProps,
+    FillRule, Image as InterpretImage, ImageDrawProps, InterpreterCache, InterpreterSettings,
+    Paint, SoftMask,
 };
 use hayro::hayro_syntax::content::ops::TypedInstruction;
 use hayro::hayro_syntax::content::TypedIter;
@@ -52,14 +52,14 @@ use hayro::vello_cpu::{
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
-use crate::error::Result;
-use crate::settled::SettledContext;
+use crate::error::{ReaderError, Result};
 use crate::pdf_fast::{
-    affine_from_pdf_array, cmyk_to_rgb, count_form_nodes, device_components_to_rgb, gap_cap_alpha,
-    is_device_color_space, max_scale_factor, parse_ps_shading, render_shadings_into,
+    affine_from_pdf_array, cmyk_to_rgb, count_form_nodes, device_components_to_rgb, f64_to_u8,
+    gap_cap_alpha, is_device_color_space, max_scale_factor, parse_ps_shading, render_shadings_into,
     subpixel_dash_alpha,
 };
 use crate::raster::Raster;
+use crate::settled::SettledContext;
 
 /// Minimum expanded Form XObject fanout before switching to hierarchical
 /// texture caching (keeps ordinary documents on the standard `hayro` path).
@@ -69,7 +69,7 @@ pub(crate) const FORM_DAG_FANOUT_THRESHOLD: u64 = 500;
 const HEAVY_FORM_THRESHOLD: u64 = 200;
 
 /// Maximum texture edge for a single baked Form XObject.
-const MAX_TEX_DIM: u32 = 1024;
+const MAX_TEX_DIM: u32 = 1536;
 const MIN_TEX_DIM: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,10 +126,10 @@ enum SMaskSubtype {
 #[derive(Clone)]
 struct ActiveSMask {
     subtype: SMaskSubtype,
-    tex: Arc<BakedTex>,
+    tex: TextureStack,
     /// Backdrop colour used for luminosity masks when the mask group is transparent.
     bc: [f32; 3],
-    /// Transform mapping destination texture pixels -> SMask form bbox coordinates.
+    /// Transform from destination pixels to mask texels.
     inv_ctm: Affine,
 }
 
@@ -141,8 +141,151 @@ struct ActiveSMask {
 /// without it.
 #[derive(Default)]
 struct BakeCache {
-    textures: HashMap<(u64, u32, u32), Arc<BakedTex>>,
+    textures: HashMap<TextureKey, TextureStack>,
+    active: HashSet<FormSource>,
+    pixels: usize,
+    samples: u64,
+    operations: usize,
+    bytes: usize,
+    calls: usize,
+    limit: Option<&'static str>,
     declined: bool,
+}
+
+// Keep a per-page bound on the float surfaces, including parent canvases
+// which are still being filled. A cache hit saves a bake but not a blit.
+const MAX_FLOAT_PIXELS: usize = 24 * 1024 * 1024; // 384 MiB of premultiplied f32 RGBA
+const MAX_SAMPLES: u64 = 256 * 1024 * 1024;
+const MAX_FORM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_FORM_CALLS: usize = 256 * 1024;
+const MAX_FORM_OPERATIONS: usize = 2 * 1024 * 1024;
+const MAX_STATE_DEPTH: usize = 4096;
+
+impl BakeCache {
+    // Saving a leaf state copies its clips and dashes. Painting replays
+    // that geometry, so many cheap-looking operations can be expensive.
+    fn operation(&mut self, depth: usize, cost: usize) -> bool {
+        self.operations = self.operations.saturating_add(cost);
+        if depth > MAX_STATE_DEPTH || self.operations > MAX_FORM_OPERATIONS {
+            self.limit = Some("graphics state or path work");
+            return false;
+        }
+        true
+    }
+
+    fn reserve_pixels(&mut self, width: u32, height: u32) -> bool {
+        self.pixels = self
+            .pixels
+            .saturating_add((width as usize).saturating_mul(height as usize));
+        if self.pixels > MAX_FLOAT_PIXELS {
+            self.limit = Some("texture storage");
+            return false;
+        }
+        true
+    }
+
+    fn sample(&mut self, width: usize, height: usize, taps: usize) -> bool {
+        self.samples = self
+            .samples
+            .saturating_add(width as u64 * height as u64 * taps as u64);
+        if self.samples > MAX_SAMPLES {
+            self.limit = Some("compositing work");
+            return false;
+        }
+        true
+    }
+
+    fn stopped(&self) -> bool {
+        self.declined || self.limit.is_some()
+    }
+
+    // A refused optimisation can retry through the general renderer.
+    // A cycle or exhausted budget must never trigger an unbounded retry.
+    fn check_limit(&self) -> Result<()> {
+        if let Some(reason) = self.limit {
+            return Err(ReaderError::Pdf(format!(
+                "form work limit exceeded ({reason})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The stream and its effective resource scope, independent of resolution,
+/// transformation and opacity. Dictionary byte slices borrow the document
+/// and remain stable throughout this page-local cache's lifetime.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FormSource {
+    stream: usize,
+    scope: [usize; 7],
+}
+
+impl FormSource {
+    fn new(dict: &Dict<'_>, res: &Resources<'_>) -> Self {
+        Self {
+            stream: dict.data().as_ptr() as usize,
+            scope: [
+                &res.ext_g_states,
+                &res.fonts,
+                &res.properties,
+                &res.color_spaces,
+                &res.x_objects,
+                &res.patterns,
+                &res.shadings,
+            ]
+            .map(|d| d.data().as_ptr() as usize),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct TextureKey {
+    source: FormSource,
+    size: (u32, u32),
+    opacity: [u32; 2],
+    colors: [Option<[u8; 3]>; 2],
+    pen: [u64; 5],
+    dashes: Vec<u64>,
+    separate_marks: bool,
+}
+
+// Most forms have one texture. Ordinary leaves under a blend mode or
+// soft mask need one per mark, in the content stream's paint order.
+type TextureStack = Arc<[BakedTex]>;
+
+struct Placement {
+    texture: TextureStack,
+    ctm: Affine,
+    opacity: f32,
+}
+
+impl Placement {
+    fn paint(
+        &self,
+        canvas: &mut [[f32; 4]],
+        (width, height): (u32, u32),
+        state: &CompGState,
+        to_page: bool,
+        cache: &mut BakeCache,
+    ) {
+        for layer in self.texture.iter() {
+            blit_baked_tex(
+                canvas,
+                width,
+                height,
+                layer,
+                self.ctm,
+                self.opacity,
+                state.blend_mode,
+                state.smask.as_ref(),
+                to_page,
+                cache,
+            );
+            if cache.stopped() {
+                break;
+            }
+        }
+    }
 }
 
 /// Premultiplied RGBA texture baked from a Form XObject's `/BBox`.
@@ -150,44 +293,89 @@ struct BakedTex {
     w: u32,
     h: u32,
     bbox: Rect,
+    /// Portion of the full texture present in storage, in texels.
+    stored: Rect,
     /// Row-major `[r, g, b, a]` premultiplied floats in `[0.0, 1.0]`.
-    /// Row `0` corresponds to `bbox.y0`, row `h - 1` corresponds to `bbox.y1`.
+    /// The first row corresponds to `stored.y0` in the original grid.
     premul: Vec<[f32; 4]>,
 }
 
 impl BakedTex {
+    fn new(w: u32, h: u32, bbox: Rect, premul: Vec<[f32; 4]>) -> Self {
+        Self {
+            w,
+            h,
+            bbox,
+            premul,
+            stored: Rect::new(0., 0., w as f64, h as f64),
+        }
+    }
+
+    // An ordinary blended form may hold hundreds of small marks. Keep
+    // only the occupied rectangle and one clear texel for interpolation.
+    // Retain the original sampling grid and clipping box.
+    fn trim(&mut self, cache: &mut BakeCache) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        if !cache.sample(w, h, 1) {
+            return;
+        }
+        let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+        for (y, row) in self.premul.chunks_exact(w).enumerate() {
+            let Some(first) = row.iter().position(|p| p[3] > 0.) else {
+                continue;
+            };
+            let end = row.iter().rposition(|p| p[3] > 0.).unwrap() + 1;
+            left = left.min(first.saturating_sub(1));
+            right = right.max((end + 1).min(w));
+            top = top.min(y.saturating_sub(1));
+            bottom = (y + 2).min(h);
+        }
+        if right == 0 {
+            (left, top, right, bottom) = (0, 0, 1, 1);
+        }
+        let stride = right - left;
+        let len = stride * (bottom - top);
+        if len == self.premul.len() {
+            return;
+        }
+        for y in top..bottom {
+            self.premul
+                .copy_within(y * w + left..y * w + right, (y - top) * stride);
+        }
+        self.premul.truncate(len);
+        self.premul.shrink_to_fit();
+        cache.pixels -= (w * h).saturating_sub(self.premul.capacity());
+        self.stored = Rect::new(left as f64, top as f64, right as f64, bottom as f64);
+    }
+
+    /// In texel space the first pixel covers [0, 1) on each axis.
     #[inline]
-    fn sample_bilinear(&self, ux: f64, uy: f64) -> [f32; 4] {
-        let bw = self.bbox.width();
-        let bh = self.bbox.height();
-        if bw <= 0.0 || bh <= 0.0 || self.w == 0 || self.h == 0 {
+    fn sample_bilinear(&self, u: f64, v: f64) -> [f32; 4] {
+        if !(0.0..self.w as f64).contains(&u) || !(0.0..self.h as f64).contains(&v) {
             return [0.0; 4];
         }
-        let u = (ux - self.bbox.x0) / bw;
-        let v = (uy - self.bbox.y0) / bh;
-        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-            return [0.0; 4];
-        }
-        let fx = u * self.w as f64 - 0.5;
-        let fy = v * self.h as f64 - 0.5;
-        let x0 = fx.floor() as i32;
-        let y0 = fy.floor() as i32;
+        self.sample_clamped(u, v)
+    }
+
+    /// Clip the form once at its box. Interpolation inside a boundary
+    /// texel must not mix in transparent black from the other side.
+    #[inline]
+    fn sample_clamped(&self, u: f64, v: f64) -> [f32; 4] {
+        let w = self.stored.width() as usize;
+        let h = self.stored.height() as usize;
+        let fx = (u - 0.5 - self.stored.x0).clamp(0., (w - 1) as f64);
+        let fy = (v - 0.5 - self.stored.y0).clamp(0., (h - 1) as f64);
+        let x0 = fx as usize;
+        let y0 = fy as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
         let tx = (fx - x0 as f64) as f32;
         let ty = (fy - y0 as f64) as f32;
 
-        let w = self.w as i32;
-        let h = self.h as i32;
-        let get = |x: i32, y: i32| -> [f32; 4] {
-            if x < 0 || y < 0 || x >= w || y >= h {
-                return [0.0; 4];
-            }
-            self.premul[(y as usize) * (self.w as usize) + (x as usize)]
-        };
-
-        let c00 = get(x0, y0);
-        let c10 = get(x0 + 1, y0);
-        let c01 = get(x0, y0 + 1);
-        let c11 = get(x0 + 1, y0 + 1);
+        let c00 = self.premul[y0 * w + x0];
+        let c10 = self.premul[y0 * w + x1];
+        let c01 = self.premul[y1 * w + x0];
+        let c11 = self.premul[y1 * w + x1];
 
         let w00 = (1.0 - tx) * (1.0 - ty);
         let w10 = tx * (1.0 - ty);
@@ -201,12 +389,176 @@ impl BakedTex {
             c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
         ]
     }
+
+    fn device_to_texels(&self, ctm: Affine) -> Affine {
+        form_bbox_to_tex_affine(self.bbox, self.w, self.h) * ctm.inverse()
+    }
+}
+
+// ISO 32000-1 8.10.1: a form starts with the caller's graphics state.
+// A local resource dictionary changes name resolution, not that state.
+#[derive(Clone)]
+struct Marks {
+    fill: Option<[u8; 3]>,
+    stroke: Option<[u8; 3]>,
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    line_width: f64,
+    cap: Cap,
+    join: Join,
+    miter_limit: f64,
+    dashes: Arc<[f64]>,
+    dash_offset: f64,
+}
+
+impl Default for Marks {
+    fn default() -> Self {
+        Self {
+            fill: Some([0; 3]),
+            stroke: Some([0; 3]),
+            fill_alpha: 1.,
+            stroke_alpha: 1.,
+            line_width: 1.,
+            cap: Cap::Butt,
+            join: Join::Miter,
+            miter_limit: 10.,
+            dashes: Arc::default(),
+            dash_offset: 0.,
+        }
+    }
+}
+
+impl Marks {
+    fn cap(value: i32) -> Cap {
+        match value {
+            1 => Cap::Round,
+            2 => Cap::Square,
+            _ => Cap::Butt,
+        }
+    }
+
+    fn join(value: i32) -> Join {
+        match value {
+            1 => Join::Round,
+            2 => Join::Bevel,
+            _ => Join::Miter,
+        }
+    }
+
+    fn set_dashes(&mut self, array: &Array<'_>, offset: f64, cache: &mut BakeCache) {
+        // Many small gs operators may reuse a single large dash array.
+        // Charge the parse before collecting, even if no stroke follows.
+        if cache.operation(0, array.data().len()) {
+            self.dashes = array.iter::<f64>().collect();
+            self.dash_offset = offset;
+        }
+    }
+
+    fn set_graphics_state(&mut self, dict: &Dict<'_>, cache: &mut BakeCache) {
+        if let Some(a) = dict.get::<f32>(b"ca") {
+            self.fill_alpha = a.clamp(0., 1.);
+        }
+        if let Some(a) = dict.get::<f32>(b"CA") {
+            self.stroke_alpha = a.clamp(0., 1.);
+        }
+        if let Some(w) = dict.get::<f64>(b"LW") {
+            self.line_width = w;
+        }
+        if let Some(c) = dict.get::<i32>(b"LC") {
+            self.cap = Self::cap(c);
+        }
+        if let Some(j) = dict.get::<i32>(b"LJ") {
+            self.join = Self::join(j);
+        }
+        if let Some(m) = dict.get::<f64>(b"ML") {
+            self.miter_limit = m;
+        }
+        if let Some(array) = dict.get::<Array<'_>>(b"D") {
+            let mut it = array.flex_iter();
+            if let (Some(dashes), Some(offset)) = (it.next::<Array<'_>>(), it.next::<f64>()) {
+                self.set_dashes(&dashes, offset, cache);
+            }
+        }
+    }
+
+    fn update(&mut self, inst: &TypedInstruction<'_, '_>, cache: &mut BakeCache) -> bool {
+        // None denotes an unhandled colour space or pattern. Only a
+        // mark actually drawn with that colour has to decline the bake.
+        let set = |ink: &mut Option<[u8; 3]>, values: Vec<f64>, named: bool| {
+            if ink.is_some() {
+                *ink = device_components_to_rgb(&values)
+                    .filter(|_| !named)
+                    .map(|rgb| rgb.map(f64_to_u8));
+            }
+        };
+        match inst {
+            TypedInstruction::LineWidth(w) => self.line_width = w.0.as_f64(),
+            TypedInstruction::LineCap(c) => self.cap = Self::cap(c.0.as_f64() as i32),
+            TypedInstruction::LineJoin(j) => self.join = Self::join(j.0.as_f64() as i32),
+            TypedInstruction::MiterLimit(m) => self.miter_limit = m.0.as_f64(),
+            TypedInstruction::DashPattern(d) => {
+                self.set_dashes(d.0, d.1.as_f64(), cache);
+            }
+            TypedInstruction::ColorSpaceStroke(cs) => {
+                self.stroke = is_device_color_space(cs.0).then_some([0; 3])
+            }
+            TypedInstruction::ColorSpaceNonStroke(cs) => {
+                self.fill = is_device_color_space(cs.0).then_some([0; 3])
+            }
+            TypedInstruction::NonStrokeColorCmyk(c) => {
+                self.fill = Some(
+                    cmyk_to_rgb(c.0.as_f64(), c.1.as_f64(), c.2.as_f64(), c.3.as_f64())
+                        .map(f64_to_u8),
+                )
+            }
+            TypedInstruction::StrokeColorCmyk(c) => {
+                self.stroke = Some(
+                    cmyk_to_rgb(c.0.as_f64(), c.1.as_f64(), c.2.as_f64(), c.3.as_f64())
+                        .map(f64_to_u8),
+                )
+            }
+            TypedInstruction::NonStrokeColorDeviceRgb(c) => {
+                self.fill = Some([c.0.as_f64(), c.1.as_f64(), c.2.as_f64()].map(f64_to_u8))
+            }
+            TypedInstruction::StrokeColorDeviceRgb(c) => {
+                self.stroke = Some([c.0.as_f64(), c.1.as_f64(), c.2.as_f64()].map(f64_to_u8))
+            }
+            TypedInstruction::NonStrokeColorDeviceGray(c) => {
+                self.fill = Some([f64_to_u8(c.0.as_f64()); 3])
+            }
+            TypedInstruction::StrokeColorDeviceGray(c) => {
+                self.stroke = Some([f64_to_u8(c.0.as_f64()); 3])
+            }
+            TypedInstruction::NonStrokeColor(c) => set(
+                &mut self.fill,
+                c.0.iter().map(|v| v.as_f64()).collect(),
+                false,
+            ),
+            TypedInstruction::StrokeColor(c) => set(
+                &mut self.stroke,
+                c.0.iter().map(|v| v.as_f64()).collect(),
+                false,
+            ),
+            TypedInstruction::NonStrokeColorNamed(c) => set(
+                &mut self.fill,
+                c.0.iter().map(|v| v.as_f64()).collect(),
+                c.1.is_some(),
+            ),
+            TypedInstruction::StrokeColorNamed(c) => set(
+                &mut self.stroke,
+                c.0.iter().map(|v| v.as_f64()).collect(),
+                c.1.is_some(),
+            ),
+            _ => return false,
+        }
+        true
+    }
 }
 
 #[derive(Clone)]
 struct CompGState {
     ctm: Affine,
-    fill_alpha: f32,
+    marks: Marks,
     blend_mode: PdfBlendMode,
     smask: Option<ActiveSMask>,
 }
@@ -215,7 +567,7 @@ impl Default for CompGState {
     fn default() -> Self {
         Self {
             ctm: Affine::IDENTITY,
-            fill_alpha: 1.0,
+            marks: Marks::default(),
             blend_mode: PdfBlendMode::Normal,
             smask: None,
         }
@@ -223,9 +575,9 @@ impl Default for CompGState {
 }
 
 #[inline]
-fn for_each_row_mut<F>(buf: &mut [[f32; 4]], width: usize, f: F)
+fn for_each_row_mut<T: Send, F>(buf: &mut [T], width: usize, f: F)
 where
-    F: Fn(usize, &mut [[f32; 4]]) + Sync + Send,
+    F: Fn(usize, &mut [T]) + Sync + Send,
 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -250,14 +602,24 @@ pub(crate) fn try_render_form_dag(
     base_transform: Affine,
     width: u32,
     height: u32,
+    settings: &InterpreterSettings,
 ) -> Result<Option<Raster>> {
-    let mut top_forms: Vec<Vec<u8>> = Vec::new();
+    let mut top_forms = HashSet::new();
+    let mut placements = 0;
     let mut has_non_heavy_draw = false;
     let mut iter = page.typed_operations();
     while let Some(op) = iter.next() {
         match op {
             TypedInstruction::XObject(x) => {
-                top_forms.push(x.0.as_ref().to_vec());
+                placements += 1;
+                if placements > MAX_FORM_CALLS {
+                    return Err(ReaderError::Pdf(
+                        "form work limit exceeded (form placements)".into(),
+                    ));
+                }
+                if !top_forms.contains(x.0.as_ref()) {
+                    top_forms.insert(x.0.as_ref().to_vec());
+                }
             }
             TypedInstruction::ShowText(_)
             | TypedInstruction::ShowTexts(_)
@@ -282,7 +644,7 @@ pub(crate) fn try_render_form_dag(
         return Ok(None);
     }
 
-    let mut memo: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut memo = HashMap::new();
     let mut heavy_names: HashSet<Vec<u8>> = HashSet::new();
     let mut max_fanout = 0u64;
     for name in &top_forms {
@@ -302,8 +664,10 @@ pub(crate) fn try_render_form_dag(
 
     let w = width as usize;
     let h = height as usize;
-    let mut canvas = vec![[1.0f32, 1.0, 1.0, 1.0]; w * h];
     let mut tex_cache = BakeCache::default();
+    tex_cache.reserve_pixels(width, height);
+    tex_cache.check_limit()?;
+    let mut canvas = vec![[1.0f32, 1.0, 1.0, 1.0]; w * h];
 
     let mut state = CompGState {
         ctm: base_transform,
@@ -323,6 +687,9 @@ pub(crate) fn try_render_form_dag(
 
     let mut piter = TypedIter::new(page_stream);
     while let Some(inst) = piter.next() {
+        if tex_cache.stopped() || !tex_cache.operation(gstack.len(), 1) {
+            break;
+        }
         match inst {
             TypedInstruction::SaveState(_) => {
                 gstack.push(state.clone());
@@ -367,8 +734,8 @@ pub(crate) fn try_render_form_dag(
             }
             TypedInstruction::SetGraphicsState(gs) => {
                 apply_ext_gstate(
-                    page.resources(),
-                    &gs.0,
+                    (page.resources(), page.resources()),
+                    gs.0,
                     &mut state,
                     width,
                     height,
@@ -384,7 +751,7 @@ pub(crate) fn try_render_form_dag(
                 let parsed = if painted_before || clipped || state.smask.is_some() {
                     None
                 } else {
-                    parse_ps_shading(page.resources(), &sh.0, state.ctm)
+                    parse_ps_shading(page.resources(), sh.0, state.ctm)
                         .ok()
                         .flatten()
                 };
@@ -393,6 +760,9 @@ pub(crate) fn try_render_form_dag(
                     painted_before = true;
                 }
                 if let Some(parsed) = parsed {
+                    if !tex_cache.sample(w, h, 1) {
+                        break;
+                    }
                     canvas_shadings += 1;
                     let mut sh_rgba = vec![0u8; w * h * 4];
                     render_shadings_into(&[parsed], width, height, &mut sh_rgba);
@@ -400,7 +770,7 @@ pub(crate) fn try_render_form_dag(
                         if src[3] == 0 {
                             continue;
                         }
-                        let sa = (src[3] as f32 / 255.0) * state.fill_alpha;
+                        let sa = (src[3] as f32 / 255.0) * state.marks.fill_alpha;
                         let s = [
                             (src[0] as f32 / 255.0) * sa,
                             (src[1] as f32 / 255.0) * sa,
@@ -417,45 +787,34 @@ pub(crate) fn try_render_form_dag(
                     painted_before = true;
                     continue;
                 }
-                let Some(xstream) = page.resources().get_x_object(&x.0) else {
+                let Some(xstream) = page.resources().get_x_object(x.0) else {
                     continue;
                 };
                 tex_cache.declined |= clipped || painted_before;
                 if let Some(baked) = bake_form_for_ctm(
                     &xstream,
                     page.resources(),
-                    state.ctm,
+                    &state,
                     width,
                     height,
                     &mut tex_cache,
                     0,
                 ) {
-                    let form_matrix = xstream
-                        .dict()
-                        .get::<Array<'_>>(keys::MATRIX)
-                        .and_then(|a| affine_from_pdf_array(&a))
-                        .unwrap_or(Affine::IDENTITY);
-                    let child_ctm = state.ctm * form_matrix;
-                    blit_baked_tex(
-                        &mut canvas,
-                        width,
-                        height,
-                        &baked,
-                        child_ctm,
-                        state.fill_alpha,
-                        state.blend_mode,
-                        state.smask.as_ref(),
-                    );
+                    baked.paint(&mut canvas, (width, height), &state, true, &mut tex_cache);
                 }
             }
-            _ => {}
+            other => {
+                state.marks.update(&other, &mut tex_cache);
+            }
         }
     }
 
-    // If the page also contains text or non-heavy vector content (e.g. labels
-    // on `infinito`), render a filtered stream with only what the canvas
-    // already holds blanked out using `hayro_interpret` onto a transparent
-    // overlay and composite it directly on top.
+    tex_cache.check_limit()?;
+    tex_cache.textures.clear();
+    // The scan above has ruled out marks painted before the cached forms.
+    // Draw any remaining text and vector artwork on a transparent overlay.
+    // Keep state changes in the stream and blank only operations whose
+    // marks are already on the canvas.
     if has_non_heavy_draw && !tex_cache.declined {
         let Some(filtered) = blank_canvas_ops(page_stream, &heavy_names, canvas_shadings) else {
             return Ok(None);
@@ -465,13 +824,8 @@ pub(crate) fn try_render_form_dag(
         let mut device = OverlayDevice::new(w_u16, h_u16);
         let cache = InterpreterCache::new();
         let clip_bbox = Rect::new(0.0, 0.0, width as f64, height as f64);
-        let mut ctx = InterpretContext::new(
-            base_transform,
-            clip_bbox,
-            &cache,
-            xref,
-            InterpreterSettings::default(),
-        );
+        let mut ctx =
+            InterpretContext::new(base_transform, clip_bbox, &cache, xref, settings.clone());
         interpret(
             TypedIter::new(&filtered),
             page.resources(),
@@ -507,29 +861,14 @@ pub(crate) fn try_render_form_dag(
 }
 
 fn quantize_dim(px: f64) -> u32 {
-    let target = (px * 1.5).ceil() as u32;
-    let buckets = [256, 384, 512, 768, 1024];
+    let target = px.round() as u32;
+    let buckets = [256, 384, 512, 768, 1024, 1536];
     for &b in &buckets {
         if target <= b {
             return b.clamp(MIN_TEX_DIM, MAX_TEX_DIM);
         }
     }
     MAX_TEX_DIM
-}
-
-fn fnv1a_hash(bytes: &[u8], bbox: Rect) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    for v in [bbox.x0, bbox.y0, bbox.x1, bbox.y1] {
-        for b in v.to_bits().to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    h
 }
 
 fn projected_bbox_size(bbox: Rect, ctm: Affine) -> (f64, f64, Rect) {
@@ -559,14 +898,23 @@ fn projected_bbox_size(bbox: Rect, ctm: Affine) -> (f64, f64, Rect) {
 #[allow(clippy::too_many_arguments)]
 fn bake_form_for_ctm<'a>(
     stream: &Stream<'a>,
-    parent_res: &Resources<'a>,
-    ctm: Affine,
+    page_res: &Resources<'a>,
+    state: &CompGState,
     dst_w: u32,
     dst_h: u32,
     cache: &mut BakeCache,
     depth: usize,
-) -> Option<Arc<BakedTex>> {
+) -> Option<Placement> {
+    if cache.stopped() {
+        return None;
+    }
+    cache.calls += 1;
+    if cache.calls > MAX_FORM_CALLS {
+        cache.limit = Some("form placements");
+        return None;
+    }
     if depth > 32 {
+        cache.limit = Some("form nesting");
         return None;
     }
     let dict = stream.dict();
@@ -588,7 +936,7 @@ fn bake_form_for_ctm<'a>(
         .get::<Array<'_>>(keys::MATRIX)
         .and_then(|a| affine_from_pdf_array(&a))
         .unwrap_or(Affine::IDENTITY);
-    let eff_ctm = ctm * form_matrix;
+    let eff_ctm = state.ctm * form_matrix;
     let (pw, ph, proj) = projected_bbox_size(bbox, eff_ctm);
 
     // Off-screen or microscopic cull.
@@ -601,9 +949,17 @@ fn bake_form_for_ctm<'a>(
         return None;
     }
 
-    // Choose quantised texture dimensions preserving bbox aspect ratio.
-    let aspect = bbox.width() / bbox.height();
-    let max_edge = quantize_dim(pw.max(ph));
+    // Choose quantised dimensions preserving the projected aspect ratio.
+    // A rotated square still has the same sampling requirements. Its
+    // axis-aligned enclosing box is for culling, not texture resolution.
+    // Keep spare resolution for final filtering only at the root. Repeating
+    // that factor at each depth would quickly make every child full size.
+    let [a, b, c, d, ..] = eff_ctm.as_coeffs();
+    let requested_w = bbox.width() * a.hypot(b);
+    let requested_h = bbox.height() * c.hypot(d);
+    let aspect = requested_w / requested_h;
+    let scale = if depth == 0 { 3. } else { 1. };
+    let max_edge = quantize_dim(requested_w.max(requested_h) * scale);
     let (tw, th) = if aspect >= 1.0 {
         (
             max_edge,
@@ -616,33 +972,107 @@ fn bake_form_for_ctm<'a>(
         )
     };
 
-    bake_form_at_size(stream, parent_res, bbox, tw, th, cache, depth)
+    // Only a transparency group resets the two alpha constants and
+    // receives the caller's nonstroking alpha when composited. In an
+    // ordinary form each mark inherits its own alpha, including overlaps.
+    let group = dict
+        .get::<Dict<'_>>(b"Group")
+        .is_some_and(|g| g.get::<Name<'_>>(b"S").as_deref() == Some(b"Transparency"));
+    let mut inherited = state.marks.clone();
+    let opacity = if group {
+        inherited.fill_alpha = 1.;
+        inherited.stroke_alpha = 1.;
+        state.marks.fill_alpha
+    } else {
+        1.
+    };
+    let separate_marks =
+        !group && (state.blend_mode != PdfBlendMode::Normal || state.smask.is_some());
+    let texture = bake_form_at_size(
+        stream,
+        page_res,
+        bbox,
+        (tw, th),
+        (inherited, separate_marks),
+        cache,
+        depth,
+    )?;
+    Some(Placement {
+        texture,
+        ctm: eff_ctm,
+        opacity,
+    })
 }
 
 fn bake_form_at_size<'a>(
     stream: &Stream<'a>,
-    parent_res: &Resources<'a>,
+    page_res: &Resources<'a>,
     bbox: Rect,
-    tw: u32,
-    th: u32,
+    (tw, th): (u32, u32),
+    (inherited, separate_marks): (Marks, bool),
     cache: &mut BakeCache,
     depth: usize,
-) -> Option<Arc<BakedTex>> {
-    if depth > 32 {
-        return None;
-    }
-    let decoded = stream.decoded().ok()?;
+) -> Option<TextureStack> {
     let dict = stream.dict();
+    // ISO 32000-1, 7.8.3: an older form with no Resources uses the
+    // page's dictionary, even if a different form invoked it. An explicit
+    // dictionary is self-contained, including when it is empty.
     let child_res = dict
         .get::<Dict<'a>>(keys::RESOURCES)
-        .map(|d| Resources::from_parent(d, parent_res.clone()))
-        .unwrap_or_else(|| parent_res.clone());
+        .map(Resources::new)
+        .unwrap_or_else(|| page_res.clone());
 
-    // The same bytes under other resources are another picture, so the form
-    // itself is part of the key, not only what its stream says.
-    let hash = fnv1a_hash(&decoded, bbox) ^ (dict.data().as_ptr() as u64).rotate_left(17);
-    if let Some(hit) = cache.textures.get(&(hash, tw, th)) {
+    // A repeated placement should not decompress or hash its stream again.
+    if !cache.operation(0, inherited.dashes.len()) {
+        return None;
+    }
+    let source = FormSource::new(dict, &child_res);
+    let key = TextureKey {
+        source,
+        size: (tw, th),
+        opacity: [inherited.fill_alpha, inherited.stroke_alpha].map(f32::to_bits),
+        colors: [inherited.fill, inherited.stroke],
+        pen: [
+            inherited.line_width.to_bits(),
+            inherited.cap as u64,
+            inherited.join as u64,
+            inherited.miter_limit.to_bits(),
+            inherited.dash_offset.to_bits(),
+        ],
+        dashes: inherited.dashes.iter().copied().map(f64::to_bits).collect(),
+        separate_marks,
+    };
+    if let Some(hit) = cache.textures.get(&key) {
         return Some(Arc::clone(hit));
+    }
+    if cache.active.contains(&source) {
+        cache.limit = Some("cyclic form or mask");
+        return None;
+    }
+    if !cache.reserve_pixels(tw, th) {
+        return None;
+    }
+    // The interpreter's preflight follows its own resource fallback.
+    // Check the actual stream selected here before decompressing it.
+    if crate::pdf_fast::check_stream_budget(
+        stream,
+        MAX_FORM_BYTES.saturating_sub(cache.bytes) as u64,
+        false,
+    )
+    .is_err()
+        || crate::pdf_fast::check_fax_decode_size(dict, 0).is_err()
+    {
+        cache.limit = Some("decoded form contents");
+        return None;
+    }
+    let Ok(decoded) = stream.decoded_data() else {
+        cache.declined = true;
+        return None;
+    };
+    cache.bytes = cache.bytes.saturating_add(decoded.len());
+    if cache.bytes > MAX_FORM_BYTES {
+        cache.limit = Some("decoded form contents");
+        return None;
     }
     // A knockout group composites each element against the group's backdrop
     // rather than against the ones before it.
@@ -652,6 +1082,7 @@ fn bake_form_at_size<'a>(
         .unwrap_or(false)
     {
         cache.declined = true;
+        return None;
     }
 
     // Detect whether this Form invokes any child Form XObjects.
@@ -659,8 +1090,13 @@ fn bake_form_at_size<'a>(
     {
         let mut scan = TypedIter::new(&decoded);
         while let Some(op) = scan.next() {
+            if matches!(op, TypedInstruction::Shading(_))
+                && !cache.sample(tw as usize, th as usize, 1)
+            {
+                return None;
+            }
             if let TypedInstruction::XObject(x) = op {
-                if let Some(xs) = child_res.get_x_object(&x.0) {
+                if let Some(xs) = child_res.get_x_object(x.0) {
                     if xs.dict().get::<Name<'_>>(keys::SUBTYPE).as_deref() == Some(b"Form") {
                         has_child_forms = true;
                         break;
@@ -670,19 +1106,44 @@ fn bake_form_at_size<'a>(
         }
     }
 
+    cache.active.insert(source);
+    let mut layers = Vec::new();
     let premul = if has_child_forms {
-        bake_interior_form(&decoded, &child_res, bbox, tw, th, cache, depth)
+        bake_interior_form(
+            &decoded,
+            (&child_res, page_res),
+            bbox,
+            (tw, th),
+            inherited,
+            cache,
+            depth,
+        )
     } else {
-        bake_leaf_form(&decoded, &child_res, bbox, tw, th, &mut cache.declined)
+        bake_leaf_form(
+            &decoded,
+            &child_res,
+            bbox,
+            (tw, th),
+            inherited,
+            cache,
+            separate_marks.then_some(&mut layers),
+        )
     };
+    cache.active.remove(&source);
+    if cache.stopped() {
+        return None;
+    }
 
-    let tex = Arc::new(BakedTex {
-        w: tw,
-        h: th,
-        bbox,
-        premul,
-    });
-    cache.textures.insert((hash, tw, th), Arc::clone(&tex));
+    let mut last = BakedTex::new(tw, th, bbox, premul);
+    if !layers.is_empty() {
+        last.trim(cache);
+        if cache.stopped() {
+            return None;
+        }
+    }
+    layers.push(last);
+    let tex: TextureStack = layers.into();
+    cache.textures.insert(key, Arc::clone(&tex));
     Some(tex)
 }
 
@@ -714,10 +1175,10 @@ fn form_bbox_to_tex_affine(bbox: Rect, tw: u32, th: u32) -> Affine {
 
 fn bake_interior_form<'a>(
     decoded: &[u8],
-    res: &Resources<'a>,
+    (res, page_res): (&Resources<'a>, &Resources<'a>),
     bbox: Rect,
-    tw: u32,
-    th: u32,
+    (tw, th): (u32, u32),
+    marks: Marks,
     cache: &mut BakeCache,
     depth: usize,
 ) -> Vec<[f32; 4]> {
@@ -725,12 +1186,16 @@ fn bake_interior_form<'a>(
     let base = form_bbox_to_tex_affine(bbox, tw, th);
     let mut state = CompGState {
         ctm: base,
+        marks,
         ..CompGState::default()
     };
     let mut gstack: Vec<CompGState> = Vec::new();
 
     let mut iter = TypedIter::new(decoded);
     while let Some(inst) = iter.next() {
+        if cache.stopped() || !cache.operation(gstack.len(), 1) {
+            break;
+        }
         match inst {
             TypedInstruction::SaveState(_) => gstack.push(state.clone()),
             TypedInstruction::RestoreState(_) => {
@@ -749,41 +1214,27 @@ fn bake_interior_form<'a>(
                 ]);
             }
             TypedInstruction::SetGraphicsState(gs) => {
-                apply_ext_gstate(res, &gs.0, &mut state, tw, th, cache, depth + 1);
+                apply_ext_gstate((res, page_res), gs.0, &mut state, tw, th, cache, depth + 1);
             }
             TypedInstruction::XObject(x) => {
-                let Some(xstream) = res.get_x_object(&x.0) else {
+                let Some(xstream) = res.get_x_object(x.0) else {
                     continue;
                 };
                 if !is_form(&xstream) {
                     cache.declined = true;
                     continue;
                 }
-                if let Some(child_tex) =
-                    bake_form_for_ctm(&xstream, res, state.ctm, tw, th, cache, depth + 1)
+                if let Some(child) =
+                    bake_form_for_ctm(&xstream, page_res, &state, tw, th, cache, depth + 1)
                 {
-                    let form_matrix = xstream
-                        .dict()
-                        .get::<Array<'_>>(keys::MATRIX)
-                        .and_then(|a| affine_from_pdf_array(&a))
-                        .unwrap_or(Affine::IDENTITY);
-                    let child_ctm = state.ctm * form_matrix;
-                    blit_baked_tex(
-                        &mut canvas,
-                        tw,
-                        th,
-                        &child_tex,
-                        child_ctm,
-                        state.fill_alpha,
-                        state.blend_mode,
-                        state.smask.as_ref(),
-                    );
+                    child.paint(&mut canvas, (tw, th), &state, false, cache);
                 }
             }
-            // Anything else an interior form holds — paths, clips, text,
-            // colours and line state its children would inherit — is not
-            // in the texture.
-            other => cache.declined |= !is_inert(&other),
+            other => {
+                if !state.marks.update(&other, cache) && !is_inert(&other) {
+                    cache.declined = true;
+                }
+            }
         }
     }
 
@@ -791,7 +1242,7 @@ fn bake_interior_form<'a>(
 }
 
 fn apply_ext_gstate<'a>(
-    res: &Resources<'a>,
+    (res, page_res): (&Resources<'a>, &Resources<'a>),
     name: &Name<'_>,
     state: &mut CompGState,
     dst_w: u32,
@@ -802,9 +1253,7 @@ fn apply_ext_gstate<'a>(
     let Some(dict) = res.get_ext_g_state(name) else {
         return;
     };
-    if let Some(ca) = dict.get::<f32>(b"ca") {
-        state.fill_alpha = ca.clamp(0.0, 1.0);
-    }
+    state.marks.set_graphics_state(&dict, cache);
     let blend_name = dict
         .get::<Name<'_>>(b"BM")
         .map(|n| n.as_ref().to_vec())
@@ -844,20 +1293,25 @@ fn apply_ext_gstate<'a>(
             }
         }
         if let Some(g_stream) = sm_dict.get::<Stream<'a>>(b"G") {
-            if let Some(mask_tex) =
-                bake_form_for_ctm(&g_stream, res, state.ctm, dst_w, dst_h, cache, depth + 1)
-            {
-                let form_matrix = g_stream
-                    .dict()
-                    .get::<Array<'_>>(keys::MATRIX)
-                    .and_then(|a| affine_from_pdf_array(&a))
-                    .unwrap_or(Affine::IDENTITY);
-                let mask_ctm = state.ctm * form_matrix;
+            let mask_state = CompGState {
+                ctm: state.ctm,
+                ..CompGState::default()
+            };
+            if let Some(mask) = bake_form_for_ctm(
+                &g_stream,
+                page_res,
+                &mask_state,
+                dst_w,
+                dst_h,
+                cache,
+                depth + 1,
+            ) {
                 state.smask = Some(ActiveSMask {
                     subtype,
-                    tex: mask_tex,
+                    // Masks are baked with default (normal, unmasked) state.
+                    inv_ctm: mask.texture[0].device_to_texels(mask.ctm),
+                    tex: mask.texture,
                     bc,
-                    inv_ctm: mask_ctm.inverse(),
                 });
             }
         }
@@ -870,9 +1324,10 @@ fn bake_leaf_form<'a>(
     decoded: &[u8],
     res: &Resources<'a>,
     bbox: Rect,
-    tw: u32,
-    th: u32,
-    declined: &mut bool,
+    (tw, th): (u32, u32),
+    marks: Marks,
+    cache: &mut BakeCache,
+    mut layers: Option<&mut Vec<BakedTex>>,
 ) -> Vec<[f32; 4]> {
     let w = tw as usize;
     let h = th as usize;
@@ -885,42 +1340,60 @@ fn bake_leaf_form<'a>(
     #[derive(Clone)]
     struct LeafState {
         ctm: Affine,
-        fill_rgb: [f32; 3],
-        stroke_rgb: [f32; 3],
-        fill_alpha: f32,
-        stroke_alpha: f32,
-        line_width: f64,
-        cap: Cap,
-        join: Join,
-        miter_limit: f64,
-        dashes: Vec<f64>,
-        dash_offset: f64,
+        marks: Marks,
         clips: Vec<(BezPath, VelloFill)>,
+        clip_elements: usize,
     }
-    // The stroke parameters a content stream starts with (ISO 32000-1
-    // table 52), which are not the ones `kurbo` starts with.
     let mut st = LeafState {
         ctm: base,
-        fill_rgb: [0.0, 0.0, 0.0],
-        stroke_rgb: [0.0, 0.0, 0.0],
-        fill_alpha: 1.0,
-        stroke_alpha: 1.0,
-        line_width: 1.0,
-        cap: Cap::Butt,
-        join: Join::Miter,
-        miter_limit: 10.0,
-        dashes: Vec::new(),
-        dash_offset: 0.0,
+        marks,
         clips: Vec::new(),
+        clip_elements: 0,
     };
     let mut gstack: Vec<LeafState> = Vec::new();
     let mut path = BezPath::new();
     let mut cur_pt = Point::ZERO;
     let mut start_pt = Point::ZERO;
     let mut pending_clip: Option<VelloFill> = None;
+    let mut previous_mark = false;
 
     let mut iter = TypedIter::new(decoded);
     while let Some(inst) = iter.next() {
+        let (cost, paints) = match &inst {
+            TypedInstruction::SaveState(_) => (1 + st.clip_elements + st.marks.dashes.len(), false),
+            TypedInstruction::StrokePath(_) | TypedInstruction::CloseAndStrokePath(_) => (
+                1 + st.clip_elements + st.marks.dashes.len(),
+                !path.elements().is_empty(),
+            ),
+            TypedInstruction::FillPathNonZero(_)
+            | TypedInstruction::FillPathNonZeroCompatibility(_)
+            | TypedInstruction::FillPathEvenOdd(_) => {
+                (1 + st.clip_elements, !path.elements().is_empty())
+            }
+            TypedInstruction::Shading(_) => (1 + st.clip_elements, true),
+            TypedInstruction::RectPath(_) => (5, false),
+            _ => (1, false),
+        };
+        if cache.stopped() || !cache.operation(gstack.len(), cost) {
+            return out;
+        }
+        if let Some(stack) = layers.as_deref_mut() {
+            if paints && previous_mark {
+                if has_vello_draws {
+                    flush_vello_into_premul(&mut ctx, tw as u16, th as u16, &mut out);
+                    ctx = SettledContext::new(tw as u16, th as u16, VelloSettings::default());
+                    has_vello_draws = false;
+                }
+                let mut layer = BakedTex::new(tw, th, bbox, out);
+                layer.trim(cache);
+                if cache.stopped() || !cache.reserve_pixels(tw, th) {
+                    return Vec::new();
+                }
+                stack.push(layer);
+                out = vec![[0.; 4]; w * h];
+            }
+            previous_mark |= paints;
+        }
         match inst {
             TypedInstruction::SaveState(_) => gstack.push(st.clone()),
             TypedInstruction::RestoreState(_) => {
@@ -938,29 +1411,9 @@ fn bake_leaf_form<'a>(
                     t.5.as_f64(),
                 ]);
             }
-            TypedInstruction::LineWidth(lw) => st.line_width = lw.0.as_f64(),
-            TypedInstruction::LineCap(c) => {
-                st.cap = match c.0.as_f64() as i32 {
-                    1 => Cap::Round,
-                    2 => Cap::Square,
-                    _ => Cap::Butt,
-                };
-            }
-            TypedInstruction::LineJoin(j) => {
-                st.join = match j.0.as_f64() as i32 {
-                    1 => Join::Round,
-                    2 => Join::Bevel,
-                    _ => Join::Miter,
-                };
-            }
-            TypedInstruction::MiterLimit(m) => st.miter_limit = m.0.as_f64(),
-            TypedInstruction::DashPattern(d) => {
-                st.dashes = d.0.iter::<f64>().collect();
-                st.dash_offset = d.1.as_f64();
-            }
             TypedInstruction::SetGraphicsState(gs) => {
-                let Some(dict) = res.get_ext_g_state(&gs.0) else {
-                    *declined = true;
+                let Some(dict) = res.get_ext_g_state(gs.0) else {
+                    cache.declined = true;
                     continue;
                 };
                 // Constant alpha is drawn. Inside a leaf, a mask or a blend
@@ -974,73 +1427,11 @@ fn bake_leaf_form<'a>(
                     Some(Object::Name(n)) => !matches!(n.as_ref(), b"Normal" | b"Compatible"),
                     Some(_) => true,
                 };
-                *declined |= masked || blended;
-                if let Some(ca) = dict.get::<f32>(b"ca") {
-                    st.fill_alpha = ca.clamp(0.0, 1.0);
-                }
-                if let Some(ca_s) = dict.get::<f32>(b"CA") {
-                    st.stroke_alpha = ca_s.clamp(0.0, 1.0);
-                }
-                if let Some(lw) = dict.get::<f64>(b"LW") {
-                    st.line_width = lw;
-                }
-            }
-            TypedInstruction::ColorSpaceStroke(cs) => *declined |= !is_device_color_space(cs.0),
-            TypedInstruction::ColorSpaceNonStroke(cs) => {
-                *declined |= !is_device_color_space(cs.0);
-            }
-            TypedInstruction::NonStrokeColorCmyk(c) => {
-                st.fill_rgb =
-                    cmyk_to_rgb(c.0.as_f64(), c.1.as_f64(), c.2.as_f64(), c.3.as_f64())
-                        .map(|v| v as f32);
-            }
-            TypedInstruction::StrokeColorCmyk(c) => {
-                st.stroke_rgb =
-                    cmyk_to_rgb(c.0.as_f64(), c.1.as_f64(), c.2.as_f64(), c.3.as_f64())
-                        .map(|v| v as f32);
-            }
-            TypedInstruction::NonStrokeColorDeviceRgb(c) => {
-                st.fill_rgb = [c.0.as_f32(), c.1.as_f32(), c.2.as_f32()];
-            }
-            TypedInstruction::StrokeColorDeviceRgb(c) => {
-                st.stroke_rgb = [c.0.as_f32(), c.1.as_f32(), c.2.as_f32()];
-            }
-            TypedInstruction::NonStrokeColorDeviceGray(c) => {
-                let g = c.0.as_f32();
-                st.fill_rgb = [g, g, g];
-            }
-            TypedInstruction::StrokeColorDeviceGray(c) => {
-                let g = c.0.as_f32();
-                st.stroke_rgb = [g, g, g];
-            }
-            TypedInstruction::NonStrokeColor(c) => {
-                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
-                match device_components_to_rgb(&comps) {
-                    Some(rgb) => st.fill_rgb = rgb.map(|v| v as f32),
-                    None => *declined = true,
-                }
-            }
-            TypedInstruction::NonStrokeColorNamed(c) => {
-                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
-                // A name here is a pattern, which is not a colour to fill with.
-                match device_components_to_rgb(&comps).filter(|_| c.1.is_none()) {
-                    Some(rgb) => st.fill_rgb = rgb.map(|v| v as f32),
-                    None => *declined = true,
-                }
-            }
-            TypedInstruction::StrokeColor(c) => {
-                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
-                match device_components_to_rgb(&comps) {
-                    Some(rgb) => st.stroke_rgb = rgb.map(|v| v as f32),
-                    None => *declined = true,
-                }
-            }
-            TypedInstruction::StrokeColorNamed(c) => {
-                let comps: Vec<f64> = c.0.iter().map(|n| n.as_f64()).collect();
-                match device_components_to_rgb(&comps).filter(|_| c.1.is_none()) {
-                    Some(rgb) => st.stroke_rgb = rgb.map(|v| v as f32),
-                    None => *declined = true,
-                }
+                cache.declined |= masked
+                    || blended
+                    || (layers.is_some()
+                        && (dict.contains_key(b"BM") || dict.contains_key(b"SMask")));
+                st.marks.set_graphics_state(&dict, cache);
             }
             TypedInstruction::MoveTo(m) => {
                 let p = Point::new(m.0.as_f64(), m.1.as_f64());
@@ -1094,6 +1485,7 @@ fn bake_leaf_form<'a>(
                     if !path.elements().is_empty() {
                         let mut dev_path = path.clone();
                         dev_path.apply_affine(st.ctm);
+                        st.clip_elements += dev_path.elements().len();
                         st.clips.push((dev_path, rule));
                     }
                 }
@@ -1108,6 +1500,10 @@ fn bake_leaf_form<'a>(
                     VelloFill::NonZero
                 };
                 if !path.elements().is_empty() {
+                    let Some([r, g, b]) = st.marks.fill else {
+                        cache.declined = true;
+                        return out;
+                    };
                     for (cp, cr) in &st.clips {
                         ctx.set_transform(Affine::IDENTITY);
                         ctx.set_fill_rule(*cr);
@@ -1116,14 +1512,14 @@ fn bake_leaf_form<'a>(
                     ctx.set_transform(st.ctm);
                     ctx.set_fill_rule(rule);
                     ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                        (st.fill_rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (st.fill_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (st.fill_rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (st.fill_alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        r,
+                        g,
+                        b,
+                        (st.marks.fill_alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                     )));
                     ctx.fill_path(&path);
                     for _ in 0..st.clips.len() {
-                        ctx.pop_clip_path();
+                        ctx.pop_clip();
                     }
                     has_vello_draws = true;
                 }
@@ -1131,6 +1527,7 @@ fn bake_leaf_form<'a>(
                     if !path.elements().is_empty() {
                         let mut dev_path = path.clone();
                         dev_path.apply_affine(st.ctm);
+                        st.clip_elements += dev_path.elements().len();
                         st.clips.push((dev_path, cr));
                     }
                 }
@@ -1141,31 +1538,36 @@ fn bake_leaf_form<'a>(
                     path.close_path();
                 }
                 if !path.elements().is_empty() {
+                    let Some([r, g, b]) = st.marks.stroke else {
+                        cache.declined = true;
+                        return out;
+                    };
                     for (cp, cr) in &st.clips {
                         ctx.set_transform(Affine::IDENTITY);
                         ctx.set_fill_rule(*cr);
                         ctx.push_clip_path(cp);
                     }
                     ctx.set_transform(st.ctm);
-                    let mut dashes = st.dashes.clone();
+                    let mut dashes = st.marks.dashes.to_vec();
                     let scale = max_scale_factor(st.ctm);
-                    let ink = average_fine_dashes(&mut dashes, st.cap, st.line_width, scale);
+                    let ink =
+                        average_fine_dashes(&mut dashes, st.marks.cap, st.marks.line_width, scale);
                     ctx.set_stroke(
-                        Stroke::new(st.line_width)
-                            .with_caps(st.cap)
-                            .with_join(st.join)
-                            .with_miter_limit(st.miter_limit)
-                            .with_dashes(st.dash_offset, dashes),
+                        Stroke::new(st.marks.line_width)
+                            .with_caps(st.marks.cap)
+                            .with_join(st.marks.join)
+                            .with_miter_limit(st.marks.miter_limit)
+                            .with_dashes(st.marks.dash_offset, dashes),
                     );
                     ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(
-                        (st.stroke_rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (st.stroke_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (st.stroke_rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        ((st.stroke_alpha * ink).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        r,
+                        g,
+                        b,
+                        ((st.marks.stroke_alpha * ink).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                     )));
                     ctx.stroke_path(&path);
                     for _ in 0..st.clips.len() {
-                        ctx.pop_clip_path();
+                        ctx.pop_clip();
                     }
                     has_vello_draws = true;
                 }
@@ -1180,16 +1582,16 @@ fn bake_leaf_form<'a>(
                     has_vello_draws = false;
                 }
                 let mut sh_rgba: Option<Vec<u8>> = None;
-                if let Ok(Some(parsed)) = parse_ps_shading(res, &sh.0, st.ctm) {
+                if let Ok(Some(parsed)) = parse_ps_shading(res, sh.0, st.ctm) {
                     let mut buf = vec![0u8; w * h * 4];
                     render_shadings_into(&[parsed], tw, th, &mut buf);
                     sh_rgba = Some(buf);
-                } else if let Some(buf) = render_axial_or_radial_shading(res, &sh.0, st.ctm, tw, th)
+                } else if let Some(buf) = render_axial_or_radial_shading(res, sh.0, st.ctm, tw, th)
                 {
                     sh_rgba = Some(buf);
                 } else {
                     // A mesh, a sampled function, a colour space with a profile.
-                    *declined = true;
+                    cache.declined = true;
                 }
                 if let Some(sh_rgba) = sh_rgba {
                     // Rasterise active clip stack (if any) into an anti-aliased alpha mask.
@@ -1207,18 +1609,13 @@ fn bake_leaf_form<'a>(
                         )));
                         mctx.fill_rect(&Rect::new(0.0, 0.0, tw as f64, th as f64));
                         for _ in 0..st.clips.len() {
-                            mctx.pop_clip_path();
+                            mctx.pop_clip();
                         }
                         let mut mpix = Pixmap::new(tw as u16, th as u16);
                         let mut mres = hayro::vello_cpu::Resources::new();
                         mctx.flush();
-                        mctx.render_to_pixmap(&mut mres, &mut mpix);
-                        Some(
-                            mpix.take_unpremultiplied()
-                                .into_iter()
-                                .map(|p| p.a)
-                                .collect(),
-                        )
+                        mctx.render(&mut mpix, &mut mres);
+                        Some(mpix.data().iter().map(|p| p.a).collect())
                     } else {
                         None
                     };
@@ -1232,7 +1629,7 @@ fn bake_leaf_form<'a>(
                         if mask_a <= 1e-5 {
                             continue;
                         }
-                        let sa = (raw_a as f32 / 255.0) * mask_a * st.fill_alpha;
+                        let sa = (raw_a as f32 / 255.0) * mask_a * st.marks.fill_alpha;
                         let s = [
                             (sh_rgba[i * 4] as f32 / 255.0) * sa,
                             (sh_rgba[i * 4 + 1] as f32 / 255.0) * sa,
@@ -1245,7 +1642,11 @@ fn bake_leaf_form<'a>(
             }
             // Text, images, fill-and-stroke: what a leaf holds beyond paths
             // and shadings is not in the texture.
-            other => *declined |= !is_inert(&other),
+            other => {
+                if !st.marks.update(&other, cache) && !is_inert(&other) {
+                    cache.declined = true;
+                }
+            }
         }
     }
 
@@ -1326,7 +1727,7 @@ fn render_axial_or_radial_shading<'a>(
     let h = height as usize;
     let mut out = vec![0u8; w * h * 4];
 
-    for py in 0..h {
+    for_each_row_mut(&mut out, w * 4, |py, out| {
         let fy = py as f64 + 0.5;
         for px in 0..w {
             let fx = px as f64 + 0.5;
@@ -1420,39 +1821,17 @@ fn render_axial_or_radial_shading<'a>(
             }
 
             let t = t0 + (t1 - t0) * s;
-            let vals = func.eval(t);
-            let off = (py * w + px) * 4;
-            match color_comps {
-                1 => {
-                    let g =
-                        (vals.first().copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    out[off] = g;
-                    out[off + 1] = g;
-                    out[off + 2] = g;
-                    out[off + 3] = 255;
-                }
-                4 => {
-                    let cc = vals.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                    let mm = vals.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                    let yy = vals.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                    let kk = vals.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                    out[off] = (((1.0 - cc) * (1.0 - kk)) * 255.0 + 0.5) as u8;
-                    out[off + 1] = (((1.0 - mm) * (1.0 - kk)) * 255.0 + 0.5) as u8;
-                    out[off + 2] = (((1.0 - yy) * (1.0 - kk)) * 255.0 + 0.5) as u8;
-                    out[off + 3] = 255;
-                }
-                _ => {
-                    out[off] =
-                        (vals.first().copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    out[off + 1] =
-                        (vals.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    out[off + 2] =
-                        (vals.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    out[off + 3] = 255;
-                }
-            }
+            let [a, b, c, k] = func.eval(t).map(|v| v.clamp(0., 1.));
+            let rgb = match color_comps {
+                1 => [a; 3],
+                4 => cmyk_to_rgb(a, b, c, k),
+                _ => [a, b, c],
+            };
+            let off = px * 4;
+            out[off..off + 3].copy_from_slice(&rgb.map(|v| (v * 255. + 0.5) as u8));
+            out[off + 3] = 255;
         }
-    }
+    });
 
     Some(out)
 }
@@ -1475,7 +1854,7 @@ enum Simple1DFn {
 }
 
 impl Simple1DFn {
-    fn eval(&self, x: f64) -> Vec<f64> {
+    fn eval(&self, x: f64) -> [f64; 4] {
         match self {
             Self::Exp { d0, d1, c0, c1, n } => {
                 let t = if (d1 - d0).abs() > 1e-18 {
@@ -1484,10 +1863,11 @@ impl Simple1DFn {
                     0.0
                 };
                 let tn = t.powf(*n);
-                c0.iter()
-                    .zip(c1.iter())
-                    .map(|(&a, &b)| a + tn * (b - a))
-                    .collect()
+                let mut result = [0.; 4];
+                for (out, (&a, &b)) in result.iter_mut().zip(c0.iter().zip(c1)) {
+                    *out = a + tn * (b - a);
+                }
+                result
             }
             Self::Stitch {
                 d0,
@@ -1577,23 +1957,41 @@ fn flush_vello_into_premul(ctx: &mut RenderContext, w: u16, h: u16, dst: &mut [[
     let mut pixmap = Pixmap::new(w, h);
     let mut vres = hayro::vello_cpu::Resources::new();
     ctx.flush();
-    ctx.render_to_pixmap(&mut vres, &mut pixmap);
-    for (d, p) in dst
-        .iter_mut()
-        .zip(pixmap.take_unpremultiplied().into_iter())
-    {
+    ctx.render(&mut pixmap, &mut vres);
+    for (d, p) in dst.iter_mut().zip(pixmap.data()) {
         if p.a == 0 {
             continue;
         }
         let sa = p.a as f32 / 255.0;
         let s = [
-            (p.r as f32 / 255.0) * sa,
-            (p.g as f32 / 255.0) * sa,
-            (p.b as f32 / 255.0) * sa,
+            p.r as f32 / 255.0,
+            p.g as f32 / 255.0,
+            p.b as f32 / 255.0,
             sa,
         ];
         *d = composite_premul(*d, s, PdfBlendMode::Normal);
     }
+}
+
+/// Sample the projected pixel along the two *destination* axes. A stretch
+/// or shear can collapse many source texels along only one of them. Place
+/// the grid once per blit and bound its work even for microscopic forms.
+fn filter_offsets([a, b, c, d, ..]: [f64; 6]) -> Vec<(f64, f64)> {
+    let count = |n: f64| n.round().clamp(1., 8.) as usize;
+    let nx = count(a.hypot(b));
+    let ny = count(c.hypot(d));
+    if nx == 1 && ny == 1 {
+        return Vec::new();
+    }
+    let mut offsets = Vec::with_capacity(nx * ny);
+    for y in 0..ny {
+        let dy = (y as f64 + 0.5) / ny as f64 - 0.5;
+        for x in 0..nx {
+            let dx = (x as f64 + 0.5) / nx as f64 - 0.5;
+            offsets.push((a * dx + c * dy, b * dx + d * dy));
+        }
+    }
+    offsets
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1606,11 +2004,16 @@ fn blit_baked_tex(
     alpha: f32,
     bm: PdfBlendMode,
     smask: Option<&ActiveSMask>,
+    to_page: bool,
+    cache: &mut BakeCache,
 ) {
     if alpha <= 1e-5 {
         return;
     }
-    let (_, _, proj) = projected_bbox_size(src.bbox, child_ctm);
+    let (_, _, proj) = projected_bbox_size(
+        src.stored,
+        child_ctm * form_bbox_to_tex_affine(src.bbox, src.w, src.h).inverse(),
+    );
     let x0 = (proj.x0.floor() as i32).max(0) as usize;
     let x1 = (proj.x1.ceil() as i32).min(dst_w as i32).max(0) as usize;
     let y0 = (proj.y0.floor() as i32).max(0) as usize;
@@ -1619,18 +2022,45 @@ fn blit_baked_tex(
         return;
     }
 
-    let inv = child_ctm.inverse();
+    let inv = src.device_to_texels(child_ctm);
     let ic = inv.as_coeffs();
+    let offsets = filter_offsets(ic);
+    let taps = offsets.len().max(1) + usize::from(smask.is_some());
+    if !cache.sample(x1 - x0, y1 - y0, taps) {
+        return;
+    }
     let w = dst_w as usize;
 
     let slice = &mut canvas[y0 * w..y1 * w];
-    for_each_row_mut(slice, w, |rel_y, row| {
+    let draw_row = |rel_y: usize, row: &mut [[f32; 4]]| {
         let py = (y0 + rel_y) as f64 + 0.5;
-        for px_i in x0..x1 {
+        for (px_i, dst) in row.iter_mut().enumerate().take(x1).skip(x0) {
             let px = px_i as f64 + 0.5;
             let ux = ic[0] * px + ic[2] * py + ic[4];
             let uy = ic[1] * px + ic[3] * py + ic[5];
-            let mut s = src.sample_bilinear(ux, uy);
+            let mut s = if offsets.is_empty() {
+                src.sample_bilinear(ux, uy)
+            } else {
+                // Adjacent forms in an intermediate texture must meet at
+                // a single edge. Fading both there opens a white seam.
+                if !to_page
+                    && (!(0.0..src.w as f64).contains(&ux) || !(0.0..src.h as f64).contains(&uy))
+                {
+                    continue;
+                }
+                let mut total = [0.; 4];
+                for &(dx, dy) in &offsets {
+                    let value = if to_page {
+                        src.sample_bilinear(ux + dx, uy + dy)
+                    } else {
+                        src.sample_clamped(ux + dx, uy + dy)
+                    };
+                    for (acc, component) in total.iter_mut().zip(value) {
+                        *acc += component;
+                    }
+                }
+                total.map(|component| component / offsets.len() as f32)
+            };
             if s[3] <= 1e-5 {
                 continue;
             }
@@ -1639,7 +2069,7 @@ fn blit_baked_tex(
                 let mc = sm.inv_ctm.as_coeffs();
                 let mx = mc[0] * px + mc[2] * py + mc[4];
                 let my = mc[1] * px + mc[3] * py + mc[5];
-                let ms = sm.tex.sample_bilinear(mx, my);
+                let ms = sm.tex[0].sample_bilinear(mx, my);
                 let mask_val = match sm.subtype {
                     SMaskSubtype::Alpha => ms[3],
                     SMaskSubtype::Luminosity => {
@@ -1660,9 +2090,18 @@ fn blit_baked_tex(
             s[1] *= mult;
             s[2] *= mult;
             s[3] *= mult;
-            row[px_i] = composite_premul(row[px_i], s, bm);
+            *dst = composite_premul(*dst, s, bm);
         }
-    });
+    };
+    // A sparse layer may cover only a few pixels. Scheduling a parallel
+    // task for every such mark costs more than drawing it here.
+    if (x1 - x0) * (y1 - y0) * taps < 64 * 1024 {
+        for (y, row) in slice.chunks_exact_mut(w).enumerate() {
+            draw_row(y, row);
+        }
+    } else {
+        for_each_row_mut(slice, w, draw_row);
+    }
 }
 
 // ============================================================================
@@ -2022,23 +2461,17 @@ impl OverlayDevice {
             return false;
         }
 
-        let encoded = shading.encode();
-        let mut samples = vec![[0.0f32; 4]; w * h];
-        for_each_row_mut(&mut samples, w, |y, row| {
-            for (x, sample) in row.iter_mut().enumerate() {
-                let centre = Point::new(area.x0 + x as f64 + 0.5, area.y0 + y as f64 + 0.5);
-                *sample = encoded.sample(encoded.base_transform * centre);
-                sample[3] *= ink;
-            }
+        let mut pixels = Vec::with_capacity(w * h);
+        shading.encode().sample_texture(area, 1., |mut sample| {
+            sample[3] *= ink;
+            pixels.push(AlphaColor::<Srgb>::new(sample).premultiply().to_rgba8());
         });
-        let pixels = samples
-            .into_iter()
-            .map(|c| AlphaColor::<Srgb>::new(c).premultiply().to_rgba8())
-            .collect();
         self.ctx
             .set_paint_transform(to_user * Affine::translate((area.x0, area.y0)));
         self.ctx.set_paint(PaintType::Image(VelloImage {
-            image: ImageSource::Pixmap(Arc::new(Pixmap::from_parts(pixels, w as u16, h as u16))),
+            image: ImageSource::Pixmap(Arc::new(crate::pdf::premul_pixmap(
+                pixels, w as u16, h as u16,
+            ))),
             sampler: ImageSampler {
                 quality: ImageQuality::Low,
                 ..ImageSampler::default()
@@ -2051,16 +2484,16 @@ impl OverlayDevice {
         let mut pixmap = Pixmap::new(self.width, self.height);
         let mut res = hayro::vello_cpu::Resources::new();
         self.ctx.flush();
-        self.ctx.render_to_pixmap(&mut res, &mut pixmap);
+        self.ctx.render(&mut pixmap, &mut res);
         pixmap
-            .take_unpremultiplied()
-            .into_iter()
+            .data()
+            .iter()
             .map(|p| {
                 let a = p.a as f32 / 255.0;
                 [
-                    (p.r as f32 / 255.0) * a,
-                    (p.g as f32 / 255.0) * a,
-                    (p.b as f32 / 255.0) * a,
+                    p.r as f32 / 255.0,
+                    p.g as f32 / 255.0,
+                    p.b as f32 / 255.0,
                     a,
                 ]
             })
@@ -2069,24 +2502,14 @@ impl OverlayDevice {
 }
 
 impl<'a> Device<'a> for OverlayDevice {
-    fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
-        self.undrawn |= mask.is_some();
-    }
-    fn set_blend_mode(&mut self, blend_mode: BlendMode) {
-        self.undrawn |= blend_mode != BlendMode::Normal;
-    }
-
-    fn draw_path(
-        &mut self,
-        path: &BezPath,
-        transform: Affine,
-        paint: &Paint<'a>,
-        draw_mode: &PathDrawMode,
-    ) {
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
+        self.undrawn |= props.soft_mask.is_some() || props.blend_mode != BlendMode::Normal;
+        let transform = props.transform;
+        let paint = &props.paint;
         // How far past the path its paint can land, in device pixels.
         let mut reach = 0.0;
         let mut ink = 1.0;
-        if let PathDrawMode::Stroke(props) = draw_mode {
+        if let DrawMode::Stroke(props) = draw_mode {
             let scale = max_scale_factor(transform).max(1e-12);
             // A line thinner than a pixel covers that much less of it. Only
             // a width of nought asks for the thinnest line there is, one
@@ -2146,17 +2569,19 @@ impl<'a> Device<'a> for OverlayDevice {
         }
         self.ctx.set_transform(transform);
         match draw_mode {
-            PathDrawMode::Fill(rule) => {
+            DrawMode::Fill(rule) => {
                 self.ctx.set_fill_rule(match rule {
                     FillRule::NonZero => VelloFill::NonZero,
                     FillRule::EvenOdd => VelloFill::EvenOdd,
                 });
                 self.ctx.fill_path(path);
             }
-            PathDrawMode::Stroke(_) => self.ctx.stroke_path(path),
+            DrawMode::Stroke(_) => self.ctx.stroke_path(path),
+            DrawMode::Invisible => {}
+            DrawMode::FillAndStroke(..) => self.undrawn = true,
         }
         if shading_clip.is_some() {
-            self.ctx.pop_clip_path();
+            self.ctx.pop_clip();
         }
         self.ctx.reset_paint_transform();
     }
@@ -2172,9 +2597,9 @@ impl<'a> Device<'a> for OverlayDevice {
         self.clip_bounds.push(bounds);
     }
 
-    fn pop_clip_path(&mut self) {
+    fn pop_clip(&mut self) {
         if self.clip_bounds.pop().is_some() {
-            self.ctx.pop_clip_path();
+            self.ctx.pop_clip();
         }
     }
 
@@ -2183,43 +2608,55 @@ impl<'a> Device<'a> for OverlayDevice {
         opacity: f32,
         mask: Option<SoftMask<'a>>,
         blend_mode: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
     ) {
         self.undrawn |= opacity < 1.0 || mask.is_some() || blend_mode != BlendMode::Normal;
     }
 
     fn pop_transparency_group(&mut self) {}
 
-    fn draw_glyph(
+    fn draw_glyph_run(
         &mut self,
-        glyph: &Glyph<'a>,
-        transform: Affine,
-        glyph_transform: Affine,
-        paint: &Paint<'a>,
-        draw_mode: &GlyphDrawMode,
+        run: &GlyphRun<'_, 'a>,
+        props: DrawProps<'a>,
+        draw_mode: &DrawMode,
     ) {
-        let GlyphDrawMode::Fill = draw_mode else {
-            self.undrawn |= !matches!(draw_mode, GlyphDrawMode::Invisible);
-            return;
-        };
-        let Glyph::Outline(o) = glyph else {
-            self.undrawn = true;
-            return;
-        };
-        let id = o.identifier().cache_key();
-        let outline = self
-            .outline_cache
-            .entry(id)
-            .or_insert_with(|| Rc::new(o.outline()))
-            .clone();
-        self.draw_path(
-            &outline,
-            transform * glyph_transform,
-            paint,
-            &PathDrawMode::Fill(FillRule::NonZero),
-        );
+        self.undrawn |= props.soft_mask.is_some() || props.blend_mode != BlendMode::Normal;
+        let transform = props.transform;
+
+        let selector = crate::pdf::glyph::Selector::new(run);
+        for positioned in run.glyphs() {
+            let glyph_transform = positioned.transform();
+            let glyph: &Glyph<'a> = positioned;
+
+            let DrawMode::Fill(_) = draw_mode else {
+                self.undrawn |= !matches!(draw_mode, DrawMode::Invisible);
+                continue;
+            };
+            let Glyph::Outline(o) = glyph else {
+                self.undrawn = true;
+                continue;
+            };
+            let selected = selector.select(o);
+            let id = selected.key();
+            let outline = self
+                .outline_cache
+                .entry(id)
+                .or_insert_with(|| Rc::new(selected.outline()))
+                .clone();
+            self.draw_path(
+                &outline,
+                DrawProps {
+                    transform: transform * glyph_transform,
+                    ..props.clone()
+                },
+                &DrawMode::Fill(FillRule::NonZero),
+            );
+        }
     }
 
-    fn draw_image(&mut self, _image: InterpretImage<'a, '_>, _transform: Affine) {
+    fn draw_image(&mut self, _: InterpretImage<'a, '_>, _: ImageDrawProps<'a>) {
         self.undrawn = true;
     }
 }
@@ -2228,7 +2665,7 @@ impl<'a> Device<'a> for OverlayDevice {
 mod tests {
     use super::*;
     use hayro::hayro_syntax::Pdf;
-    use hayro::{RenderCache, RenderSettings};
+    use hayro::RenderCache;
     use std::time::{Duration, Instant};
 
     /// Device pixels along each side of the page, which is 200 units square.
@@ -2239,6 +2676,103 @@ mod tests {
     const BELOW: (u32, u32, u32, u32) = (0, 204, 400, 400);
 
     const HEAVY: &str = "q .1 0 0 .1 0 100 cm /Heavy Do Q ";
+
+    #[test]
+    fn a_minified_form_keeps_ink_between_pixel_centres() {
+        // Each row has ink at the left edge only. Shrinking horizontally
+        // must preserve its area without mixing colours between rows.
+        let mut tex = BakedTex {
+            w: 8,
+            h: 2,
+            bbox: Rect::new(-3., 10., 5., 12.),
+            stored: Rect::new(0., 0., 8., 2.),
+            premul: vec![[0.; 4]; 16],
+        };
+        tex.premul[..2].fill([1., 0., 0., 1.]);
+        tex.premul[8..10].fill([0., 0., 1., 1.]);
+        let mut dst = [[0.; 4]; 2];
+        blit_baked_tex(
+            &mut dst,
+            1,
+            2,
+            &tex,
+            Affine::scale_non_uniform(0.125, 1.) * Affine::translate((3., -10.)),
+            0.5,
+            PdfBlendMode::Normal,
+            None,
+            true,
+            &mut BakeCache::default(),
+        );
+        assert_eq!(dst, [[0.125, 0., 0., 0.125], [0., 0., 0.125, 0.125]]);
+    }
+
+    #[test]
+    fn compact_marks_keep_their_interpolation_and_original_clip() {
+        let draw = |src: &BakedTex| {
+            let mut dst = vec![[0.; 4]; 64 * 48];
+            for ctm in [
+                Affine::new([1.4, 0.35, -0.3, 1.8, 9.5, 3.5]),
+                Affine::new([-0.21, 0.05, 0.11, 0.41, 53.3, 37.9]),
+            ] {
+                for to_page in [false, true] {
+                    blit_baked_tex(
+                        &mut dst,
+                        64,
+                        48,
+                        src,
+                        ctm,
+                        0.8,
+                        PdfBlendMode::Multiply,
+                        None,
+                        to_page,
+                        &mut BakeCache::default(),
+                    );
+                }
+            }
+            dst
+        };
+        for (x, y) in [(0, 0), (12, 5), (30, 14)] {
+            let mut src =
+                BakedTex::new(32, 16, Rect::new(-3., 0., 29., 16.), vec![[0.; 4]; 32 * 16]);
+            for r in y..y + 2 {
+                src.premul[r * 32 + x..r * 32 + x + 2].fill([0.15, 0.45, 0.7, 0.75]);
+            }
+            let full = draw(&src);
+            let mut cache = BakeCache::default();
+            assert!(cache.reserve_pixels(32, 16));
+            src.trim(&mut cache);
+            assert!(src.premul.len() <= 16);
+            assert_eq!(cache.pixels, src.premul.capacity());
+            assert_eq!(draw(&src), full);
+        }
+    }
+
+    #[test]
+    fn abutting_opaque_forms_leave_no_transparent_fringe() {
+        let tex = BakedTex {
+            w: 2,
+            h: 2,
+            bbox: Rect::new(0., 0., 2., 2.),
+            stored: Rect::new(0., 0., 2., 2.),
+            premul: vec![[0., 1., 0., 1.]; 4],
+        };
+        let mut dst = [[0.; 4]; 4];
+        for x in [-0.375, 1.625] {
+            blit_baked_tex(
+                &mut dst,
+                4,
+                1,
+                &tex,
+                Affine::translate((x, 0.)),
+                1.,
+                PdfBlendMode::Normal,
+                None,
+                false,
+                &mut BakeCache::default(),
+            );
+        }
+        assert_eq!(dst, [[0., 1., 0., 1.]; 4]);
+    }
 
     fn stream(dict: &str, data: &str) -> String {
         format!(
@@ -2251,6 +2785,10 @@ mod tests {
     /// green leaf. Besides the graphics `states`, it has the shadings `/Axial`,
     /// `/Radial`, `/Boxed` and `/Fn`, and the first three as patterns too.
     fn page(content: &str, states: &str, leaf: &str) -> Pdf {
+        page_with_leaf(content, states, leaf, "")
+    }
+
+    fn page_with_leaf(content: &str, states: &str, leaf: &str, attributes: &str) -> Pdf {
         let form = "/Type /XObject /Subtype /Form /BBox [0 0 1000 1000]";
         let ramp = "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>";
         let axial = format!("/ShadingType 2 /ColorSpace /DeviceRGB /Coords [20 0 180 40] {ramp}");
@@ -2262,7 +2800,7 @@ mod tests {
             "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_string(),
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << \
-                 /XObject << /Heavy 14 0 R /Leaf 15 0 R >> \
+                 /XObject << /Heavy 14 0 R /Leaf 15 0 R /Mark 10 0 R >> \
                  /Shading << /Axial 5 0 R /Radial 6 0 R /Boxed 7 0 R /Fn 8 0 R >> \
                  /Pattern << /PAxial << /PatternType 2 /Shading 5 0 R >> \
                  /PRadial << /PatternType 2 /Shading 6 0 R /Matrix [1.5 .2 0 1 -20 0] >> \
@@ -2279,7 +2817,7 @@ mod tests {
                 "/FunctionType 4 /Domain [0 200 0 200] /Range [0 1 0 1 0 1]",
                 "{ 8 mul sin 1 add 2 div exch 8 mul sin 1 add 2 div 0.25 }",
             ),
-            stream(form, leaf),
+            stream(&format!("{form} {attributes}"), leaf),
         ];
         for level in 11..=14 {
             objects.push(stream(
@@ -2328,6 +2866,276 @@ mod tests {
 
     const GREEN_LEAF: &str = "0 .6 0 rg 0 0 1000 1000 re f";
 
+    #[test]
+    fn cached_forms_inherit_fill_stroke_and_width_at_each_placement() {
+        let pdf = page_with_leaf(
+            "q 1 0 0 rg 0 1 0 RG 240 w .1 0 0 .1 0 100 cm /Heavy Do Q \
+             q 0 0 1 rg 1 1 0 RG 440 w .1 0 0 .1 100 100 cm /Heavy Do Q",
+            "",
+            "0 0 1000 1000 re f 0 500 m 1000 500 l S",
+            "/Resources << >>",
+        );
+        let got = cached(&pdf).expect("baked");
+        // Each line spans the cell. It covers 24% of the red field,
+        // then 44% of the blue one. All other pixels are opaque.
+        assert_levels(mean(&got, (0, 0, 200, 200)), [193.8, 61.2, 0.], 1., "first");
+        assert_levels(
+            mean(&got, (200, 0, 400, 200)),
+            [112.2, 112.2, 142.8],
+            1.,
+            "second",
+        );
+    }
+
+    #[test]
+    fn a_nested_legacy_form_without_resources_resolves_names_on_the_page() {
+        let leaf = "/Half gs 0 0 1 rg 0 0 1000 1000 re f";
+        let legacy = page(HEAVY, "", leaf);
+        let local = page_with_leaf(
+            HEAVY,
+            "",
+            leaf,
+            "/Resources << /ExtGState << /Half << /ca .5 /CA .5 >> >> >>",
+        );
+        let got = cached(&legacy).expect("legacy page resources");
+        assert!(got == cached(&local).expect("independent form resources"));
+        // An explicitly empty dictionary does not inherit missing keys.
+        let empty = page_with_leaf(HEAVY, "", leaf, "/Resources << >>");
+        assert!(cached(&empty).is_none());
+    }
+
+    #[test]
+    fn a_cached_form_distinguishes_inherited_page_resources() {
+        let pdf = page(
+            HEAVY,
+            "/A << /Opacity << /ca .25 >> >> /B << /Opacity << /ca .75 >> >>",
+            "/Opacity gs 1 0 0 rg 0 0 1000 1000 re f",
+        );
+        let resources = pdf.pages()[0].resources();
+        let leaf = resources.x_objects.get::<Stream<'_>>(b"Mark").unwrap();
+        let state = CompGState {
+            ctm: Affine::scale(0.05),
+            ..Default::default()
+        };
+        let mut cache = BakeCache::default();
+        for (scope, alpha) in [(b"A", 0.25f32), (b"B", 0.75), (b"A", 0.25)] {
+            let mut parent = resources.clone();
+            parent.ext_g_states = resources.ext_g_states.get::<Dict<'_>>(scope).unwrap();
+            let placed =
+                bake_form_for_ctm(&leaf, &parent, &state, 100, 100, &mut cache, 0).unwrap();
+            assert!((placed.texture[0].premul[100][3] - alpha).abs() < 0.01);
+        }
+        assert_eq!(cache.textures.len(), 2);
+    }
+
+    #[test]
+    fn a_repeated_form_only_pays_for_new_textures_but_always_pays_for_drawing() {
+        let pdf = plain(HEAVY);
+        let resources = pdf.pages()[0].resources();
+        let leaf = resources.x_objects.get::<Stream<'_>>(b"Mark").unwrap();
+        let mut state = CompGState {
+            ctm: Affine::scale(0.05),
+            ..Default::default()
+        };
+        let mut cache = BakeCache::default();
+        let draw = |cache: &mut BakeCache, state: &CompGState| {
+            bake_form_for_ctm(&leaf, resources, state, 100, 100, cache, 0)
+        };
+        let first = draw(&mut cache, &state).unwrap();
+        let bytes = cache.bytes;
+        cache.pixels = MAX_FLOAT_PIXELS;
+        let again = draw(&mut cache, &state).unwrap();
+        assert!(Arc::ptr_eq(&first.texture, &again.texture));
+        assert_eq!(cache.bytes, bytes);
+        state.marks.stroke_alpha = 0.6;
+        assert!(draw(&mut cache, &state).is_none());
+        assert!(cache.check_limit().is_err());
+
+        let mut cache = BakeCache {
+            samples: MAX_SAMPLES,
+            ..Default::default()
+        };
+        let mut dst = vec![[0.; 4]; 100 * 100];
+        blit_baked_tex(
+            &mut dst,
+            100,
+            100,
+            &first.texture[0],
+            first.ctm,
+            1.,
+            PdfBlendMode::Normal,
+            None,
+            true,
+            &mut cache,
+        );
+        assert!(cache.check_limit().is_err());
+        assert!(dst.iter().all(|p| p[3] == 0.));
+    }
+
+    #[test]
+    fn setting_a_dash_array_costs_work_even_without_stroking() {
+        let pdf = page(HEAVY, "/Dashed << /D [[4 2 3 1 5 3 8 6] 0] >>", GREEN_LEAF);
+        for ops in [
+            b"/Dashed gs /Dashed gs".as_slice(),
+            b"[4 2 3 1 5 3 8 6] 0 d [4 2 3 1 5 3 8 6] 0 d",
+        ] {
+            let mut cache = BakeCache {
+                operations: MAX_FORM_OPERATIONS - 24,
+                ..Default::default()
+            };
+            bake_leaf_form(
+                ops,
+                pdf.pages()[0].resources(),
+                Rect::new(0., 0., 10., 10.),
+                (16, 16),
+                Marks::default(),
+                &mut cache,
+                None,
+            );
+            assert!(cache.check_limit().is_err());
+        }
+    }
+
+    #[test]
+    fn a_saved_clip_is_charged_again_when_copied() {
+        let pdf = plain(HEAVY);
+        let mut cache = BakeCache {
+            operations: MAX_FORM_OPERATIONS - 10,
+            ..Default::default()
+        };
+        bake_leaf_form(
+            b"0 0 10 10 re W n q",
+            pdf.pages()[0].resources(),
+            Rect::new(0., 0., 10., 10.),
+            (16, 16),
+            Marks::default(),
+            &mut cache,
+            None,
+        );
+        assert!(cache.check_limit().is_err());
+    }
+
+    #[test]
+    fn a_cycle_is_an_error_even_when_each_invocation_changes_scale() {
+        // A cycle via a caller's resources need not be an indirect object cycle.
+        let pdf = page(HEAVY, "", ".75 0 0 .75 0 0 cm /Mark Do");
+        let resources = pdf.pages()[0].resources();
+        let form = resources.x_objects.get::<Stream<'_>>(b"Mark").unwrap();
+        let mut cache = BakeCache::default();
+        let state = CompGState {
+            ctm: Affine::scale(0.2),
+            ..Default::default()
+        };
+        assert!(bake_form_for_ctm(&form, resources, &state, 200, 200, &mut cache, 0).is_none());
+        assert_eq!(cache.limit, Some("cyclic form or mask"));
+        assert!(cache.active.is_empty());
+        assert_eq!(cache.calls, 2);
+    }
+
+    #[test]
+    fn overlapping_marks_inherit_blend_and_mask_individually() {
+        let marks = "1 0 0 rg 0 0 1000 1000 re f 0 0 1 rg 0 0 1000 1000 re f";
+        let group = "/Group << /S /Transparency /I true /CS /DeviceRGB >>";
+        for (attributes, grouped) in [("", false), (group, true)] {
+            let pdf = page_with_leaf(HEAVY, "", marks, attributes);
+            let resources = pdf.pages()[0].resources();
+            let form = resources.x_objects.get::<Stream<'_>>(b"Mark").unwrap();
+            let mut cache = BakeCache::default();
+            let mut paint = |mode, mask| {
+                let state = CompGState {
+                    ctm: Affine::scale(0.016),
+                    blend_mode: mode,
+                    smask: mask,
+                    ..Default::default()
+                };
+                let placed =
+                    bake_form_for_ctm(&form, resources, &state, 16, 16, &mut cache, 0).unwrap();
+                let mut dst = [[0.; 4]; 16 * 16];
+                placed.paint(&mut dst, (16, 16), &state, true, &mut cache);
+                dst[8 * 16 + 8]
+            };
+            // Reuse the same stream first without, then with a blend.
+            let blue = [0., 0., 1., 1.];
+            assert_eq!(paint(PdfBlendMode::Normal, None), blue);
+            let multiply = if grouped { blue } else { [0., 0., 0., 1.] };
+            let screen = if grouped { blue } else { [1., 0., 1., 1.] };
+            assert_eq!(paint(PdfBlendMode::Multiply, None), multiply);
+            assert_eq!(paint(PdfBlendMode::Screen, None), screen);
+
+            let half = ActiveSMask {
+                tex: Arc::new([BakedTex {
+                    w: 1,
+                    h: 1,
+                    bbox: Rect::new(0., 0., 1., 1.),
+                    stored: Rect::new(0., 0., 1., 1.),
+                    premul: vec![[0., 0., 0., 0.5]],
+                }]),
+                subtype: SMaskSubtype::Alpha,
+                bc: [0.; 3],
+                inv_ctm: Affine::scale(1. / 16.),
+            };
+            let masked = if grouped {
+                [0., 0., 0.5, 0.5]
+            } else {
+                [0.25, 0., 0.5, 0.75]
+            };
+            assert_eq!(paint(PdfBlendMode::Normal, Some(half)), masked);
+            assert_eq!(cache.textures.len(), if grouped { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn additional_blend_layers_reserve_texture_storage() {
+        let pdf = page(HEAVY, "", "0 0 500 500 re f 250 0 750 500 re f");
+        let resources = pdf.pages()[0].resources();
+        let form = resources.x_objects.get::<Stream<'_>>(b"Mark").unwrap();
+        let state = CompGState {
+            ctm: Affine::scale(0.016),
+            blend_mode: PdfBlendMode::Screen,
+            ..Default::default()
+        };
+        let mut cache = BakeCache {
+            pixels: MAX_FLOAT_PIXELS - (MIN_TEX_DIM * MIN_TEX_DIM) as usize,
+            ..Default::default()
+        };
+        assert!(bake_form_for_ctm(&form, resources, &state, 16, 16, &mut cache, 0).is_none());
+        assert_eq!(cache.limit, Some("texture storage"));
+        assert!(cache.textures.is_empty() && cache.active.is_empty());
+    }
+
+    #[test]
+    fn only_a_transparency_group_fades_as_one_picture() {
+        // Draw the same form twice. Its nested leaf paints blue over red,
+        // then strokes in black. The second draw uses the default state.
+        let content = format!("q /Pale gs {HEAVY} Q q 1 0 0 1 100 0 cm {HEAVY} Q");
+        let paint = "1 0 0 rg 0 0 1000 1000 re f 0 0 1 rg 0 0 1000 1000 re f \
+                     0 G 500 w 0 750 m 1000 750 l S";
+        for (attrs, overlap, stroke) in [
+            ("", [128., 64., 191.], [0.; 3]),
+            (
+                "/Group << /S /Transparency /I true /CS /DeviceRGB >>",
+                [128., 128., 255.],
+                [128.; 3],
+            ),
+        ] {
+            let pdf = page_with_leaf(&content, "/Pale << /ca .5 /CA 1 >>", paint, attrs);
+            let got = cached(&pdf).expect("baked");
+            assert_levels(
+                mean(&got, (4, 197, 8, 199)),
+                overlap,
+                3.,
+                "overlapping fills",
+            );
+            assert_levels(mean(&got, (2, 190, 4, 191)), stroke, 3., "stroke opacity");
+            assert_levels(
+                mean(&got, (204, 197, 208, 199)),
+                [0., 0., 255.],
+                3.,
+                "opaque reuse",
+            );
+        }
+    }
+
     fn plain(content: &str) -> Pdf {
         page(content, "", GREEN_LEAF)
     }
@@ -2335,18 +3143,23 @@ mod tests {
     fn cached(pdf: &Pdf) -> Option<Vec<u8>> {
         let k = f64::from(SIDE) / 200.0;
         let base = Affine::new([k, 0.0, 0.0, -k, 0.0, f64::from(SIDE)]);
-        try_render_form_dag(&pdf.pages()[0], pdf.xref(), base, SIDE, SIDE)
-            .expect("no error")
-            .map(|raster| raster.rgba)
+        try_render_form_dag(
+            &pdf.pages()[0],
+            pdf.xref(),
+            base,
+            SIDE,
+            SIDE,
+            &crate::fonts::settings(),
+        )
+        .expect("no error")
+        .map(|raster| raster.rgba)
     }
 
     fn stock(pdf: &Pdf) -> Vec<u8> {
         let k = SIDE as f32 / 200.0;
-        let settings = RenderSettings {
+        let settings = hayro::PixmapSettings {
             x_scale: k,
             y_scale: k,
-            width: Some(SIDE as u16),
-            height: Some(SIDE as u16),
             bg_color: AlphaColor::from_rgba8(255, 255, 255, 255),
         };
         let page = &pdf.pages()[0];
@@ -2354,6 +3167,7 @@ mod tests {
             page,
             &RenderCache::new(),
             &InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
             &settings,
         )
         .data_as_u8_slice()
@@ -2577,17 +3391,18 @@ mod tests {
         let bake = |leaf: &str| {
             let pdf = page(HEAVY, "", leaf);
             let page = &pdf.pages()[0];
-            let mut declined = false;
+            let mut cache = BakeCache::default();
             let bbox = Rect::new(0.0, 0.0, 1000.0, 1000.0);
             let tex = bake_leaf_form(
                 leaf.as_bytes(),
                 page.resources(),
                 bbox,
-                256,
-                256,
-                &mut declined,
+                (256, 256),
+                Marks::default(),
+                &mut cache,
+                None,
             );
-            assert!(!declined);
+            assert!(!cache.stopped());
             (tex, cached(&pdf).expect("accepted"))
         };
         let started = Instant::now();

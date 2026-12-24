@@ -3679,7 +3679,11 @@
     const VAULT_FILES_STORE = "files";
     const MAX_VAULT_ITEMS = 8;
     const MAX_VAULT_BYTES = IS_MOBILE_DEVICE ? 120 * 1024 * 1024 : 250 * 1024 * 1024;
-    const textCache = new Map(); // pageIdx -> Promise<Array<{text,x,y,w,h}>> | Array
+    // Keep just the latest raster size for each page. Fixed-size annotation
+    // text has different normalized bounds at each resolution.
+    const textCache = new Map();
+    const displayedLines = new WeakMap();
+    let textRefreshPending = false;
 
     let vaultDbPromise = null;
     let vaultOpen = false;
@@ -5342,6 +5346,13 @@
       if (holderState) {
         holderState.paintedEntry = entry;
         holderState.drawnEdge = entry.edge;
+        if (textSelectMode && !textRefreshPending) {
+          textRefreshPending = true;
+          requestAnimationFrame(() => {
+            textRefreshPending = false;
+            hydrateVisibleTextLayers();
+          });
+        }
       }
 
       // Match leaf/slot CSS background to the sampled page perimeter color & trim dark-page subpixel fringes
@@ -6212,86 +6223,83 @@
       return Math.round(Math.max(w, h) * getEffectiveDpr() * getPeekScaleMultiplier());
     }
 
-    async function fetchPageTextLines(pageIdx) {
+    async function fetchPageTextLines(pageIdx, maxEdge = 0) {
       const cached = textCache.get(pageIdx);
-      if (Array.isArray(cached)) return cached;
-      if (cached) return cached;
+      if (cached && (!maxEdge || cached.maxEdge === maxEdge)) return cached.job;
       if (docStreamingPending) return [];
       const myDoc = docGen;
-      const job = callAnyWorker({ op: "pageText", page: pageIdx })
+      const job = callAnyWorker({ op: "pageText", page: pageIdx, maxEdge })
         .then((res) => {
-          if (myDoc !== docGen || !res || typeof res.json !== "string") return [];
-          const lines = JSON.parse(res.json);
-          textCache.set(pageIdx, lines);
-          return lines;
+          if (myDoc !== docGen || typeof res?.json !== "string") return [];
+          return JSON.parse(res.json);
         })
-        .catch(() => []);
-      textCache.set(pageIdx, job);
+        .catch(() => {
+          if (textCache.get(pageIdx)?.job === job) textCache.delete(pageIdx);
+          return [];
+        });
+      textCache.set(pageIdx, { maxEdge, job });
       return job;
     }
 
-    function populateTextLayer(layerEl, lines, boxW, boxH) {
+    function populateTextLayer(layerEl, lines, page, boxH) {
       if (!layerEl) return;
-      if (layerEl.dataset.populatedFor === `${lines.length}` && layerEl.childElementCount === lines.length) {
-        // Just rescale font sizes smoothly on zoom without rebuilding spans!
-        const spans = layerEl.children;
-        for (let i = 0; i < lines.length && i < spans.length; i += 1) {
-          spans[i].style.fontSize = `${Math.max(5, lines[i].h * boxH)}px`;
+      // A higher-resolution render may reposition fixed annotations.
+      // Keep the text nodes (and the active selection) when only boxes move.
+      const old = displayedLines.get(layerEl);
+      const reuse = old?.page === page && layerEl.childElementCount === lines.length &&
+        (old.lines === lines || (old.lines.length === lines.length &&
+          lines.every((line, i) => line.text === old.lines[i].text)));
+      const frag = reuse ? null : document.createDocumentFragment();
+      const spans = layerEl.children;
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const sp = reuse ? spans[i] : document.createElement("span");
+        if (!reuse) {
+          sp.textContent = line.text;
+          frag.appendChild(sp);
         }
-        return;
-      }
-      const frag = document.createDocumentFragment();
-      for (const line of lines) {
-        const sp = document.createElement("span");
-        sp.textContent = line.text;
-        sp.style.left = `${(line.x * 100).toFixed(3)}%`;
-        sp.style.top = `${(line.y * 100).toFixed(3)}%`;
-        sp.style.width = `${(line.w * 100).toFixed(3)}%`;
-        sp.style.height = `${(line.h * 100).toFixed(3)}%`;
+        if (!reuse || old.lines !== lines) {
+          sp.style.left = `${(line.x * 100).toFixed(3)}%`;
+          sp.style.top = `${(line.y * 100).toFixed(3)}%`;
+          sp.style.width = `${(line.w * 100).toFixed(3)}%`;
+          sp.style.height = `${(line.h * 100).toFixed(3)}%`;
+        }
         sp.style.fontSize = `${Math.max(5, line.h * boxH)}px`;
-        frag.appendChild(sp);
       }
-      layerEl.innerHTML = "";
-      layerEl.appendChild(frag);
-      layerEl.dataset.populatedFor = `${lines.length}`;
+      if (!reuse) layerEl.replaceChildren(frag);
+      displayedLines.set(layerEl, { page, lines });
     }
 
     function hydrateVisibleTextLayers() {
       if (!textSelectMode || pageCount === 0) return;
       const myDoc = docGen;
+      const load = (page, canvas, layer, container, current) => {
+        const edge = Math.max(canvas.width, canvas.height);
+        if (!edge) return;
+        void fetchPageTextLines(page, edge).then((lines) => {
+          if (myDoc !== docGen || !textSelectMode || !current()) return;
+          if (edge !== Math.max(canvas.width, canvas.height)) return;
+          const boxH = parseFloat(container.style.height) || canvas.height;
+          populateTextLayer(layer, lines, page, boxH);
+        });
+      };
       if (mode === "page") {
-        const sp = getSpreadForPage(currentPage);
-        const wL = parseFloat(pageSlotLeft.style.width) || 400;
-        const hL = parseFloat(pageSlotLeft.style.height) || 560;
-        if (sp[0] !== undefined) {
-          const pL = sp[0];
-          void fetchPageTextLines(pL).then((lines) => {
-            if (myDoc !== docGen || mode !== "page" || getSpreadForPage(currentPage)[0] !== pL) return;
-            populateTextLayer(pageTextLayer, lines, wL, hL);
-          });
+        const [left, right] = getSpreadForPage(currentPage);
+        if (left !== undefined && pagePaintState.page === left) {
+          load(left, pageCanvas, pageTextLayer, pageSlotLeft,
+            () => mode === "page" && getSpreadForPage(currentPage)[0] === left);
         }
-        if (sp.length === 2) {
-          const pR = sp[1];
-          const wR = parseFloat(pageSlotRight.style.width) || wL;
-          const hR = parseFloat(pageSlotRight.style.height) || hL;
-          void fetchPageTextLines(pR).then((lines) => {
-            if (myDoc !== docGen || mode !== "page" || getSpreadForPage(currentPage)[1] !== pR) return;
-            populateTextLayer(pageTextLayerRight, lines, wR, hR);
-          });
+        if (right !== undefined && pagePaintStateRight.page === right) {
+          load(right, pageCanvasRight, pageTextLayerRight, pageSlotRight,
+            () => mode === "page" && getSpreadForPage(currentPage)[1] === right);
         }
         return;
       }
       for (const idx of visibleStripPages) {
         const leaf = stripLeaves.get(idx);
-        if (!leaf || !leaf.textLayer) continue;
-        const boxW = parseFloat(leaf.leafEl.style.width) || 200;
-        const boxH = parseFloat(leaf.leafEl.style.height) || 280;
-        void fetchPageTextLines(idx).then((lines) => {
-          if (myDoc !== docGen) return;
-          const cur = stripLeaves.get(idx);
-          if (!cur?.textLayer) return;
-          populateTextLayer(cur.textLayer, lines, boxW, boxH);
-        });
+        if (!leaf?.textLayer || !leaf.drawnEdge) continue;
+        load(idx, leaf.canvas, leaf.textLayer, leaf.leafEl,
+          () => mode !== "page" && stripLeaves.get(idx) === leaf && visibleStripPages.has(idx));
       }
     }
 
@@ -7021,8 +7029,8 @@
         failedRenderBucket.clear();
         pageTextLayer.innerHTML = "";
         pageTextLayerRight.innerHTML = "";
-        delete pageTextLayer.dataset.populatedFor;
-        delete pageTextLayerRight.dataset.populatedFor;
+        displayedLines.delete(pageTextLayer);
+        displayedLines.delete(pageTextLayerRight);
         pagePaintState.page = -1;
         pagePaintState.drawnEdge = 0;
         pagePaintState.paintedEntry = null;
@@ -7511,8 +7519,8 @@
         failedRenderBucket.clear();
         pageTextLayer.innerHTML = "";
         pageTextLayerRight.innerHTML = "";
-        delete pageTextLayer.dataset.populatedFor;
-        delete pageTextLayerRight.dataset.populatedFor;
+        displayedLines.delete(pageTextLayer);
+        displayedLines.delete(pageTextLayerRight);
         pagePaintState.page = -1;
         pagePaintState.drawnEdge = 0;
         pagePaintState.paintedEntry = null;

@@ -4,8 +4,7 @@
 //! programs evaluated once per pixel in Function-Based shadings. Complex
 //! shadings often unroll loops into hundreds of thousands of operators.
 //!
-//! This module provides a 100% general-purpose compiler + VM for any Type 4
-//! function:
+//! The compiler uses four stages to reduce work across repeated evaluations.
 //! 1. **Flat jump bytecode**: `{ ... } if` and `{ ... } { ... } ifelse` compile
 //!    to direct relative PC jumps so false branches are skipped in O(1).
 //! 2. **Exact loop rerolling**: consecutive identical instruction blocks
@@ -16,13 +15,15 @@
 //!    a packed constant table.
 //! 4. **Register lowering**: the stack is resolved at compile time and the
 //!    function runs over up to 64 pixels per instruction (`eval_batch`), in
-//!    safe loops LLVM auto-vectorizes. See [`regvm`]. A program that cannot be
+//!    safe loops LLVM auto-vectorizes. A program that cannot be
 //!    lowered runs on the stack VM, one pixel at a time (`eval_one`).
 //!
 //! Folding only works on repetitions spelled alike, so equivalent idioms are
-//! first rewritten to one form ([`canonicalize`]).
+//! first rewritten to one form by `canonicalize`.
 
 use crate::error::{ReaderError, Result};
+
+const STACK_LIMIT: usize = 128;
 
 /// Flat PostScript Type 4 bytecode instruction.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +108,9 @@ pub struct CompiledPsFn {
     pub param_tables: Vec<Vec<f64>>,
     /// The same function for the register VM, when it can be lowered.
     program: Option<regvm::Program>,
+    /// A boolean may survive a branch or a stack operation and later meet
+    /// `not`, `eq`, or `ne`. Only these programs need runtime object types.
+    track_types: bool,
     pub domain: Vec<f64>,
     pub range: Vec<f64>,
     /// Whether to evaluate this function in batches. True when the program had
@@ -184,12 +188,17 @@ enum Expr {
 
 fn parse_block(tokens: &[Token<'_>], pos: &mut usize, depth: usize) -> Result<Vec<Expr>> {
     if depth > 256 {
-        return Err(ReaderError::Pdf("PS Type 4 block nesting exceeds limit".into()));
+        return Err(ReaderError::Pdf(
+            "PS Type 4 block nesting exceeds limit".into(),
+        ));
     }
     let mut out = Vec::new();
     while *pos < tokens.len() {
         match &tokens[*pos] {
             Token::RBrace => {
+                if out.iter().any(|e| matches!(e, Expr::Block(_))) {
+                    return Err(ReaderError::Pdf("PS block without if or ifelse".into()));
+                }
                 *pos += 1;
                 return Ok(out);
             }
@@ -221,14 +230,19 @@ fn parse_block(tokens: &[Token<'_>], pos: &mut usize, depth: usize) -> Result<Ve
                         };
                         out.push(Expr::IfElse(then_b, else_b));
                     }
-                    "true" => out.push(Expr::Op(Op::Push(1.0))),
-                    "false" => out.push(Expr::Op(Op::Push(0.0))),
+                    "true" | "false" => {
+                        // Produce a boolean, just like a comparison in the input.
+                        // The register VM constant-folds both instructions.
+                        out.push(Expr::Op(Op::Push(0.0)));
+                        out.push(Expr::Op(Op::Dup));
+                        out.push(Expr::Op(if *name == "true" { Op::Eq } else { Op::Ne }));
+                    }
                     op_name => out.push(Expr::Op(parse_op(op_name)?)),
                 }
             }
         }
     }
-    Ok(out)
+    Err(ReaderError::Pdf("unclosed PS Type 4 block".into()))
 }
 
 fn parse_op(name: &str) -> Result<Op> {
@@ -615,12 +629,11 @@ fn detect_guard_exit(code: &[Op], start: usize, len: usize) -> bool {
                 let Op::Push(n_val) = code[start + k - 1] else {
                     return false;
                 };
-                let n = n_val as isize;
-                if n < 0 {
+                if !(0.0..=STACK_LIMIT as f64).contains(&n_val) || n_val.fract() != 0.0 {
                     return false;
                 }
                 // Consumes N (-1), pushes N copies (+N).
-                depth += n - 1;
+                depth += n_val as isize - 1;
             }
             // Unary ops: read top (must be >= 1, i.e., newly pushed value).
             Op::Abs
@@ -718,6 +731,10 @@ fn detect_pure_counters(code: &[Op], start: usize, len: usize) -> u16 {
             return 0;
         }
         while pc < end {
+            // Do not let symbolic copies grow beyond the operand stack.
+            if stack.len() > STACK_LIMIT {
+                return 0;
+            }
             match code[pc] {
                 Op::Push(v) => {
                     let int_v = if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e6 {
@@ -768,7 +785,8 @@ fn detect_pure_counters(code: &[Op], start: usize, len: usize) -> u16 {
                     let Some(SymVal::Const(Some(n))) = stack.pop() else {
                         return 0;
                     };
-                    if n < 0 || (n as usize) > stack.len() {
+                    if n < 0 || (n as usize) > stack.len() || stack.len() + n as usize > STACK_LIMIT
+                    {
                         return 0;
                     }
                     let count = n as usize;
@@ -1167,28 +1185,53 @@ fn find_param_repeat(
     None
 }
 
+/// Comparisons consumed immediately by `if` / `ifelse` cannot put a boolean
+/// on the numerical stack. If one escapes, only a later type-sensitive
+/// operator can distinguish it from 0 or 1. Check before folding repetitions.
+fn needs_types(code: &[Op]) -> bool {
+    let mut escaped = false;
+    for (i, op) in code.iter().enumerate() {
+        if escaped && matches!(op, Op::Eq | Op::Ne | Op::Not) {
+            return true;
+        }
+        if matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge)
+            && !matches!(code.get(i + 1), Some(Op::JumpIfFalse(_)))
+        {
+            escaped = true;
+        }
+    }
+    false
+}
+
+/// A false, stack-preserving guard skips remaining repetitions. An
+/// operand error instead returns None through every enclosing loop.
+enum Iteration {
+    Complete,
+    GuardExit,
+}
+
 impl CompiledPsFn {
     /// Compile a PDF Type 4 PostScript calculator stream.
     pub fn compile(stream: &[u8], domain: Vec<f64>, range: Vec<f64>) -> Result<Self> {
-        // `clamp` panics on bounds that are the wrong way round.
-        let backwards =
-            |b: &[f64]| b.len() == 2 && (b[0] > b[1] || b.iter().any(|v| v.is_nan()));
-        if domain.chunks(2).chain(range.chunks(2)).any(backwards) {
-            return Err(ReaderError::Pdf(
-                "PS Type 4 function with an empty domain or range".into(),
-            ));
+        let invalid = |b: &[f64]| b.len() != 2 || b[0] > b[1] || b.iter().any(|v| !v.is_finite());
+        if domain.chunks(2).chain(range.chunks(2)).any(invalid) {
+            return Err(ReaderError::Pdf("invalid PS Type 4 domain or range".into()));
         }
         let tokens = tokenize_ps(stream)?;
-        // Strip outer `{ ... }` wrapper if present (ISO 32000-1 requires one).
-        let mut pos = 0usize;
-        if matches!(tokens.first(), Some(Token::LBrace)) {
-            pos = 1;
+        if !matches!(tokens.first(), Some(Token::LBrace)) {
+            return Err(ReaderError::Pdf("missing PS Type 4 opening brace".into()));
         }
+        let mut pos = 1;
         let ast = parse_block(&tokens, &mut pos, 0)?;
+        if pos != tokens.len() {
+            return Err(ReaderError::Pdf("trailing PS Type 4 tokens".into()));
+        }
         let mut raw_code = Vec::with_capacity(tokens.len());
         emit_exprs(&ast, &mut raw_code);
 
-        let (code, param_tables) = compress_loops(canonicalize(raw_code));
+        let code = canonicalize(raw_code);
+        let track_types = needs_types(&code);
+        let (code, param_tables) = compress_loops(code);
         // Batches are of pixels, so of two inputs.
         let program = (domain.len() <= 4)
             .then(|| regvm::lower(&code, &param_tables, &domain))
@@ -1198,6 +1241,7 @@ impl CompiledPsFn {
             code,
             param_tables,
             is_branchless: program.is_some(),
+            track_types,
             program,
             domain,
             range,
@@ -1207,7 +1251,7 @@ impl CompiledPsFn {
     /// Evaluate the function on a single input tuple, writing clamped outputs.
     #[inline]
     pub fn eval_one(&self, inputs: &[f64], out: &mut [f64]) {
-        let mut stack = [0.0f64; 128];
+        let mut stack = [0.0f64; STACK_LIMIT];
         let mut sp = 0usize;
 
         for (i, &v) in inputs.iter().enumerate() {
@@ -1220,7 +1264,14 @@ impl CompiledPsFn {
             sp += 1;
         }
 
-        self.exec_slice(0, self.code.len(), &[], &mut stack, &mut sp);
+        // On malformed programs, return the last valid stack prefix and
+        // apply the same output clamping as for an incomplete function.
+        let mut boolean = [false; STACK_LIMIT];
+        let _ = if self.track_types {
+            self.exec::<true, false>(0, self.code.len(), &[], &mut stack, &mut sp, &mut boolean)
+        } else {
+            self.exec::<false, false>(0, self.code.len(), &[], &mut stack, &mut sp, &mut boolean)
+        };
 
         let n_out = out.len();
         let base = sp.saturating_sub(n_out);
@@ -1292,38 +1343,51 @@ impl CompiledPsFn {
         }
     }
 
+    // The numeric VM elides the tag stack. With types, keep the tags alive
+    // across loop iterations and skip numeric-only cycle detection.
     #[inline(always)]
-    fn exec_slice(
+    fn exec<const TYPED: bool, const GUARDED: bool>(
         &self,
         start: usize,
         end: usize,
         params: &[f64],
-        stack: &mut [f64; 128],
+        stack: &mut [f64; STACK_LIMIT],
         sp: &mut usize,
-    ) {
+        boolean: &mut [bool; STACK_LIMIT],
+    ) -> Option<Iteration> {
+        let mut in_guard = GUARDED;
         let code = &self.code;
         let mut pc = start;
         while pc < end {
             match code[pc] {
                 Op::Push(v) => {
                     if *sp >= stack.len() {
-                        return;
+                        return None;
                     }
                     stack[*sp] = v;
+                    if TYPED {
+                        boolean[*sp] = false;
+                    }
                     *sp += 1;
                     pc += 1;
                 }
                 Op::PushParam(idx) => {
                     if *sp >= stack.len() || (idx as usize) >= params.len() {
-                        return;
+                        return None;
                     }
                     stack[*sp] = params[idx as usize];
+                    if TYPED {
+                        boolean[*sp] = false;
+                    }
                     *sp += 1;
                     pc += 1;
                 }
                 Op::Dup => {
                     if *sp == 0 || *sp >= stack.len() {
-                        return;
+                        return None;
+                    }
+                    if TYPED {
+                        boolean[*sp] = boolean[*sp - 1];
                     }
                     let v = stack[*sp - 1];
                     stack[*sp] = v;
@@ -1332,30 +1396,36 @@ impl CompiledPsFn {
                 }
                 Op::Pop => {
                     if *sp == 0 {
-                        return;
+                        return None;
                     }
                     *sp -= 1;
                     pc += 1;
                 }
                 Op::Exch => {
                     if *sp < 2 {
-                        return;
+                        return None;
                     }
                     stack.swap(*sp - 1, *sp - 2);
+                    if TYPED {
+                        boolean.swap(*sp - 1, *sp - 2);
+                    }
                     pc += 1;
                 }
                 Op::Index => {
                     if *sp == 0 {
-                        return;
+                        return None;
                     }
                     *sp -= 1;
                     let nf = stack[*sp];
                     if !nf.is_finite() || nf < 0.0 {
-                        return;
+                        return None;
                     }
                     let n = nf as usize;
                     if n >= *sp {
-                        return;
+                        return None;
+                    }
+                    if TYPED {
+                        boolean[*sp] = boolean[*sp - 1 - n];
                     }
                     let v = stack[*sp - 1 - n];
                     stack[*sp] = v;
@@ -1364,37 +1434,40 @@ impl CompiledPsFn {
                 }
                 Op::Copy => {
                     if *sp == 0 {
-                        return;
+                        return None;
                     }
                     *sp -= 1;
                     let nf = stack[*sp];
                     if !nf.is_finite() || nf < 0.0 {
-                        return;
+                        return None;
                     }
                     let n = nf as usize;
                     if n > *sp || *sp + n > stack.len() {
-                        return;
+                        return None;
                     }
                     let base = *sp - n;
                     for k in 0..n {
                         stack[*sp + k] = stack[base + k];
+                        if TYPED {
+                            boolean[*sp + k] = boolean[base + k];
+                        }
                     }
                     *sp += n;
                     pc += 1;
                 }
                 Op::Roll => {
                     if *sp < 2 {
-                        return;
+                        return None;
                     }
                     *sp -= 2;
                     let nf = stack[*sp];
                     let jf = stack[*sp + 1];
                     if !nf.is_finite() || !jf.is_finite() || nf < 0.0 {
-                        return;
+                        return None;
                     }
                     let n = nf as usize;
                     if n > *sp {
-                        return;
+                        return None;
                     }
                     let j = jf as isize;
                     if n > 1 {
@@ -1402,223 +1475,34 @@ impl CompiledPsFn {
                         let shift = j.rem_euclid(n as isize) as usize;
                         if shift > 0 {
                             stack[base..*sp].rotate_right(shift);
+                            if TYPED {
+                                boolean[base..*sp].rotate_right(shift);
+                            }
                         }
                     }
                     pc += 1;
                 }
-                Op::Add => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] += stack[*sp];
-                    pc += 1;
-                }
-                Op::Sub => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] -= stack[*sp];
-                    pc += 1;
-                }
-                Op::Mul => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] *= stack[*sp];
-                    pc += 1;
-                }
-                Op::Div => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] /= stack[*sp];
-                    pc += 1;
-                }
-                Op::Idiv => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = regvm::bin(regvm::BinOp::Idiv, stack[*sp - 1], stack[*sp]);
-                    pc += 1;
-                }
-                Op::Mod => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = regvm::bin(regvm::BinOp::Mod, stack[*sp - 1], stack[*sp]);
-                    pc += 1;
-                }
-                Op::Abs => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = stack[*sp - 1].abs();
-                    pc += 1;
-                }
-                Op::Neg => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = -stack[*sp - 1];
-                    pc += 1;
-                }
-                Op::Sqrt => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = stack[*sp - 1].sqrt();
-                    pc += 1;
-                }
-                Op::Sin => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = regvm::un(regvm::UnOp::Sin, stack[*sp - 1]);
-                    pc += 1;
-                }
-                Op::Cos => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = regvm::un(regvm::UnOp::Cos, stack[*sp - 1]);
-                    pc += 1;
-                }
-                Op::Atan => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    let den = stack[*sp];
-                    let num = stack[*sp - 1];
-                    let deg = num.atan2(den).to_degrees();
-                    stack[*sp - 1] = if deg < 0.0 { deg + 360.0 } else { deg };
-                    pc += 1;
-                }
-                Op::Exp => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = stack[*sp - 1].powf(stack[*sp]);
-                    pc += 1;
-                }
-                Op::Ln => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = stack[*sp - 1].ln();
-                    pc += 1;
-                }
-                Op::Log => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = stack[*sp - 1].log10();
-                    pc += 1;
-                }
-                Op::Floor => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = stack[*sp - 1].floor();
-                    pc += 1;
-                }
-                Op::Ceiling => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = stack[*sp - 1].ceil();
-                    pc += 1;
-                }
-                Op::Round => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = (stack[*sp - 1] + 0.5).floor();
-                    pc += 1;
-                }
-                Op::Truncate | Op::Cvi => {
-                    if *sp == 0 { return; }
-                    stack[*sp - 1] = stack[*sp - 1].trunc();
-                    pc += 1;
-                }
                 Op::Cvr => {
-                    pc += 1;
-                }
-                Op::Eq => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = if stack[*sp - 1] == stack[*sp] {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    pc += 1;
-                }
-                Op::Ne => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = if stack[*sp - 1] != stack[*sp] {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    pc += 1;
-                }
-                Op::Lt => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = if stack[*sp - 1] < stack[*sp] {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    pc += 1;
-                }
-                Op::Le => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = if stack[*sp - 1] <= stack[*sp] {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    pc += 1;
-                }
-                Op::Gt => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = if stack[*sp - 1] > stack[*sp] {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    pc += 1;
-                }
-                Op::Ge => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = if stack[*sp - 1] >= stack[*sp] {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    pc += 1;
-                }
-                Op::And => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = ((stack[*sp - 1] as i64) & (stack[*sp] as i64)) as f64;
-                    pc += 1;
-                }
-                Op::Or => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = ((stack[*sp - 1] as i64) | (stack[*sp] as i64)) as f64;
-                    pc += 1;
-                }
-                Op::Xor => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = ((stack[*sp - 1] as i64) ^ (stack[*sp] as i64)) as f64;
-                    pc += 1;
-                }
-                Op::Not => {
-                    if *sp == 0 { return; }
-                    let v = stack[*sp - 1];
-                    stack[*sp - 1] = if v == 0.0 {
-                        1.0
-                    } else if v == 1.0 {
-                        0.0
-                    } else {
-                        (!(v as i64)) as f64
-                    };
-                    pc += 1;
-                }
-                Op::Bitshift => {
-                    if *sp < 2 { return; }
-                    *sp -= 1;
-                    stack[*sp - 1] = regvm::bin(regvm::BinOp::Bitshift, stack[*sp - 1], stack[*sp]);
+                    // The VM already represents numeric values as f64.
+                    if *sp == 0 {
+                        return None;
+                    }
                     pc += 1;
                 }
                 Op::JumpIfFalse(target) => {
-                    if *sp == 0 { return; }
+                    if *sp == 0 {
+                        return None;
+                    }
                     *sp -= 1;
                     if stack[*sp] == 0.0 {
+                        if in_guard && target == end {
+                            return Some(Iteration::GuardExit);
+                        }
                         pc = target;
                     } else {
                         pc += 1;
                     }
+                    in_guard = false;
                 }
                 Op::Jump(target) => {
                     pc = target;
@@ -1631,7 +1515,7 @@ impl CompiledPsFn {
                 } => {
                     let body_start = pc + 1;
                     let body_end = body_start + body_len;
-                    if count >= 32 && *sp > 0 && *sp <= 16 {
+                    if !TYPED && count >= 32 && *sp > 0 && *sp <= 16 {
                         self.exec_repeat_brent(
                             body_start,
                             body_end,
@@ -1641,16 +1525,20 @@ impl CompiledPsFn {
                             params,
                             stack,
                             sp,
-                        );
-                    } else if guard_exit {
+                        )?;
+                    } else if !TYPED && guard_exit {
                         for _ in 0..count {
-                            if !self.exec_guarded_iter(body_start, body_end, stack, sp) {
+                            if let Iteration::GuardExit = self.exec::<false, true>(
+                                body_start, body_end, params, stack, sp, boolean,
+                            )? {
                                 break;
                             }
                         }
                     } else {
                         for _ in 0..count {
-                            self.exec_slice(body_start, body_end, params, stack, sp);
+                            self.exec::<TYPED, false>(
+                                body_start, body_end, params, stack, sp, boolean,
+                            )?;
                         }
                     }
                     pc = body_end;
@@ -1668,12 +1556,48 @@ impl CompiledPsFn {
                     let table = &self.param_tables[table_id];
                     for iter in 0..count as usize {
                         let slice = &table[iter * stride..(iter + 1) * stride];
-                        self.exec_slice(body_start, body_end, slice, stack, sp);
+                        self.exec::<TYPED, false>(body_start, body_end, slice, stack, sp, boolean)?;
                     }
                     pc = body_end;
                 }
+                ref op => {
+                    use regvm::{BinOp, UnOp};
+                    if let Some(op) = regvm::un_op(op) {
+                        if *sp == 0 {
+                            return None;
+                        }
+                        let i = *sp - 1;
+                        if TYPED && boolean[i] && op == UnOp::Not {
+                            stack[i] = f64::from(stack[i] == 0.0);
+                        } else {
+                            stack[i] = regvm::un(op, stack[i]);
+                            if TYPED {
+                                boolean[i] = false;
+                            }
+                        }
+                    } else if let Some(op) = regvm::bin_op(op) {
+                        if *sp < 2 {
+                            return None;
+                        }
+                        *sp -= 1;
+                        let i = *sp - 1;
+                        let different_types = TYPED && boolean[i] != boolean[*sp];
+                        stack[i] = if different_types && matches!(op, BinOp::Eq | BinOp::Ne) {
+                            f64::from(op == BinOp::Ne)
+                        } else {
+                            regvm::bin(op, stack[i], stack[*sp])
+                        };
+                        if TYPED && !op.preserves_type() {
+                            boolean[i] = op.is_comparison();
+                        }
+                    } else {
+                        unreachable!("unhandled calculator operator");
+                    }
+                    pc += 1;
+                }
             }
         }
+        Some(Iteration::Complete)
     }
 
     /// Execute a `Repeat` loop with exact bit-level Brent cycle detection and
@@ -1690,21 +1614,18 @@ impl CompiledPsFn {
         guard_exit: bool,
         counter_mask: u16,
         params: &[f64],
-        stack: &mut [f64; 128],
+        stack: &mut [f64; STACK_LIMIT],
         sp: &mut usize,
-    ) {
+    ) -> Option<()> {
         const EXACT_INT_LIMIT: f64 = 4_503_599_627_370_496.0; // 2^52
         let entry_sp = *sp;
 
         // Convert relative-from-top `counter_mask` into absolute stack indices `0..entry_sp`.
         let mut is_counter = [false; 16];
         let mut has_counter = false;
-        for s in 0..entry_sp {
-            let rel = entry_sp - 1 - s;
-            if rel < 16 && (counter_mask & (1u16 << rel)) != 0 {
-                is_counter[s] = true;
-                has_counter = true;
-            }
+        for (rel, flag) in is_counter[..entry_sp].iter_mut().rev().enumerate() {
+            *flag = counter_mask & (1u16 << rel) != 0;
+            has_counter |= *flag;
         }
 
         let mut tortoise_bits = [0u64; 16];
@@ -1718,13 +1639,30 @@ impl CompiledPsFn {
         let mut lam: u32 = 0;
         let mut i: u32 = 0;
 
-        while i < count {
+        let step = |stack: &mut [f64; STACK_LIMIT], sp: &mut usize| {
             if guard_exit {
-                if !self.exec_guarded_iter(body_start, body_end, stack, sp) {
-                    return;
-                }
+                self.exec::<false, true>(
+                    body_start,
+                    body_end,
+                    params,
+                    stack,
+                    sp,
+                    &mut [false; STACK_LIMIT],
+                )
             } else {
-                self.exec_slice(body_start, body_end, params, stack, sp);
+                self.exec::<false, false>(
+                    body_start,
+                    body_end,
+                    params,
+                    stack,
+                    sp,
+                    &mut [false; STACK_LIMIT],
+                )
+            }
+        };
+        while i < count {
+            if let Iteration::GuardExit = step(stack, sp)? {
+                return Some(());
             }
             i += 1;
             lam += 1;
@@ -1781,16 +1719,12 @@ impl CompiledPsFn {
                             i += skips * lam;
                             // Run the tiny `< lam` tail directly without further snapshots.
                             while i < count {
-                                if guard_exit {
-                                    if !self.exec_guarded_iter(body_start, body_end, stack, sp) {
-                                        return;
-                                    }
-                                } else {
-                                    self.exec_slice(body_start, body_end, params, stack, sp);
+                                if let Iteration::GuardExit = step(stack, sp)? {
+                                    return Some(());
                                 }
                                 i += 1;
                             }
-                            return;
+                            return Some(());
                         }
                     }
                 }
@@ -1805,165 +1739,8 @@ impl CompiledPsFn {
                 lam = 0;
             }
         }
+        Some(())
     }
-
-    /// Execute one iteration of a guard-exit `Repeat` block without recursive
-    /// dispatch overhead. Returns `false` if the top-level guard jumped
-    /// directly to `body_end`.
-    #[inline(always)]
-    fn exec_guarded_iter(
-        &self,
-        body_start: usize,
-        body_end: usize,
-        stack: &mut [f64; 128],
-        sp: &mut usize,
-    ) -> bool {
-        let code = &self.code;
-        let mut pc = body_start;
-        let mut s = *sp;
-        let mut passed_guard = false;
-        while pc < body_end {
-            match code[pc] {
-                Op::Push(v) => {
-                    if s >= stack.len() { *sp = s; return false; }
-                    stack[s] = v;
-                    s += 1;
-                    pc += 1;
-                }
-                Op::Dup => {
-                    if s == 0 || s >= stack.len() { *sp = s; return false; }
-                    stack[s] = stack[s - 1];
-                    s += 1;
-                    pc += 1;
-                }
-                Op::Pop => {
-                    if s == 0 { *sp = s; return false; }
-                    s -= 1;
-                    pc += 1;
-                }
-                Op::Exch => {
-                    if s < 2 { *sp = s; return false; }
-                    stack.swap(s - 1, s - 2);
-                    pc += 1;
-                }
-                Op::Index => {
-                    if s == 0 { *sp = s; return false; }
-                    s -= 1;
-                    let nf = stack[s];
-                    if !nf.is_finite() || nf < 0.0 || (nf as usize) >= s { *sp = s; return false; }
-                    let n = nf as usize;
-                    stack[s] = stack[s - 1 - n];
-                    s += 1;
-                    pc += 1;
-                }
-                Op::Copy => {
-                    if s == 0 { *sp = s; return false; }
-                    s -= 1;
-                    let nf = stack[s];
-                    if !nf.is_finite() || nf < 0.0 { *sp = s; return false; }
-                    let n = nf as usize;
-                    if n > s || s + n > stack.len() { *sp = s; return false; }
-                    let base = s - n;
-                    for k in 0..n {
-                        stack[s + k] = stack[base + k];
-                    }
-                    s += n;
-                    pc += 1;
-                }
-                Op::Roll => {
-                    if s < 2 { *sp = s; return false; }
-                    s -= 2;
-                    let nf = stack[s];
-                    let jf = stack[s + 1];
-                    if !nf.is_finite() || !jf.is_finite() || nf < 0.0 { *sp = s; return false; }
-                    let n = nf as usize;
-                    if n > s { *sp = s; return false; }
-                    let j = jf as isize;
-                    if n > 1 {
-                        let base = s - n;
-                        let shift = j.rem_euclid(n as isize) as usize;
-                        if shift > 0 {
-                            stack[base..s].rotate_right(shift);
-                        }
-                    }
-                    pc += 1;
-                }
-                Op::Add => {
-                    s -= 1;
-                    stack[s - 1] += stack[s];
-                    pc += 1;
-                }
-                Op::Sub => {
-                    s -= 1;
-                    stack[s - 1] -= stack[s];
-                    pc += 1;
-                }
-                Op::Mul => {
-                    s -= 1;
-                    stack[s - 1] *= stack[s];
-                    pc += 1;
-                }
-                Op::Div => {
-                    s -= 1;
-                    stack[s - 1] /= stack[s];
-                    pc += 1;
-                }
-                Op::Sin => {
-                    stack[s - 1] = regvm::un(regvm::UnOp::Sin, stack[s - 1]);
-                    pc += 1;
-                }
-                Op::Cos => {
-                    stack[s - 1] = regvm::un(regvm::UnOp::Cos, stack[s - 1]);
-                    pc += 1;
-                }
-                Op::Lt => {
-                    s -= 1;
-                    stack[s - 1] = if stack[s - 1] < stack[s] { 1.0 } else { 0.0 };
-                    pc += 1;
-                }
-                Op::Gt => {
-                    s -= 1;
-                    stack[s - 1] = if stack[s - 1] > stack[s] { 1.0 } else { 0.0 };
-                    pc += 1;
-                }
-                Op::Le => {
-                    s -= 1;
-                    stack[s - 1] = if stack[s - 1] <= stack[s] { 1.0 } else { 0.0 };
-                    pc += 1;
-                }
-                Op::Ge => {
-                    s -= 1;
-                    stack[s - 1] = if stack[s - 1] >= stack[s] { 1.0 } else { 0.0 };
-                    pc += 1;
-                }
-                Op::JumpIfFalse(target) => {
-                    s -= 1;
-                    if stack[s] == 0.0 {
-                        if !passed_guard && target == body_end {
-                            *sp = s;
-                            return false;
-                        }
-                        pc = target;
-                    } else {
-                        passed_guard = true;
-                        pc += 1;
-                    }
-                }
-                Op::Jump(target) => {
-                    pc = target;
-                }
-                _ => {
-                    *sp = s;
-                    self.exec_slice(pc, pc + 1, &[], stack, sp);
-                    s = *sp;
-                    pc += 1;
-                }
-            }
-        }
-        *sp = s;
-        true
-    }
-
 }
 
 /// Register VM: one instruction, up to 64 pixels.
@@ -2062,6 +1839,19 @@ mod regvm {
         Bitshift,
     }
 
+    impl BinOp {
+        pub(super) fn is_comparison(self) -> bool {
+            matches!(
+                self,
+                Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
+            )
+        }
+
+        pub(super) fn preserves_type(self) -> bool {
+            matches!(self, Self::And | Self::Or | Self::Xor)
+        }
+    }
+
     #[inline(always)]
     fn truth(b: bool) -> f64 {
         if b {
@@ -2133,15 +1923,7 @@ mod regvm {
             UnOp::Ceiling => a.ceil(),
             UnOp::Round => (a + 0.5).floor(),
             UnOp::Truncate => a.trunc(),
-            UnOp::Not => {
-                if a == 0.0 {
-                    1.0
-                } else if a == 1.0 {
-                    0.0
-                } else {
-                    (!(a as i64)) as f64
-                }
-            }
+            UnOp::Not => (!(a as i32)) as f64,
             UnOp::Copy => a,
         }
     }
@@ -2176,9 +1958,9 @@ mod regvm {
             BinOp::Bitshift => {
                 let (val, shift) = (a as i32, b as i32);
                 let res = if shift >= 0 {
-                    val.wrapping_shl(shift as u32)
+                    val.checked_shl(shift as u32).unwrap_or(0)
                 } else {
-                    (val as u32).wrapping_shr(shift.wrapping_neg() as u32) as i32
+                    (val as u32).checked_shr(shift.unsigned_abs()).unwrap_or(0) as i32
                 };
                 res as f64
             }
@@ -2193,6 +1975,24 @@ mod regvm {
     enum Val {
         K(f64),
         N(u32),
+    }
+
+    /// A calculator object during lowering. The tag normally folds to a
+    /// constant, but two branches can produce different types at the same
+    /// depth. Give that case a select rather than guessing from the value.
+    #[derive(Clone, Copy)]
+    struct Slot {
+        value: Val,
+        boolean: Val,
+    }
+
+    impl Slot {
+        fn number(value: Val) -> Self {
+            Self {
+                value,
+                boolean: Val::K(0.0),
+            }
+        }
     }
 
     impl Val {
@@ -2291,14 +2091,13 @@ mod regvm {
                 UnOp::Floor | UnOp::Ceiling | UnOp::Round | UnOp::Truncate => {
                     Range::new(un(op, a.lo), un(op, a.hi), true)
                 }
-                UnOp::Not if a.int && a.lo >= 0.0 && a.hi <= 1.0 => Range::BOOL,
                 _ => Range::ANY,
             }
         }
 
         fn of_bin(op: BinOp, a: Range, b: Range, square: bool) -> Range {
             use BinOp::*;
-            if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
+            if op.is_comparison() {
                 return Range::BOOL;
             }
             if op == Mod && b.lo == b.hi {
@@ -2603,6 +2402,9 @@ mod regvm {
         }
 
         fn select(&mut self, c: Val, a: Val, b: Val) -> Val {
+            if let Val::K(k) = c {
+                return if k == 0.0 { b } else { a };
+            }
             if a.same(b) {
                 return a;
             }
@@ -2617,7 +2419,7 @@ mod regvm {
             mut pc: usize,
             end: usize,
             params: &[f64],
-            st: &mut Vec<Val>,
+            st: &mut Vec<Slot>,
         ) -> Option<()> {
             while pc < end {
                 if self.g.nodes.len() > MAX_NODES || st.len() > MAX_DEPTH {
@@ -2626,8 +2428,8 @@ mod regvm {
                 let op = &self.code[pc];
                 pc += 1;
                 match *op {
-                    Op::Push(v) => st.push(Val::K(v)),
-                    Op::PushParam(i) => st.push(Val::K(*params.get(i as usize)?)),
+                    Op::Push(v) => st.push(Slot::number(Val::K(v))),
+                    Op::PushParam(i) => st.push(Slot::number(Val::K(*params.get(i as usize)?))),
                     Op::Dup => st.push(*st.last()?),
                     Op::Pop => {
                         st.pop()?;
@@ -2640,21 +2442,21 @@ mod regvm {
                         st.swap(n - 1, n - 2);
                     }
                     Op::Index => {
-                        let n = stack_count(st.pop()?)?;
+                        let n = stack_count(st.pop()?.value)?;
                         st.push(*st.get(st.len().checked_sub(n + 1)?)?);
                     }
                     Op::Copy => {
-                        let n = stack_count(st.pop()?)?;
+                        let n = stack_count(st.pop()?.value)?;
                         if n > MAX_DEPTH {
                             return None;
                         }
                         st.extend_from_within(st.len().checked_sub(n)?..);
                     }
                     Op::Roll => {
-                        let Val::K(j) = st.pop()? else {
+                        let Val::K(j) = st.pop()?.value else {
                             return None;
                         };
-                        let n = stack_count(st.pop()?)?;
+                        let n = stack_count(st.pop()?.value)?;
                         let base = st.len().checked_sub(n)?;
                         if !j.is_finite() {
                             return None;
@@ -2681,7 +2483,7 @@ mod regvm {
                             Op::Jump(e) if t > pc && e > t && e <= end => (t - 1, e),
                             _ => (t, t),
                         };
-                        match st.pop()? {
+                        match st.pop()?.value {
                             Val::K(0.0) => self.run(t, next, params, st)?,
                             Val::K(_) => self.run(pc, then_end, params, st)?,
                             Val::N(c) => {
@@ -2692,7 +2494,8 @@ mod regvm {
                                     return None;
                                 }
                                 for (a, &b) in st.iter_mut().zip(&other) {
-                                    *a = self.select(Val::N(c), *a, b);
+                                    a.value = self.select(Val::N(c), a.value, b.value);
+                                    a.boolean = self.select(Val::N(c), a.boolean, b.boolean);
                                 }
                             }
                         }
@@ -2738,12 +2541,31 @@ mod regvm {
                     ref op => {
                         if let Some(op) = un_op(op) {
                             let a = st.pop()?;
-                            st.push(self.un(op, a));
+                            let value = self.un(op, a.value);
+                            if op == UnOp::Not {
+                                let logical = self.bin(BinOp::Eq, a.value, Val::K(0.0));
+                                st.push(Slot {
+                                    value: self.select(a.boolean, logical, value),
+                                    ..a
+                                });
+                            } else {
+                                st.push(Slot::number(value));
+                            }
                         } else {
                             let op = bin_op(op)?;
                             let b = st.pop()?;
                             let a = st.pop()?;
-                            st.push(self.bin(op, a, b));
+                            let mut value = self.bin(op, a.value, b.value);
+                            if matches!(op, BinOp::Eq | BinOp::Ne) && !a.boolean.same(b.boolean) {
+                                let same = self.bin(BinOp::Eq, a.boolean, b.boolean);
+                                value = self.select(same, value, Val::K(truth(op == BinOp::Ne)));
+                            }
+                            let boolean = if op.preserves_type() {
+                                a.boolean
+                            } else {
+                                Val::K(truth(op.is_comparison()))
+                            };
+                            st.push(Slot { value, boolean });
                         }
                     }
                 }
@@ -2756,7 +2578,7 @@ mod regvm {
             pc: usize,
             end: usize,
             params: &[f64],
-            st: &mut Vec<Val>,
+            st: &mut Vec<Slot>,
             cond: u32,
             when: bool,
         ) -> Option<()> {
@@ -2784,7 +2606,16 @@ mod regvm {
         /// stay within the range it had on entry; the body is lowered on those
         /// assumptions, whichever fail are dropped, and it is lowered again
         /// until none do. What is left holds by induction.
-        fn repeat(&mut self, start: usize, end: usize, count: u32, st: &mut [Val]) -> Option<()> {
+        fn repeat(
+            &mut self,
+            start: usize,
+            end: usize,
+            count: u32,
+            stack: &mut [Slot],
+        ) -> Option<()> {
+            // Treat a changing object type like any other loop-carried value.
+            // Constant tags never become registers.
+            let mut st: Vec<_> = stack.iter().flat_map(|v| [v.value, v.boolean]).collect();
             let depth = st.len();
             let mut changes = vec![false; depth];
             let mut range: Vec<Range> = st.iter().map(|&v| self.g.range(v)).collect();
@@ -2797,11 +2628,21 @@ mod regvm {
                         _ => b.push(Node::Input, range[s]),
                     })
                     .collect();
-                let mut exit = entry.clone();
-                b.run(start, end, &[], &mut exit)?;
-                if exit.len() != depth {
+                let mut body: Vec<_> = entry
+                    .chunks_exact(2)
+                    .map(|v| Slot {
+                        value: v[0],
+                        boolean: v[1],
+                    })
+                    .collect();
+                b.run(start, end, &[], &mut body)?;
+                if body.len() != stack.len() {
                     return None;
                 }
+                let exit: Vec<_> = body
+                    .into_iter()
+                    .flat_map(|v| [v.value, v.boolean])
+                    .collect();
                 let mut stable = true;
                 for s in 0..depth {
                     if !changes[s] && exit[s].same(entry[s]) {
@@ -2857,6 +2698,12 @@ mod regvm {
             for (k, &s) in slots.iter().enumerate() {
                 st[s] = self.push(Node::LoopOut(id(l), k as u16), range[s]);
             }
+            for (slot, pair) in stack.iter_mut().zip(st.chunks_exact(2)) {
+                *slot = Slot {
+                    value: pair[0],
+                    boolean: pair[1],
+                };
+            }
             Some(())
         }
     }
@@ -2869,7 +2716,8 @@ mod regvm {
         }
     }
 
-    fn un_op(op: &Op) -> Option<UnOp> {
+    #[inline]
+    pub(super) fn un_op(op: &Op) -> Option<UnOp> {
         Some(match op {
             Op::Abs => UnOp::Abs,
             Op::Neg => UnOp::Neg,
@@ -2887,7 +2735,8 @@ mod regvm {
         })
     }
 
-    fn bin_op(op: &Op) -> Option<BinOp> {
+    #[inline]
+    pub(super) fn bin_op(op: &Op) -> Option<BinOp> {
         Some(match op {
             Op::Add => BinOp::Add,
             Op::Sub => BinOp::Sub,
@@ -3523,18 +3372,21 @@ mod regvm {
     /// registers.
     pub(super) fn lower(code: &[Op], tables: &[Vec<f64>], domain: &[f64]) -> Option<Program> {
         let mut b = Builder::new(code, tables, false);
-        let mut st: Vec<Val> = (0..2u16)
+        let mut st: Vec<Slot> = (0..2u16)
             .map(|i| {
                 let bound = |k: usize| domain.get(i as usize * 2 + k).copied();
                 let range = match (bound(0), bound(1)) {
                     (Some(lo), Some(hi)) => Range::new(lo, hi, false),
                     _ => Range::ANY,
                 };
-                b.push(Node::Input, range)
+                Slot::number(b.push(Node::Input, range))
             })
             .collect();
         b.run(0, code.len(), &[], &mut st)?;
-        let outs = st.split_off(st.len().saturating_sub(4));
+        let outs: Vec<_> = st[st.len().saturating_sub(4)..]
+            .iter()
+            .map(|s| s.value)
+            .collect();
         let g = b.g;
 
         let mut e = Emitter::new(&g, &outs);
@@ -4129,6 +3981,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calculator_distinguishes_logical_and_integer_operands() {
+        // ISO 32000-1 §7.10.5 imports the PostScript operators. In particular
+        // the integers 0 and 1 remain integers through cvi and the stack ops.
+        let domain = [0.0, 1.0, 0.0, 1.0];
+        let points = [(0.0, 0.0), (1.0, 0.0)].repeat(37);
+        for (body, expected) in [
+            ("cvi not", [-1.0, -2.0]),
+            ("cvi dup 1 xor and not", [-1.0, -1.0]),
+            ("cvi true eq { 7 } { 8 } ifelse", [8.0, 8.0]),
+            ("cvi false ne { 7 } { 8 } ifelse", [7.0, 7.0]),
+            ("0 eq dup not exch xor { 1 } { 2 } ifelse", [1.0, 1.0]),
+            ("0 eq true and not { 1 } { 2 } ifelse", [2.0, 1.0]),
+            (
+                "0 eq { false } { 0 } ifelse not true eq { 3 } { 4 } ifelse",
+                [3.0, 4.0],
+            ),
+            (
+                "0 eq 2 1 3 -1 roll 3 1 roll pop pop not { 7 } { 9 } ifelse",
+                [9.0, 7.0],
+            ),
+        ] {
+            let f = compiled(&format!("{{ pop {body} }}"), &domain, &[-10.0, 10.0]);
+            for (i, want) in expected.iter().enumerate() {
+                let mut out = [0.0];
+                f.eval_one(&[i as f64, 0.0], &mut out);
+                assert_eq!(out[0], *want, "{body} at {i}");
+            }
+            assert_batches_match(&f, &points, 1, body);
+        }
+    }
+
+    #[test]
+    fn calculator_repetition_can_change_type_without_changing_the_number() {
+        let step = "dup false eq { pop 0 } { pop false } ifelse ";
+        let d = [0., 1., 0., 1.];
+        for (count, expected) in [(64, [9., 7.]), (65, [7., 9.])] {
+            let src = format!(
+                "{{ pop 0 eq {{ 0 }} {{ false }} ifelse {} false eq {{ 7 }} {{ 9 }} ifelse }}",
+                step.repeat(count),
+            );
+            let f = compiled(&src, &d, &[0., 10.]);
+            assert!(f.program.as_ref().is_some_and(|p| p.loops() == 1));
+            for (x, want) in expected.into_iter().enumerate() {
+                let mut out = [0.];
+                f.eval_one(&[x as f64, 0.], &mut out);
+                assert_eq!(out, [want]);
+            }
+            assert_batches_match(&f, &[(0., 0.), (1., 0.)].repeat(36), 1, "type in loop");
+        }
+    }
+
+    #[test]
+    fn calculator_bitshift_drops_bits_shifted_out_of_the_word() {
+        let domain = [-2147483648.0, 2147483647.0, -2147483648.0, 2147483647.0];
+        let f = compiled("{ cvi exch cvi exch bitshift }", &domain, &domain[..2]);
+        let examples = [
+            (7.0, 3.0, 56.0),
+            (142.0, -3.0, 17.0),
+            (-1.0, -1.0, 2147483647.0),
+            (1.0, 31.0, -2147483648.0),
+            (1.0, 32.0, 0.0),
+            (-1.0, -32.0, 0.0),
+            (9.0, -2147483648.0, 0.0),
+        ];
+        for (value, shift, want) in examples {
+            let mut out = [0.0];
+            f.eval_one(&[value, shift], &mut out);
+            assert_eq!(out[0], want, "{value} shifted by {shift}");
+        }
+        assert_batches_match(
+            &f,
+            &examples.map(|(v, n, _)| (v, n)).repeat(12),
+            1,
+            "bitshift",
+        );
+    }
+
+    #[test]
+    fn calculator_rejects_partial_programs_and_incomplete_bounds() {
+        let pair = vec![0.0, 1.0];
+        for src in [
+            "{ dup",
+            "{ 0 lt { neg } if",
+            "{ dup } { pop }",
+            "{ { dup } }",
+            "{ pop } }",
+        ] {
+            assert!(
+                CompiledPsFn::compile(src.as_bytes(), pair.clone(), pair.clone()).is_err(),
+                "{src}"
+            );
+        }
+        for bad in [vec![0.0], vec![0.0, 1.0, 2.0], vec![0.0, f64::INFINITY]] {
+            assert!(CompiledPsFn::compile(b"{ }", bad.clone(), pair.clone()).is_err());
+            assert!(CompiledPsFn::compile(b"{ }", pair.clone(), bad).is_err());
+        }
+        assert!(
+            CompiledPsFn::compile(b"% }\r{ 0 lt { neg } if }% end", pair.clone(), pair).is_ok()
+        );
+    }
+
+    #[test]
     fn stack_overflow_and_underflow_never_panic() {
         // 200 consecutive `dup`s exceed the 128-slot stack: must abort cleanly.
         let mut src = String::from("{ ");
@@ -4142,12 +4096,8 @@ mod tests {
         assert!(out[0].is_finite());
 
         // Stack underflow (`pop pop pop` on 1 input) and out-of-bounds `index`.
-        let f2 = CompiledPsFn::compile(
-            b"{ pop pop pop 99 index }",
-            vec![0.0, 1.0],
-            vec![0.0, 1.0],
-        )
-        .unwrap();
+        let f2 = CompiledPsFn::compile(b"{ pop pop pop 99 index }", vec![0.0, 1.0], vec![0.0, 1.0])
+            .unwrap();
         f2.eval_one(&[0.5], &mut out);
         assert!(out[0].is_finite());
 
@@ -4160,6 +4110,61 @@ mod tests {
             deep.push_str("} ");
         }
         assert!(CompiledPsFn::compile(deep.as_bytes(), vec![0.0, 1.0], vec![0.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn guard_analysis_rejects_impossible_stack_counts() {
+        for n in [f64::MAX, 2147483647., 0.5] {
+            let code = [Op::Dup, Op::Push(n), Op::Copy, Op::JumpIfFalse(4)];
+            assert!(!detect_guard_exit(&code, 0, code.len()));
+        }
+    }
+
+    #[test]
+    fn guarded_loops_stop_at_the_first_missing_operand() {
+        // A guard that preserves the input stack does not guarantee that
+        // its body will preserve it. Exercise both repetition strategies.
+        for count in [12, 47] {
+            for body in [
+                "add",
+                "sub",
+                "mul",
+                "div",
+                "pop pop sin",
+                "pop pop cos",
+                "pop lt",
+                "pop gt",
+                "pop le",
+                "pop ge",
+                "pop pop { 1 } if",
+                "pop pop floor",
+                "pop pop exch",
+                "pop pop dup",
+                "pop pop 2 copy",
+            ] {
+                let block = format!("dup -1 gt {{ {body} }} if ");
+                let src = format!("{{ {} 0.75 }}", block.repeat(count));
+                let bounds = [0., 1., 0., 1.];
+                let f = compiled(&src, &bounds, &bounds);
+                assert!(
+                    f.code.iter().any(|op| matches!(
+                        op,
+                        Op::Repeat {
+                            guard_exit: true,
+                            ..
+                        }
+                    )),
+                    "{body}"
+                );
+                let control = as_written(&src, &bounds, &bounds);
+                let mut expected = [0.; 2];
+                control.eval_one(&[0.25, 0.5], &mut expected);
+                let mut actual = [0.; 2];
+                f.eval_one(&[0.25, 0.5], &mut actual);
+                assert_eq!(actual, expected, "{body} repeated {count} times");
+                assert_batches_match(&f, &[(0.25, 0.5); 65], 2, body);
+            }
+        }
     }
 
     #[test]
@@ -4229,6 +4234,7 @@ mod tests {
             code,
             param_tables: Vec::new(),
             program: None,
+            track_types: true,
             domain: domain.to_vec(),
             range: range.to_vec(),
             is_branchless: false,
@@ -4652,7 +4658,10 @@ mod tests {
                 format!("{{ {run} 1 index 2 gt {{ {run} {run} }} {{ {run} }} ifelse {run} }}"),
             ] {
                 let d = [0.0, 4.0, 0.0, 4.0];
-                let (raw, f) = (as_written(&src, &d, &[-99.0, 99.0]), compiled(&src, &d, &[-99.0, 99.0]));
+                let (raw, f) = (
+                    as_written(&src, &d, &[-99.0, 99.0]),
+                    compiled(&src, &d, &[-99.0, 99.0]),
+                );
                 for (x, y) in grid(&d, 9) {
                     let (mut a, mut b) = ([0.0], [0.0]);
                     raw.eval_one(&[x, y], &mut a);

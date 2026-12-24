@@ -6,15 +6,11 @@
 //! 2. Decoding each slice in parallel from its discovered block boundary up to
 //!    the next slice's boundary:
 //!    - Worker 0 starts at exact bit 0 (100% concrete bytes from the start).
-//!    - Workers `1..N` decode a short unresolved prefix (`Vec<u16>` carrying
-//!      `0x8000 | back_dist` markers for back-references reaching before offset 0)
-//!      until 32 KiB of consecutive concrete bytes have been emitted (~40–60 KiB
-//!      into a multi-megabyte slice), then switch to a zero-overhead concrete
-//!      `u8` fast path that streams decoded chunks directly into a per-worker
-//!      callback without materialising the full stream in RAM.
-//! 3. Verifying exact bit-level continuity (`worker[k-1].end_bit == worker[k].start_bit`)
-//!    and resolving each worker's small unresolved prefix with the predecessor's
-//!    exact final 32 KiB sliding window.
+//!    - Later workers store pre-slice references as markers until a full
+//!      32 KiB window contains only literals. Some streams propagate these
+//!      references through the entire slice.
+//! 3. Checking bit continuity, resolving each worker's markers against the
+//!    predecessor's sliding window, then checking the RFC 1950 checksum.
 //!
 //! If any slice cannot locate a verified boundary or any seam does not align
 //! to the exact bit, returns `Ok(None)` so the caller falls back transparently
@@ -22,6 +18,8 @@
 
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use zlib_rs::adler32::{adler32, adler32_combine};
 
 const LIT_PRIMARY_BITS: u32 = 11;
 const DIST_PRIMARY_BITS: u32 = 9;
@@ -238,8 +236,8 @@ impl<const N: usize> HuffTable<N> {
 
         // Exact Kraft inequality verification.
         let mut left = 1i32;
-        for bits in 1..=max_bits as usize {
-            left = (left << 1) - (count[bits] as i32);
+        for &at_depth in &count[1..=max_bits as usize] {
+            left = (left << 1) - at_depth as i32;
             if left < 0 {
                 return false;
             }
@@ -293,8 +291,8 @@ impl<const N: usize> HuffTable<N> {
 
         if !long_syms.is_empty() {
             // Allocate subtables in `self.secondary`.
-            for prefix in 0..p_size {
-                let sb = sub_max[prefix] as u32;
+            for (prefix, &bits) in sub_max[..p_size].iter().enumerate() {
+                let sb = u32::from(bits);
                 if sb > 0 {
                     let off = self.secondary.len();
                     if off > 0xFFFF {
@@ -443,8 +441,8 @@ impl InflateTables {
         }
         // Exact Kraft check on the 7-bit code-length tree.
         let mut left = 1i32;
-        for bits in 1..=7 {
-            left = (left << 1) - (cl_counts[bits] as i32);
+        for &at_depth in &cl_counts[1..=7] {
+            left = (left << 1) - at_depth as i32;
             if left < 0 {
                 return false;
             }
@@ -698,10 +696,12 @@ fn find_dynamic_block_boundary(
             data[byte_idx + 2],
             data[byte_idx + 3],
         ]) >> shift;
-        if (word & 0x7) == 4 && ((word >> 3) & 0x1F) <= 29 && ((word >> 8) & 0x1F) <= 29 {
-            if verify_dynamic_candidate(data, bit, tables) {
-                return Some(bit);
-            }
+        if (word & 0x7) == 4
+            && ((word >> 3) & 0x1F) <= 29
+            && ((word >> 8) & 0x1F) <= 29
+            && verify_dynamic_candidate(data, bit, tables)
+        {
+            return Some(bit);
         }
         bit += 1;
     }
@@ -712,15 +712,9 @@ fn find_dynamic_block_boundary(
 enum SliceBuf {
     /// Slice 0: 100% concrete bytes from byte 0.
     Concrete(Vec<u8>),
-    /// Slices 1..N: a short `marked` prefix (`0..=255` literal, `256 + (back - 1)`
-    /// back-reference into `prev_tail_window`), followed by `concrete` (`Vec<u8>`,
-    /// 1 byte/byte) as soon as a full 32 KiB window of concrete bytes has been
-    /// emitted (~40–60 KiB into the slice), halving memory footprint and avoiding
-    /// LUT resolution across 99.9% of every slice.
-    Split {
-        marked: Vec<u16>,
-        concrete: Vec<u8>,
-    },
+    /// A marked prefix (0..=255 literal, higher values the distance back
+    /// from the seam plus 255) and an optional plain byte suffix.
+    Split { marked: Vec<u16>, concrete: Vec<u8> },
 }
 
 struct ParallelSliceOut {
@@ -888,9 +882,9 @@ fn decode_slice(
     let mut out16: Vec<u16> = if is_first {
         Vec::new()
     } else {
-        Vec::with_capacity(64 * 1024)
+        Vec::with_capacity(est_out.min(8 << 20))
     };
-    let mut last_unresolved: isize = -1;
+    let mut check_window_at = WINDOW_SIZE;
 
     let mut last_reported: u64 = 0;
     let mut reached_bfinal = false;
@@ -908,17 +902,25 @@ fn decode_slice(
         !budget_exceeded.load(Ordering::Relaxed)
     };
 
-    let try_switch_concrete =
-        |in_concrete: &mut bool, out16: &mut Vec<u16>, out8: &mut Vec<u8>, last_unres: isize| {
-            if !*in_concrete && (out16.len() as isize) - last_unres > WINDOW_SIZE as isize {
-                let split_at = out16.len() - WINDOW_SIZE;
-                out8.reserve(est_out.max(WINDOW_SIZE + 4096));
-                out8.extend(out16[split_at..].iter().map(|&v| v as u8));
-                out16.truncate(split_at);
-                out16.shrink_to_fit();
-                *in_concrete = true;
-            }
-        };
+    // A copy can propagate the same unresolved marker for megabytes.
+    // Inspect disjoint windows rather than searching every match for it.
+    // Once the last 32 KiB are plain bytes no valid distance can reach a
+    // marker again, so transfer the history to the plain decoder.
+    let mut try_switch_concrete = |out16: &mut Vec<u16>, out8: &mut Vec<u8>| {
+        if out16.len() < check_window_at {
+            return false;
+        }
+        check_window_at = out16.len() + WINDOW_SIZE;
+        let split_at = out16.len() - WINDOW_SIZE;
+        if out16[split_at..].iter().any(|&v| v >= 256) {
+            return false;
+        }
+        out8.reserve(est_out.max(WINDOW_SIZE + 4096));
+        out8.extend(out16[split_at..].iter().map(|&v| v as u8));
+        out16.truncate(split_at);
+        out16.shrink_to_fit();
+        true
+    };
 
     loop {
         let cur_len = (out16.len() + out8.len()) as u64;
@@ -952,7 +954,7 @@ fn decode_slice(
                     for &b in bytes {
                         out16.push(u16::from(b));
                     }
-                    try_switch_concrete(&mut in_concrete, &mut out16, &mut out8, last_unresolved);
+                    in_concrete = try_switch_concrete(&mut out16, &mut out8);
                 }
             }
             1 | 2 => {
@@ -981,13 +983,8 @@ fn decode_slice(
                 } else {
                     let mut budget_tick = 0u32;
                     loop {
-                        if (out16.len() as isize) - last_unresolved > WINDOW_SIZE as isize {
-                            try_switch_concrete(
-                                &mut in_concrete,
-                                &mut out16,
-                                &mut out8,
-                                last_unresolved,
-                            );
+                        if try_switch_concrete(&mut out16, &mut out8) {
+                            in_concrete = true;
                             decode_huffman_block_concrete(
                                 &mut br,
                                 lit,
@@ -1065,26 +1062,13 @@ fn decode_slice(
                                 if distance == 1 {
                                     let v = out16[src_start];
                                     out16.resize(cur + length, v);
-                                    if v >= 256 {
-                                        last_unresolved = (out16.len() - 1) as isize;
-                                    }
                                 } else if distance >= length {
                                     out16.extend_from_within(src_start..src_start + length);
-                                    if (src_start as isize) <= last_unresolved {
-                                        for idx in cur..cur + length {
-                                            if out16[idx] >= 256 {
-                                                last_unresolved = idx as isize;
-                                            }
-                                        }
-                                    }
                                 } else {
                                     out16.reserve(length);
                                     for j in 0..length {
                                         let v = out16[src_start + j];
                                         out16.push(v);
-                                        if v >= 256 {
-                                            last_unresolved = (out16.len() - 1) as isize;
-                                        }
                                     }
                                 }
                             } else {
@@ -1101,9 +1085,6 @@ fn decode_slice(
                                         out16[p - distance]
                                     };
                                     out16.push(v);
-                                    if v >= 256 {
-                                        last_unresolved = p as isize;
-                                    }
                                 }
                             }
                         } else {
@@ -1152,35 +1133,87 @@ fn decode_slice(
     })
 }
 
-/// Decompress a zlib-wrapped DEFLATE stream in parallel across CPU cores,
-/// invoking `on_chunk(&[u8]) -> Option<T>` on operator-aligned concrete chunks
-/// IN PARALLEL across all cores, freeing all raw slice buffers in parallel
-/// before returning the ordered chunk results!
-///
-/// Returns:
-/// - `Ok(Some(results))` on exact verified parallel decode
-/// - `Ok(None)` if the stream is unsuitable for parallel splitting or if fewer
-///   than 2 Rayon threads are available (caller falls back to sequential decode)
-/// - `Err(())` if `max_total_bytes` was exceeded (Flate bomb)
 /// Maximum compressed bytes inflated concurrently in a single parallel wave.
 /// Larger streams run across multiple consecutive waves, freeing each wave's
 /// raw slice buffers in parallel before inflating the next wave so peak RSS
 /// stays bounded instead of scaling linearly with full-stream size.
 const MAX_WAVE_COMPRESSED: usize = 32 * 1024 * 1024;
 
-pub(crate) fn parallel_inflate_zlib_streaming<T, S, F>(
+/// A parser whose chunks can inherit state from their predecessors.
+/// The first job receives the exact entry state. Later jobs may use a
+/// prediction, checked in stream order before the wave is discarded.
+pub(crate) trait ChunkParser: Sync {
+    type Output: Send;
+    type State: Copy + Send + Sync;
+
+    fn state(&self) -> Self::State;
+    fn prediction(&self) -> Self::State {
+        self.state()
+    }
+    fn parse(&self, bytes: &[u8], state: Self::State) -> Option<Self::Output>;
+
+    /// Apply the state changes in one chunk, in stream order. Return the
+    /// corrected entry state if this chunk needs reparsing, or an error for
+    /// an unsupported stream. State changes must not depend on speculation.
+    fn advance(&mut self, chunk: &Self::Output) -> Result<Option<Self::State>, ()>;
+}
+
+/// Parse one wave using its entry state, then revisit only the jobs that
+/// need a different state. The caller retains the updated parser so that
+/// a change of input buffer or compressed stream is transparent.
+pub(crate) fn parse_wave<P, J, F>(parser: &mut P, jobs: &[J], run: F) -> Option<Vec<P::Output>>
+where
+    P: ChunkParser,
+    J: Sync,
+    F: Fn(&mut Vec<u8>, &J, &P, P::State) -> Option<P::Output> + Sync,
+{
+    let initial = parser.state();
+    let prediction = parser.prediction();
+    let mut results: Vec<_> = jobs
+        .par_iter()
+        .enumerate()
+        .map_init(Vec::new, |scratch, (i, job)| {
+            run(
+                scratch,
+                job,
+                parser,
+                if i == 0 { initial } else { prediction },
+            )
+        })
+        .collect();
+
+    // The state transitions are known even if some marks were speculative.
+    // Release incorrect results before building their replacements.
+    let mut retries = Vec::new();
+    for (job, slot) in jobs.iter().zip(&mut results) {
+        if let Some(state) = parser.advance(slot.as_ref()?).ok()? {
+            *slot = None;
+            retries.push((job, slot, state));
+        }
+    }
+    retries
+        .into_par_iter()
+        .for_each_init(Vec::new, |scratch, (job, slot, state)| {
+            *slot = run(scratch, job, parser, state);
+        });
+    results.into_iter().collect()
+}
+
+/// Inflate and parse an operator-aligned wave at a time. Return the ordered
+/// results, `Ok(None)` to let the caller fall back, or `Err(())` on overflow
+/// of the decompressed byte budget.
+pub(crate) fn parallel_inflate_zlib_streaming<S, P>(
     zlib_bytes: &[u8],
     max_total_bytes: u64,
     total_decompressed: &AtomicU64,
     budget_exceeded: &AtomicBool,
     any_bail: &AtomicBool,
     find_split: S,
-    on_chunk: F,
-) -> Result<Option<Vec<T>>, ()>
+    parser: &mut P,
+) -> Result<Option<Vec<P::Output>>, ()>
 where
-    T: Send,
     S: Fn(&[u8]) -> Option<usize> + Sync,
-    F: Fn(&[u8]) -> Option<T> + Sync,
+    P: ChunkParser,
 {
     parallel_inflate_zlib_streaming_waves(
         zlib_bytes,
@@ -1190,12 +1223,12 @@ where
         budget_exceeded,
         any_bail,
         find_split,
-        on_chunk,
+        parser,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parallel_inflate_zlib_streaming_waves<T, S, F>(
+fn parallel_inflate_zlib_streaming_waves<S, P>(
     zlib_bytes: &[u8],
     max_total_bytes: u64,
     max_wave_compressed: usize,
@@ -1203,22 +1236,20 @@ fn parallel_inflate_zlib_streaming_waves<T, S, F>(
     budget_exceeded: &AtomicBool,
     any_bail: &AtomicBool,
     find_split: S,
-    on_chunk: F,
-) -> Result<Option<Vec<T>>, ()>
+    parser: &mut P,
+) -> Result<Option<Vec<P::Output>>, ()>
 where
-    T: Send,
     S: Fn(&[u8]) -> Option<usize> + Sync,
-    F: Fn(&[u8]) -> Option<T> + Sync,
+    P: ChunkParser,
 {
     if rayon::current_num_threads() < 2 || zlib_bytes.len() < 8 * 1024 * 1024 {
         return Ok(None);
     }
     let cmf = zlib_bytes[0];
     let flg = zlib_bytes[1];
-    if (cmf & 0x0F) != 8
-        || ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0
-        || (flg & 0x20) != 0
-    {
+    // This decoder uses a 32 KiB window without an initial dictionary.
+    // Leave smaller advertised windows to the sequential decoder.
+    if cmf != 0x78 || ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 || (flg & 0x20) != 0 {
         return Ok(None);
     }
     let deflate = &zlib_bytes[2..];
@@ -1309,9 +1340,10 @@ where
 
     let total_slices = boundaries.len();
     let wave_stride = n_workers.max(2);
-    let mut all_ordered: Vec<T> = Vec::new();
+    let mut all_ordered = Vec::new();
     let mut prev_wave_tail: Vec<u8> = Vec::new();
     let mut prev_wave_end_bit: usize = 0;
+    let mut checksum = 1;
     let mut prev_wave_tail_seam: Vec<u8> = Vec::new();
 
     for wave_start in (0..total_slices).step_by(wave_stride) {
@@ -1520,15 +1552,23 @@ where
                     let next_target = (cur + FUSED_CHUNK).min(tail_start);
                     let split = if next_target < tail_start {
                         let w_start = next_target.saturating_sub(PROBE_WIN).max(cur);
-                        if !resolve_buf_range(&slice.buf, lut, plen, w_start, next_target, &mut probe)
-                        {
+                        if !resolve_buf_range(
+                            &slice.buf,
+                            lut,
+                            plen,
+                            w_start,
+                            next_target,
+                            &mut probe,
+                        ) {
                             resolve_ok.store(false, Ordering::Relaxed);
                             return None;
                         }
-                        find_split(&probe)
-                            .filter(|&rel| w_start + rel > cur)
-                            .map(|rel| w_start + rel)
-                            .unwrap_or(next_target)
+                        // A long string, comment, or text object can span
+                        // the entire probe. A byte cut is not an operator
+                        // boundary; let the streaming parser handle it.
+                        let rel =
+                            find_split(&probe).filter(|&rel| rel > 0 && rel <= probe.len())?;
+                        w_start + rel
                     } else {
                         tail_start
                     };
@@ -1562,8 +1602,7 @@ where
         }
 
         let inter_wave_seam: Vec<u8> = if !wave_is_first {
-            let mut s =
-                Vec::with_capacity(prev_wave_tail_seam.len() + plans[0].head_seam.len());
+            let mut s = Vec::with_capacity(prev_wave_tail_seam.len() + plans[0].head_seam.len());
             s.extend_from_slice(&prev_wave_tail_seam);
             s.extend_from_slice(&plans[0].head_seam);
             s
@@ -1602,47 +1641,57 @@ where
         }
 
         // Step 5: Execute all operator-aligned chunks in this wave in parallel.
-        let results_opt: Vec<Option<T>> = jobs
-            .par_iter()
-            .map_init(
-                || Vec::with_capacity(FUSED_CHUNK + PROBE_WIN),
-                |scratch, job| {
-                    if any_bail.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    let r = match *job {
-                        FineJob::InterWaveSeam => on_chunk(&inter_wave_seam),
-                        FineJob::Seam(k) => on_chunk(&seam_bufs[k]),
-                        FineJob::SliceRange(k, a, b) => match &slices[k].buf {
-                            SliceBuf::Concrete(v8) => on_chunk(&v8[a..b]),
-                            SliceBuf::Split { marked, concrete } if a >= marked.len() => {
-                                let mlen = marked.len();
-                                on_chunk(&concrete[a - mlen..b - mlen])
-                            }
-                            buf => {
-                                let lut = slice_luts[k].as_deref();
-                                let plen = if wave_is_first && k == 0 {
-                                    0
-                                } else if k == 0 {
-                                    prev_wave_tail.len()
-                                } else {
-                                    resolved_tails[k - 1].len()
-                                };
-                                if !resolve_buf_range(buf, lut, plen, a, b, scratch) {
-                                    any_bail.store(true, Ordering::Relaxed);
-                                    return None;
-                                }
-                                on_chunk(scratch)
-                            }
-                        },
-                    };
-                    if r.is_none() {
-                        any_bail.store(true, Ordering::Relaxed);
-                    }
-                    r
-                },
-            )
+        // Each job covers a disjoint span of the original member, including
+        // the seams. A speculative reparse must not count the same bytes twice.
+        struct Job {
+            part: FineJob,
+            sum: OnceLock<(u32, u64)>,
+        }
+        let jobs: Vec<_> = jobs
+            .into_iter()
+            .map(|part| Job {
+                part,
+                sum: OnceLock::new(),
+            })
             .collect();
+        let run = |scratch: &mut Vec<u8>, job: &Job, parser: &P, state| {
+            if any_bail.load(Ordering::Relaxed) {
+                return None;
+            }
+            let bytes: &[u8] = match job.part {
+                FineJob::InterWaveSeam => &inter_wave_seam,
+                FineJob::Seam(k) => &seam_bufs[k],
+                FineJob::SliceRange(k, a, b) => match &slices[k].buf {
+                    SliceBuf::Concrete(v8) => &v8[a..b],
+                    SliceBuf::Split { marked, concrete } if a >= marked.len() => {
+                        &concrete[a - marked.len()..b - marked.len()]
+                    }
+                    buf => {
+                        let lut = slice_luts[k].as_deref();
+                        let plen = if wave_is_first && k == 0 {
+                            0
+                        } else if k == 0 {
+                            prev_wave_tail.len()
+                        } else {
+                            resolved_tails[k - 1].len()
+                        };
+                        if !resolve_buf_range(buf, lut, plen, a, b, scratch) {
+                            any_bail.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                        scratch
+                    }
+                },
+            };
+            job.sum
+                .get_or_init(|| (adler32(1, bytes), bytes.len() as u64));
+            let result = parser.parse(bytes, state);
+            if result.is_none() {
+                any_bail.store(true, Ordering::Relaxed);
+            }
+            result
+        };
+        let results = parse_wave(parser, &jobs, run);
 
         // Capture tiny wave-carry state (~32 KiB tail + ~100 B seam) and drop
         // all raw inflated slice buffers of this wave in parallel BEFORE the
@@ -1652,19 +1701,25 @@ where
         prev_wave_tail_seam = plans.pop().unwrap().tail_seam;
         slices.into_par_iter().for_each(drop);
 
-        if any_bail.load(Ordering::Relaxed) {
+        let Some(results) = results else {
+            any_bail.store(true, Ordering::Relaxed);
             return Ok(None);
+        };
+        for job in jobs {
+            let Some((sum, len)) = job.sum.into_inner() else {
+                return Ok(None);
+            };
+            checksum = adler32_combine(checksum, sum, len);
         }
-
-        all_ordered.reserve(results_opt.len());
-        for opt in results_opt {
-            match opt {
-                Some(r) => all_ordered.push(r),
-                None => return Ok(None),
-            }
-        }
+        all_ordered.extend(results);
     }
 
+    // The four big-endian bytes immediately after the last padded DEFLATE
+    // block belong to the zlib member, even if more bytes follow it.
+    let trailer = prev_wave_end_bit.div_ceil(8);
+    if deflate.get(trailer..trailer + 4) != Some(&checksum.to_be_bytes()) {
+        return Ok(None);
+    }
     Ok(Some(all_ordered))
 }
 
@@ -1674,6 +1729,39 @@ mod tests {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    /// Emulate a consumer that needs to know its exact uncompressed offset.
+    /// Bytes after the first chunk in a wave must be revisited.
+    #[derive(Default)]
+    struct OffsetReader(usize);
+
+    impl ChunkParser for OffsetReader {
+        type Output = (usize, Vec<u8>);
+        type State = usize;
+
+        fn state(&self) -> usize {
+            self.0
+        }
+
+        fn parse(&self, bytes: &[u8], at: usize) -> Option<Self::Output> {
+            Some((at, bytes.to_vec()))
+        }
+
+        fn advance(&mut self, (at, bytes): &Self::Output) -> Result<Option<usize>, ()> {
+            let start = self.0;
+            self.0 += bytes.len();
+            Ok((*at != start).then_some(start))
+        }
+    }
+
+    fn reconstruct(start: usize, chunks: Vec<(usize, Vec<u8>)>) -> Vec<u8> {
+        let mut result = Vec::new();
+        for (offset, bytes) in chunks {
+            assert_eq!(start + result.len(), offset);
+            result.extend_from_slice(&bytes);
+        }
+        result
+    }
 
     #[test]
     fn parallel_inflate_matches_zlib_byte_for_byte() {
@@ -1691,9 +1779,9 @@ mod tests {
             let x = (state >> 16) % 14400;
             let y = (state >> 32) % 14400;
             let r = ((state >> 48) & 0xFF) as f32 / 255.0;
-            let _ = write!(
+            let _ = writeln!(
                 &mut original,
-                "{:.3} 0.42 0.71 rg {}.25 {}.75 12.5 12.5 re f %#{}\n",
+                "{:.3} 0.42 0.71 rg {}.25 {}.75 12.5 12.5 re f %#{}",
                 r, x, y, i
             );
         }
@@ -1710,6 +1798,7 @@ mod tests {
         let total = AtomicU64::new(0);
         let budget = AtomicBool::new(false);
         let bail = AtomicBool::new(false);
+        let mut cursor = OffsetReader::default();
         let chunks = parallel_inflate_zlib_streaming(
             &compressed,
             256 * 1024 * 1024,
@@ -1717,12 +1806,14 @@ mod tests {
             &budget,
             &bail,
             |buf| buf.iter().rposition(|&b| b == b'\n').map(|p| p + 1),
-            |chunk| Some(chunk.to_vec()),
+            &mut cursor,
         )
         .expect("must not hit budget")
         .expect("must succeed via parallel path");
 
-        let reconstructed: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(total.load(Ordering::Relaxed), original.len() as u64);
+        assert_eq!(cursor.state(), original.len());
+        let reconstructed = reconstruct(0, chunks);
         assert_eq!(reconstructed.len(), original.len());
         assert_eq!(reconstructed, original);
 
@@ -1738,13 +1829,33 @@ mod tests {
             &budget_w,
             &bail_w,
             |buf| buf.iter().rposition(|&b| b == b'\n').map(|p| p + 1),
-            |chunk| Some(chunk.to_vec()),
+            &mut cursor,
         )
         .expect("multi-wave must not hit budget")
         .expect("multi-wave must succeed via parallel path");
 
-        let reconstructed_w: Vec<u8> = wave_chunks.into_iter().flatten().collect();
+        assert_eq!(total_w.load(Ordering::Relaxed), original.len() as u64);
+        // Simulate consecutive compressed members of the same logical input.
+        assert_eq!(cursor.state(), 2 * original.len());
+        let reconstructed_w = reconstruct(original.len(), wave_chunks);
         assert_eq!(reconstructed_w.len(), original.len());
         assert_eq!(reconstructed_w, original);
+
+        // The last block is intact and all operators are parseable. A
+        // damaged or absent RFC 1950 trailer still invalidates the member.
+        let mut corrupt = compressed;
+        *corrupt.last_mut().unwrap() ^= 1;
+        for input in [&corrupt[..], &corrupt[..corrupt.len() - 4]] {
+            let result = parallel_inflate_zlib_streaming(
+                input,
+                256 * 1024 * 1024,
+                &AtomicU64::new(0),
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                |buf| buf.iter().rposition(|&b| b == b'\n').map(|p| p + 1),
+                &mut OffsetReader::default(),
+            );
+            assert!(matches!(result, Ok(None)));
+        }
     }
 }
