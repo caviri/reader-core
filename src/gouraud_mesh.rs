@@ -1,49 +1,53 @@
 //! Streaming ISO 32000-1 §8.7.4.5.6 Shading Type 5 (Lattice-Form Gouraud-Shaded
-//! Triangle Mesh) rasteriser with full `/ExtGState` `/SMask` & `/BM` compositing.
+//! Triangle Mesh) rasteriser with opacity, a mesh soft mask and blend modes.
 //!
 //! Large Gouraud meshes (tens of millions of triangles) exhaust memory when
 //! expanded into an intermediate triangle list. This module streams vertex rows
-//! directly from the Flate stream in small row chunks (~6 MiB peak), rasterises
+//! directly from the Flate stream in bounded row chunks, rasterises
 //! exact barycentric-interpolated triangles in parallel across disjoint horizontal
 //! bands (preserving exact PDF painter's order with zero locks), and composites
 //! `/SMask` (Luminosity / Alpha), `ca` opacity, and ISO 32000-1 §11.3.5 blend
 //! modes (including non-separable `Hue`, `Saturation`, `Color`, `Luminosity`).
 
 use std::collections::HashMap;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
+use std::rc::Rc;
 
 use hayro::hayro_syntax::content::ops::TypedInstruction;
 use hayro::hayro_syntax::object::dict::keys;
 use hayro::hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use hayro::hayro_syntax::page::Page;
-use hayro::vello_cpu::kurbo::Affine;
+use hayro::vello_cpu::kurbo::{Affine, Rect};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
-use crate::error::Result;
-use crate::pdf_fast::affine_from_pdf_array;
+use crate::error::{ReaderError, Result};
+use crate::pdf_fast::{affine_from_pdf_array, cmyk_to_rgb, is_plain_marked_content, limited_bytes};
 use crate::raster::Raster;
 
 /// Minimum `VerticesPerRow` to activate the streaming Gouraud mesh rasteriser
 /// (ordinary small meshes can use `hayro`).
 const STREAMING_MESH_MIN_VPR: usize = 32;
 
-/// Number of vertex rows decoded per streaming chunk.
-const CHUNK_ROWS: usize = 128;
+/// Bound both dimensions. A row count alone lets an arbitrary
+/// `VerticesPerRow` allocate an entire mesh before reading any data.
+const MAX_ROW_VERTICES: usize = 1 << 18;
+const MAX_CHUNK_VERTICES: usize = 1 << 19;
+const MAX_CHUNK_ROWS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MeshColorSpace {
-    DeviceGray,
-    DeviceRgb,
-    DeviceCmyk,
+    Gray,
+    Rgb,
+    Cmyk,
 }
 
 impl MeshColorSpace {
     fn components(self) -> usize {
         match self {
-            Self::DeviceGray => 1,
-            Self::DeviceRgb => 3,
-            Self::DeviceCmyk => 4,
+            Self::Gray => 1,
+            Self::Rgb => 3,
+            Self::Cmyk => 4,
         }
     }
 }
@@ -88,13 +92,21 @@ enum SMaskKind {
 }
 
 #[derive(Clone)]
-struct MeshExtGState {
+struct MeshExtGState<'a> {
     ca: f32,
     bm: MeshBlendMode,
-    smask: Option<(SMaskKind, Vec<u8>, Affine)>,
+    smask: Option<MeshMask<'a>>,
 }
 
-impl Default for MeshExtGState {
+#[derive(Clone)]
+struct MeshMask<'a> {
+    kind: SMaskKind,
+    stream: Stream<'a>,
+    ctm: Affine,
+    bounds: Rect,
+}
+
+impl Default for MeshExtGState<'_> {
     fn default() -> Self {
         Self {
             ca: 1.0,
@@ -134,12 +146,18 @@ fn parse_type5_spec(dict: &Dict<'_>) -> Option<Type5Spec> {
         // Indexed/function-mapped Type 5 shadings fall back to hayro.
         return None;
     }
-    let vpr = dict.get::<i32>(b"VerticesPerRow")? as usize;
-    if vpr < 2 {
+    if [keys::BBOX, keys::DECODE_PARMS, keys::F]
+        .iter()
+        .any(|&k| dict.contains_key(k))
+    {
         return None;
     }
-    let bpc_coord = dict.get::<i32>(b"BitsPerCoordinate")? as u8;
-    let bpc_comp = dict.get::<i32>(b"BitsPerComponent")? as u8;
+    let vpr = dict.get::<usize>(b"VerticesPerRow")?;
+    if !(2..=MAX_ROW_VERTICES).contains(&vpr) {
+        return None;
+    }
+    let bpc_coord = dict.get::<u8>(b"BitsPerCoordinate")?;
+    let bpc_comp = dict.get::<u8>(b"BitsPerComponent")?;
     if !matches!(bpc_coord, 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32)
         || !matches!(bpc_comp, 1 | 2 | 4 | 8 | 12 | 16)
     {
@@ -150,36 +168,31 @@ fn parse_type5_spec(dict: &Dict<'_>) -> Option<Type5Spec> {
         .get::<Name<'_>>(keys::COLORSPACE)
         .or_else(|| dict.get::<Name<'_>>(keys::CS))?;
     let cs = match cs_name.as_ref() {
-        b"DeviceRGB" | b"RGB" => MeshColorSpace::DeviceRgb,
-        b"DeviceGray" | b"G" => MeshColorSpace::DeviceGray,
-        b"DeviceCMYK" | b"CMYK" => MeshColorSpace::DeviceCmyk,
+        b"DeviceRGB" | b"RGB" => MeshColorSpace::Rgb,
+        b"DeviceGray" | b"G" => MeshColorSpace::Gray,
+        b"DeviceCMYK" | b"CMYK" => MeshColorSpace::Cmyk,
         _ => return None,
     };
 
     let decode_arr = dict.get::<Array<'_>>(keys::DECODE)?;
-    let decode: Vec<f64> = decode_arr.iter::<f64>().collect();
     let n_comp = cs.components();
-    if decode.len() < 4 + 2 * n_comp {
-        return None;
-    }
+    let decode = crate::pdf_fast::pdf_numbers(&decode_arr, 4 + 2 * n_comp)?;
     let mut comp_decode = [(0.0, 1.0); 4];
     for i in 0..n_comp {
         comp_decode[i] = (decode[4 + 2 * i], decode[4 + 2 * i + 1]);
     }
 
-    let is_flate = if let Some(f) = dict.get::<Name<'_>>(keys::FILTER) {
-        f.as_ref() == b"FlateDecode" || f.as_ref() == b"Fl"
-    } else if let Some(arr) = dict.get::<Array<'_>>(keys::FILTER) {
-        let names: Vec<Vec<u8>> = arr.iter::<Name<'_>>().map(|n| n.as_ref().to_vec()).collect();
-        if names.is_empty() {
-            false
-        } else if names.len() == 1 && (names[0] == b"FlateDecode" || names[0] == b"Fl") {
+    let is_flate = match dict.get::<Object<'_>>(keys::FILTER) {
+        None => false,
+        Some(Object::Name(n)) if matches!(n.as_ref(), b"FlateDecode" | b"Fl") => true,
+        Some(Object::Array(a)) if a.raw_iter().nth(1).is_none() => {
+            let n = a.flex_iter().next::<Name<'_>>()?;
+            if !matches!(n.as_ref(), b"FlateDecode" | b"Fl") {
+                return None;
+            }
             true
-        } else {
-            return None;
         }
-    } else {
-        false
+        _ => return None,
     };
 
     Some(Type5Spec {
@@ -196,64 +209,13 @@ fn parse_type5_spec(dict: &Dict<'_>) -> Option<Type5Spec> {
     })
 }
 
-/// Bitstream reader over any `Read` source for general PDF Type 5 vertex streams.
-struct BitStream<R: Read> {
-    reader: BufReader<R>,
-    buf: u64,
-    bits: u32,
-    eof: bool,
-}
-
-impl<R: Read> BitStream<R> {
-    fn new(reader: R) -> Self {
-        Self {
-            reader: BufReader::with_capacity(64 * 1024, reader),
-            buf: 0,
-            bits: 0,
-            eof: false,
-        }
-    }
-
-    #[inline]
-    fn read_bits(&mut self, n: u8) -> Option<u32> {
-        let n = n as u32;
-        while self.bits < n {
-            let mut byte = [0u8; 1];
-            match self.reader.read(&mut byte) {
-                Ok(1) => {
-                    self.buf = (self.buf << 8) | u64::from(byte[0]);
-                    self.bits += 8;
-                }
-                _ => {
-                    self.eof = true;
-                    return None;
-                }
-            }
-        }
-        self.bits -= n;
-        let mask = if n == 32 { u64::from(u32::MAX) } else { (1u64 << n) - 1 };
-        Some(((self.buf >> self.bits) & mask) as u32)
-    }
-}
-
-/// Decode one vertex row from a reader into `out` (appending `spec.vpr` vertices).
-/// Returns `false` on EOF before a complete row.
-fn decode_vertex_row_fast_16_8_rgb<R: Read + ?Sized>(
-    reader: &mut R,
-    raw_row: &mut [u8],
+/// A common seven-byte vertex has no bit fields crossing a byte.
+fn decode_vertex_row_fast_16_8_rgb(
+    raw_row: &[u8],
     spec: &Type5Spec,
     ctm: Affine,
     out: &mut Vec<Vertex>,
-) -> bool {
-    let mut filled = 0usize;
-    while filled < raw_row.len() {
-        match reader.read(&mut raw_row[filled..]) {
-            Ok(0) => return false,
-            Ok(n) => filled += n,
-            Err(_) => return false,
-        }
-    }
-
+) {
     let [a, b, c, d, e, f] = ctm.as_coeffs();
     let x_scale = (spec.xmax - spec.xmin) / 65535.0;
     let y_scale = (spec.ymax - spec.ymin) / 65535.0;
@@ -282,63 +244,61 @@ fn decode_vertex_row_fast_16_8_rgb<R: Read + ?Sized>(
             b: bl.clamp(0.0, 1.0),
         });
     }
-    true
 }
 
-fn decode_vertex_row_general<R: Read>(
-    bs: &mut BitStream<R>,
-    spec: &Type5Spec,
-    ctm: Affine,
-    out: &mut Vec<Vertex>,
-) -> bool {
+/// Extract up to 32 big-endian bits, including unaligned eight-bit
+/// colours following a pair of one- or two-bit coordinates.
+fn component(bytes: &[u8], offset: &mut usize, bits: u8) -> u32 {
+    let start = *offset / 8;
+    *offset += usize::from(bits);
+    let end = (*offset).div_ceil(8);
+    let mut value = 0u64;
+    for &b in &bytes[start..end] {
+        value = (value << 8) | u64::from(b);
+    }
+    ((value >> (8 * end - *offset)) & ((1u64 << bits) - 1)) as u32
+}
+
+fn decode_vertex_row_general(row: &[u8], spec: &Type5Spec, ctm: Affine, out: &mut Vec<Vertex>) {
     let [a, b, c, d, e, f] = ctm.as_coeffs();
     let coord_max = ((1u64 << spec.bpc_coord) - 1) as f64;
     let comp_max = ((1u64 << spec.bpc_comp) - 1) as f64;
     let x_scale = (spec.xmax - spec.xmin) / coord_max;
     let y_scale = (spec.ymax - spec.ymin) / coord_max;
-    let n_comp = spec.cs.components();
-
-    let start_len = out.len();
-    for _ in 0..spec.vpr {
-        let (Some(qx), Some(qy)) = (bs.read_bits(spec.bpc_coord), bs.read_bits(spec.bpc_coord))
-        else {
-            out.truncate(start_len);
-            return false;
-        };
-        let mut comps = [0.0f64; 4];
-        for i in 0..n_comp {
-            let Some(qc) = bs.read_bits(spec.bpc_comp) else {
-                out.truncate(start_len);
-                return false;
-            };
-            let (cmin, cmax) = spec.comp_decode[i];
-            comps[i] = cmin + (f64::from(qc) / comp_max) * (cmax - cmin);
+    // §§8.7.4.5.5–6: each vertex has its own trailing padding.
+    for bytes in row.chunks_exact(spec.vertex_bytes()) {
+        let mut offset = 0;
+        let ux = spec.xmin + f64::from(component(bytes, &mut offset, spec.bpc_coord)) * x_scale;
+        let uy = spec.ymin + f64::from(component(bytes, &mut offset, spec.bpc_coord)) * y_scale;
+        let mut comps = [0.; 4];
+        for (v, (lo, hi)) in comps
+            .iter_mut()
+            .zip(spec.comp_decode)
+            .take(spec.cs.components())
+        {
+            let code = component(bytes, &mut offset, spec.bpc_comp);
+            *v = lo + (f64::from(code) / comp_max) * (hi - lo);
         }
-        let ux = spec.xmin + f64::from(qx) * x_scale;
-        let uy = spec.ymin + f64::from(qy) * y_scale;
-        let dx = (a * ux + c * uy + e) as f32;
-        let dy = (b * ux + d * uy + f) as f32;
-        let (r, g, bl) = match spec.cs {
-            MeshColorSpace::DeviceGray => (comps[0], comps[0], comps[0]),
-            MeshColorSpace::DeviceRgb => (comps[0], comps[1], comps[2]),
-            MeshColorSpace::DeviceCmyk => {
-                let (cc, mm, yy, kk) = (comps[0], comps[1], comps[2], comps[3]);
-                (
-                    (1.0 - cc) * (1.0 - kk),
-                    (1.0 - mm) * (1.0 - kk),
-                    (1.0 - yy) * (1.0 - kk),
-                )
-            }
+        let [r, g, bl] = match spec.cs {
+            MeshColorSpace::Gray => [comps[0]; 3],
+            MeshColorSpace::Rgb => [comps[0], comps[1], comps[2]],
+            MeshColorSpace::Cmyk => cmyk_to_rgb(comps[0], comps[1], comps[2], comps[3]),
         };
         out.push(Vertex {
-            x: dx,
-            y: dy,
-            r: (r as f32).clamp(0.0, 1.0),
-            g: (g as f32).clamp(0.0, 1.0),
-            b: (bl as f32).clamp(0.0, 1.0),
+            x: (a * ux + c * uy + e) as f32,
+            y: (b * ux + d * uy + f) as f32,
+            r: (r as f32).clamp(0., 1.),
+            g: (g as f32).clamp(0., 1.),
+            b: (bl as f32).clamp(0., 1.),
         });
     }
-    true
+}
+
+impl Type5Spec {
+    fn vertex_bytes(&self) -> usize {
+        (2 * usize::from(self.bpc_coord) + self.cs.components() * usize::from(self.bpc_comp))
+            .div_ceil(8)
+    }
 }
 
 /// Rasterise a single Gouraud-shaded triangle into a horizontal band
@@ -503,104 +463,104 @@ fn rasterise_chunk(
     }
 }
 
-/// Stream-decode and rasterise a Type 5 Gouraud mesh shading into a transparent
-/// RGBA8 buffer `(width × height)`.
-fn rasterise_type5_shading(
-    stream: &Stream<'_>,
-    spec: &Type5Spec,
-    ctm: Affine,
+/// Cache only complete layers, with shared ownership for a mesh also used
+/// as a soft mask. The cache cannot grow with the number of transforms.
+struct Layers {
     width: usize,
     height: usize,
-) -> Vec<u8> {
-    let mut rgba = vec![0u8; width * height * 4];
-    let raw = stream.raw_data();
-    let fast_16_8_rgb =
-        spec.bpc_coord == 16 && spec.bpc_comp == 8 && spec.cs == MeshColorSpace::DeviceRgb;
+    decoded_left: usize,
+    capacity: usize,
+    cache: HashMap<(usize, [u64; 6]), Rc<Vec<u8>>>,
+}
 
-    let mut verts: Vec<Vertex> = Vec::with_capacity((CHUNK_ROWS + 1) * spec.vpr);
-    let mut prev_row: Vec<Vertex> = Vec::new();
-
-    if fast_16_8_rgb {
-        let mut raw_row = vec![0u8; spec.vpr * 7];
-        let mut run_fast = |reader: &mut dyn Read| loop {
-            verts.clear();
-            if !prev_row.is_empty() {
-                verts.extend_from_slice(&prev_row);
-            }
-            let target_rows = if prev_row.is_empty() {
-                CHUNK_ROWS
+impl Layers {
+    fn new(width: usize, height: usize) -> Self {
+        let cache_bytes = if cfg!(target_arch = "wasm32") {
+            64
+        } else {
+            192
+        } << 20;
+        Self {
+            width,
+            height,
+            decoded_left: if cfg!(target_arch = "wasm32") {
+                256
             } else {
-                CHUNK_ROWS + 1
-            };
-            let mut n_rows = if prev_row.is_empty() { 0 } else { 1 };
-            let mut hit_eof = false;
-            while n_rows < target_rows {
-                if !decode_vertex_row_fast_16_8_rgb(reader, &mut raw_row, spec, ctm, &mut verts) {
-                    hit_eof = true;
-                    break;
-                }
-                n_rows += 1;
-            }
-            if n_rows >= 2 {
-                rasterise_chunk(&verts, n_rows, spec.vpr, width, height, &mut rgba);
-                prev_row.clear();
-                prev_row.extend_from_slice(&verts[(n_rows - 1) * spec.vpr..n_rows * spec.vpr]);
-            }
-            if hit_eof {
-                break;
-            }
-        };
-
-        if spec.is_flate {
-            let mut dec = BufReader::with_capacity(256 * 1024, flate2::read::ZlibDecoder::new(raw.as_ref()));
-            run_fast(&mut dec);
-        } else {
-            let mut slice = raw.as_ref();
-            run_fast(&mut slice);
-        }
-    } else {
-        let mut run_general = |reader: &mut dyn Read| {
-            let mut bs = BitStream::new(reader);
-            loop {
-                verts.clear();
-                if !prev_row.is_empty() {
-                    verts.extend_from_slice(&prev_row);
-                }
-                let target_rows = if prev_row.is_empty() {
-                    CHUNK_ROWS
-                } else {
-                    CHUNK_ROWS + 1
-                };
-                let mut n_rows = if prev_row.is_empty() { 0 } else { 1 };
-                let mut hit_eof = false;
-                while n_rows < target_rows {
-                    if !decode_vertex_row_general(&mut bs, spec, ctm, &mut verts) {
-                        hit_eof = true;
-                        break;
-                    }
-                    n_rows += 1;
-                }
-                if n_rows >= 2 {
-                    rasterise_chunk(&verts, n_rows, spec.vpr, width, height, &mut rgba);
-                    prev_row.clear();
-                    prev_row.extend_from_slice(&verts[(n_rows - 1) * spec.vpr..n_rows * spec.vpr]);
-                }
-                if hit_eof {
-                    break;
-                }
-            }
-        };
-
-        if spec.is_flate {
-            let mut dec = flate2::read::ZlibDecoder::new(raw.as_ref());
-            run_general(&mut dec);
-        } else {
-            let mut slice = raw.as_ref();
-            run_general(&mut slice);
+                1024
+            } << 20,
+            capacity: cache_bytes / (width * height * 4).max(1),
+            cache: HashMap::new(),
         }
     }
 
-    rgba
+    fn get(&mut self, stream: &Stream<'_>, spec: &Type5Spec, ctm: Affine) -> Result<Rc<Vec<u8>>> {
+        let raw = stream.raw_data();
+        let key = (
+            stream.dict().data().as_ptr() as usize,
+            ctm.as_coeffs().map(f64::to_bits),
+        );
+        if let Some(cached) = self.cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let pixels = if spec.is_flate {
+            self.render(flate2::read::ZlibDecoder::new(raw.as_ref()), spec, ctm)?
+        } else {
+            self.render(raw.as_ref(), spec, ctm)?
+        };
+        let layer = Rc::new(pixels);
+        if self.cache.len() < self.capacity {
+            self.cache.insert(key, layer.clone());
+        }
+        Ok(layer)
+    }
+
+    fn render(&mut self, input: impl Read, spec: &Type5Spec, ctm: Affine) -> Result<Vec<u8>> {
+        let mut input = BufReader::with_capacity(256 << 10, input);
+        let mut rgba = vec![0; self.width * self.height * 4];
+        let decode = if spec.bpc_coord == 16 && spec.bpc_comp == 8 && spec.cs == MeshColorSpace::Rgb
+        {
+            decode_vertex_row_fast_16_8_rgb
+        } else {
+            decode_vertex_row_general
+        };
+        let mut row = vec![0; spec.vpr * spec.vertex_bytes()];
+        let chunk = (MAX_CHUNK_VERTICES / spec.vpr).clamp(2, MAX_CHUNK_ROWS);
+        let mut vertices = Vec::with_capacity(chunk * spec.vpr);
+        let mut rows = 0;
+        let invalid = |_| ReaderError::Pdf("truncated mesh stream".into());
+        loop {
+            let eof = input.fill_buf().map_err(invalid)?.is_empty();
+            if eof || vertices.len() == chunk * spec.vpr {
+                if vertices.len() >= 2 * spec.vpr {
+                    rasterise_chunk(
+                        &vertices,
+                        vertices.len() / spec.vpr,
+                        spec.vpr,
+                        self.width,
+                        self.height,
+                        &mut rgba,
+                    );
+                }
+                if eof {
+                    if rows < 2 {
+                        return Err(ReaderError::Pdf("mesh needs at least two rows".into()));
+                    }
+                    return Ok(rgba);
+                }
+                // The next strip shares its first row with this one.
+                let last = vertices.len() - spec.vpr;
+                vertices.copy_within(last.., 0);
+                vertices.truncate(spec.vpr);
+            }
+            self.decoded_left = self
+                .decoded_left
+                .checked_sub(row.len())
+                .ok_or_else(|| ReaderError::Pdf("mesh page exceeds the decoding budget".into()))?;
+            input.read_exact(&mut row).map_err(invalid)?;
+            decode(&row, spec, ctm, &mut vertices);
+            rows += 1;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -695,12 +655,36 @@ fn blend_rgb(bm: MeshBlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
     }
 }
 
+struct Coverage<'a> {
+    kind: SMaskKind,
+    pixels: &'a [u8],
+    clip: Option<Rect>,
+    width: usize,
+}
+
+impl Coverage<'_> {
+    fn at(&self, i: usize) -> f32 {
+        let offset = i * 4;
+        let p = &self.pixels[offset..offset + 4];
+        let mut alpha = f32::from(p[3]) / 255.;
+        if self.kind == SMaskKind::Luminosity {
+            alpha *= lum([p[0], p[1], p[2]].map(|v| f32::from(v) / 255.));
+        }
+        if let Some(clip) = self.clip {
+            let x = (i % self.width) as f64;
+            let y = (i / self.width) as f64;
+            alpha *= clip.intersect(Rect::new(x, y, x + 1., y + 1.)).area() as f32;
+        }
+        alpha
+    }
+}
+
 fn composite_layer(
     dst: &mut [u8],
     src: &[u8],
     ca: f32,
     bm: MeshBlendMode,
-    smask: Option<(SMaskKind, &[u8])>,
+    smask: Option<Coverage<'_>>,
 ) {
     let n_px = dst.len() / 4;
     for i in 0..n_px {
@@ -709,48 +693,33 @@ fn composite_layer(
         if sa0 == 0.0 {
             continue;
         }
-        let mask_a = match smask {
-            None => 1.0,
-            Some((SMaskKind::Alpha, m)) => m[o + 3] as f32 / 255.0,
-            Some((SMaskKind::Luminosity, m)) => {
-                let ma = m[o + 3] as f32 / 255.0;
-                if ma == 0.0 {
-                    0.0
-                } else {
-                    let mr = m[o] as f32 / 255.0;
-                    let mg = m[o + 1] as f32 / 255.0;
-                    let mb = m[o + 2] as f32 / 255.0;
-                    (0.30 * mr + 0.59 * mg + 0.11 * mb) * ma
-                }
-            }
-        };
+        let mask_a = smask.as_ref().map_or(1., |mask| mask.at(i));
         let alpha = (sa0 * ca * mask_a).clamp(0.0, 1.0);
         if alpha <= 0.0 {
             continue;
         }
-        let cb = [
-            dst[o] as f32 / 255.0,
-            dst[o + 1] as f32 / 255.0,
-            dst[o + 2] as f32 / 255.0,
-        ];
-        let cs = [
-            src[o] as f32 / 255.0,
-            src[o + 1] as f32 / 255.0,
-            src[o + 2] as f32 / 255.0,
-        ];
-        let blended = blend_rgb(bm, cb, cs);
-        let inv = 1.0 - alpha;
-        dst[o] = ((inv * cb[0] + alpha * blended[0]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        dst[o + 1] = ((inv * cb[1] + alpha * blended[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        dst[o + 2] = ((inv * cb[2] + alpha * blended[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        dst[o + 3] = 255;
+        // §11.3.3. The canvas is premultiplied. Only the fraction of
+        // the source overlapping an existing backdrop uses the blend mode.
+        let a = f32::from(dst[o + 3]);
+        let mut color = [src[o], src[o + 1], src[o + 2]].map(f32::from);
+        if a > 0. && bm != MeshBlendMode::Normal {
+            let cb = [dst[o], dst[o + 1], dst[o + 2]].map(|v| f32::from(v) / a);
+            let blended = blend_rgb(bm, cb, color.map(|v| v / 255.));
+            for (c, b) in color.iter_mut().zip(blended) {
+                *c = (1. - a / 255.) * *c + a * b;
+            }
+        }
+        for (v, c) in dst[o..o + 3].iter_mut().zip(color) {
+            *v = ((1. - alpha) * f32::from(*v) + alpha * c + 0.5) as u8;
+        }
+        dst[o + 3] = ((1. - alpha) * a + alpha * 255. + 0.5) as u8;
     }
 }
 
 /// Inspect a `/SMask` Form XObject to see if it paints a single shading with a
 /// transform (returns `(shading_name, form_ctm)`).
 fn parse_smask_form_shading(form: &Stream<'_>) -> Option<(Vec<u8>, Affine)> {
-    let decoded = form.decoded().ok()?;
+    let decoded = limited_bytes(form.clone(), 1 << 20)?;
     let mut ctm = Affine::IDENTITY;
     let mut stack = Vec::new();
     let mut found: Option<(Vec<u8>, Affine)> = None;
@@ -779,10 +748,104 @@ fn parse_smask_form_shading(form: &Stream<'_>) -> Option<(Vec<u8>, Affine)> {
                 }
                 found = Some((s.0.as_ref().to_vec(), ctm));
             }
-            _ => {}
+            TypedInstruction::BeginMarkedContentWithProperties(bdc)
+                if is_plain_marked_content(bdc.0, bdc.1) => {}
+            TypedInstruction::BeginMarkedContent(_) | TypedInstruction::EndMarkedContent(_) => {}
+            _ => return None,
         }
     }
     found
+}
+
+fn has_defaults(resources: &Dict<'_>) -> bool {
+    resources
+        .get::<Dict<'_>>(keys::COLORSPACE)
+        .is_some_and(|spaces| {
+            [b"DefaultGray".as_slice(), b"DefaultRGB", b"DefaultCMYK"]
+                .iter()
+                .any(|name| spaces.contains_key(name))
+        })
+}
+
+impl<'a> MeshMask<'a> {
+    fn new(mask: &Dict<'a>, ctm: Affine) -> Option<Self> {
+        // §11.6.2. The transform in effect when gs installs the mask is
+        // independent of the transform of any subsequent paint operation.
+        let kind = match mask.get::<Name<'_>>(keys::S)?.as_ref() {
+            b"Alpha" => SMaskKind::Alpha,
+            b"Luminosity" => SMaskKind::Luminosity,
+            _ => return None,
+        };
+        if mask.contains_key(b"BC")
+            || (mask.contains_key(b"TR") && mask.get::<Name<'_>>(b"TR")?.as_ref() != b"Identity")
+        {
+            return None;
+        }
+        let form = mask.get::<Stream<'_>>(keys::G)?;
+        let dict = form.dict();
+        let group = dict.get::<Dict<'_>>(keys::GROUP)?;
+        if dict.contains_key(keys::OC)
+            || group.get::<Name<'_>>(keys::S)?.as_ref() != b"Transparency"
+            || (kind == SMaskKind::Luminosity
+                && !matches!(
+                    group.get::<Name<'_>>(keys::CS)?.as_ref(),
+                    b"DeviceRGB" | b"DeviceGray"
+                ))
+        {
+            return None;
+        }
+        let matrix = if dict.contains_key(keys::MATRIX) {
+            affine_from_pdf_array(&dict.get::<Array<'_>>(keys::MATRIX)?)?
+        } else {
+            Affine::IDENTITY
+        };
+        let base = ctm * matrix;
+        let [a, b, c, d, _, _] = base.as_coeffs();
+        if !(b == 0. && c == 0. || a == 0. && d == 0.) {
+            return None; // An axis-aligned bounding box would expose the corners.
+        }
+        let [x0, y0, x1, y1] = dict.get::<[f64; 4]>(keys::BBOX)?;
+        let bounds = base.transform_rect_bbox(Rect::new(x0, y0, x1, y1).abs());
+        let resources = dict.get::<Dict<'_>>(keys::RESOURCES)?;
+        if !bounds.is_finite() || has_defaults(&resources) {
+            return None;
+        }
+        let (name, inner) = parse_smask_form_shading(&form)?;
+        let stream = resources
+            .get::<Dict<'_>>(keys::SHADING)?
+            .get::<Stream<'_>>(&name)?;
+        parse_type5_spec(stream.dict())?;
+        Some(Self {
+            kind,
+            stream,
+            ctm: base * inner,
+            bounds,
+        })
+    }
+}
+
+impl<'a> MeshExtGState<'a> {
+    fn apply(&mut self, dict: &Dict<'a>, ctm: Affine) -> Option<()> {
+        if let Some(ca) = dict.get::<f32>(keys::CA_NS) {
+            self.ca = ca.clamp(0., 1.);
+        }
+        if dict.contains_key(keys::BM) {
+            self.bm = MeshBlendMode::from_name(&dict.get::<Name<'_>>(keys::BM)?)?;
+        }
+        let tr = dict.get::<Object<'_>>(b"TR2").or_else(|| dict.get(b"TR"));
+        if tr.is_some_and(
+            |o| !matches!(o, Object::Name(n) if matches!(n.as_ref(), b"Identity" | b"Default")),
+        ) {
+            return None;
+        }
+        match dict.get::<Object<'_>>(keys::SMASK) {
+            Some(Object::Dict(mask)) => self.smask = Some(MeshMask::new(&mask, ctm)?),
+            Some(Object::Name(n)) if n.as_ref() == b"None" => self.smask = None,
+            None => {}
+            _ => return None,
+        }
+        Some(())
+    }
 }
 
 /// Fast-path renderer for pages whose content paints large Type 5 Gouraud
@@ -793,19 +856,22 @@ pub(crate) fn try_render_gouraud_mesh_page(
     width: u32,
     height: u32,
 ) -> Result<Option<Raster>> {
-    let Some(res_dict) = page.raw().get::<Dict<'_>>(keys::RESOURCES) else {
+    let Some(res_dict) = crate::pdf::inherited::<Dict<'_>>(page, keys::RESOURCES) else {
         return Ok(None);
     };
     let Some(shadings_dict) = res_dict.get::<Dict<'_>>(keys::SHADING) else {
         return Ok(None);
     };
 
-    // Check whether the page has at least one large Type 5 Gouraud mesh.
+    // Small CMYK meshes need the same §10.3.5 conversion as large ones.
+    if has_defaults(&res_dict) {
+        return Ok(None);
+    }
     let mut has_large_type5 = false;
     for key in shadings_dict.keys() {
         if let Some(Object::Stream(s)) = shadings_dict.get::<Object<'_>>(key.as_ref()) {
             if let Some(spec) = parse_type5_spec(s.dict()) {
-                if spec.vpr >= STREAMING_MESH_MIN_VPR {
+                if spec.vpr >= STREAMING_MESH_MIN_VPR || spec.cs == MeshColorSpace::Cmyk {
                     has_large_type5 = true;
                     break;
                 }
@@ -816,32 +882,27 @@ pub(crate) fn try_render_gouraud_mesh_page(
         return Ok(None);
     }
 
-    let gs_dict = res_dict.get::<Dict<'_>>(keys::EXT_G_STATE);
-
-    // Walk page content operations; bail cleanly if unsupported draw ops appear.
-    #[derive(Clone)]
-    struct DrawOp {
-        shading_name: Vec<u8>,
+    // Keep the source of a mask with its graphics state. Later gs
+    // operators need not mention that mask again.
+    struct DrawOp<'a> {
+        stream: Stream<'a>,
+        spec: Type5Spec,
         ctm: Affine,
-        gs: MeshExtGState,
-        smask_form_ptr: Option<(Vec<u8>, Vec<u8>)>, // (gs_name, shading_name_in_form)
+        gs: MeshExtGState<'a>,
     }
 
     let mut ctm = base_transform;
     let mut gs = MeshExtGState::default();
-    let mut cur_gs_name: Option<Vec<u8>> = None;
-    let mut stack: Vec<(Affine, MeshExtGState, Option<Vec<u8>>)> = Vec::new();
-    let mut draws: Vec<DrawOp> = Vec::new();
+    let mut stack = Vec::new();
+    let mut draws = Vec::new();
 
     let mut iter = page.typed_operations();
     while let Some(op) = iter.next() {
         match op {
-            TypedInstruction::SaveState(_) => stack.push((ctm, gs.clone(), cur_gs_name.clone())),
+            TypedInstruction::SaveState(_) => stack.push((ctm, gs.clone())),
             TypedInstruction::RestoreState(_) => {
-                if let Some((m, g, gn)) = stack.pop() {
-                    ctm = m;
-                    gs = g;
-                    cur_gs_name = gn;
+                if let Some(state) = stack.pop() {
+                    (ctm, gs) = state;
                 }
             }
             TypedInstruction::Transform(t) => {
@@ -855,72 +916,35 @@ pub(crate) fn try_render_gouraud_mesh_page(
                 ]);
             }
             TypedInstruction::SetGraphicsState(name) => {
-                let gname = name.0.as_ref().to_vec();
-                cur_gs_name = Some(gname.clone());
-                if let Some(gdict) = gs_dict
-                    .as_ref()
-                    .and_then(|d| d.get::<Dict<'_>>(gname.as_slice()))
-                {
-                    if let Some(ca) = gdict.get::<f32>(keys::CA_NS) {
-                        gs.ca = ca;
-                    }
-                    match gdict.get::<Object<'_>>(keys::BM) {
-                        None => {}
-                        Some(Object::Name(bm)) => match MeshBlendMode::from_name(bm.as_ref()) {
-                            Some(mode) => gs.bm = mode,
-                            None => return Ok(None),
-                        },
-                        Some(_) => return Ok(None),
-                    }
-                    if let Some(sm) = gdict.get::<Dict<'_>>(keys::SMASK) {
-                        // A transfer function reshapes the mask; none is applied here.
-                        if !matches!(sm.get::<Object<'_>>(b"TR"), None | Some(Object::Name(_))) {
-                            return Ok(None);
-                        }
-                        let kind = match sm.get::<Name<'_>>(keys::S).as_ref().map(|n| n.as_ref()) {
-                            Some(b"Alpha") => SMaskKind::Alpha,
-                            _ => SMaskKind::Luminosity,
-                        };
-                        // The mask is whatever its group draws; without the
-                        // group there is no mask to apply.
-                        let Some(Object::Stream(form)) = sm.get::<Object<'_>>(keys::G) else {
-                            return Ok(None);
-                        };
-                        {
-                            let form_mat = form
-                                .dict()
-                                .get::<Array<'_>>(keys::MATRIX)
-                                .and_then(|a| affine_from_pdf_array(&a))
-                                .unwrap_or(Affine::IDENTITY);
-                            if let Some((sh_name, sh_ctm)) = parse_smask_form_shading(&form) {
-                                gs.smask = Some((kind, sh_name, base_transform * form_mat * sh_ctm));
-                            } else {
-                                return Ok(None);
-                            }
-                        }
-                    } else if gdict.get::<Name<'_>>(keys::SMASK).is_some() {
-                        gs.smask = None;
-                    }
-                }
-            }
-            TypedInstruction::Shading(s) => {
-                let sname = s.0.as_ref().to_vec();
-                let Some(Object::Stream(st)) = shadings_dict.get::<Object<'_>>(sname.as_slice())
-                else {
+                let Some(dict) = page.resources().get_ext_g_state(name.0) else {
                     return Ok(None);
                 };
-                if parse_type5_spec(st.dict()).is_none() {
+                if gs.apply(&dict, ctm).is_none() {
                     return Ok(None);
                 }
-                let sm_ref = gs
-                    .smask
-                    .as_ref()
-                    .and_then(|(_, sn, _)| cur_gs_name.clone().map(|gn| (gn, sn.clone())));
+            }
+            TypedInstruction::BeginMarkedContentWithProperties(bdc)
+                if !is_plain_marked_content(bdc.0, bdc.1) =>
+            {
+                return Ok(None)
+            }
+            TypedInstruction::Shading(s) => {
+                let Some(stream) = shadings_dict.get::<Stream<'_>>(s.0.as_ref()) else {
+                    return Ok(None);
+                };
+                let Some(spec) = parse_type5_spec(stream.dict()) else {
+                    return Ok(None);
+                };
+                if draws.len() > 4096 {
+                    return Err(ReaderError::Pdf(
+                        "mesh page exceeds the layer budget".into(),
+                    ));
+                }
                 draws.push(DrawOp {
-                    shading_name: sname,
+                    stream,
+                    spec,
                     ctm,
                     gs: gs.clone(),
-                    smask_form_ptr: sm_ref,
                 });
             }
             // Each mesh is composited over the whole page, so a page that
@@ -954,96 +978,75 @@ pub(crate) fn try_render_gouraud_mesh_page(
 
     let w = width as usize;
     let h = height as usize;
-    let mut canvas = vec![255u8; w * h * 4];
+    // §11.4.7. Composite the isolated page group onto paper last.
+    // For Normal alone, source-over is associative and paper can be
+    // included directly without storing intermediate alpha.
+    let isolated = draws.iter().any(|d| d.gs.bm != MeshBlendMode::Normal);
+    let mut canvas = vec![if isolated { 0 } else { 255 }; w * h * 4];
 
-    // Cache rendered shading layers by `(stream_ptr, ctm_bits)` so when a mesh
-    // is reused as an `/SMask` with the exact same transform (common in
-    // self-masked Gouraud compositions), it is only decoded & rasterised ONCE!
-    let mut layer_cache: HashMap<(usize, [u64; 6]), Vec<u8>> = HashMap::new();
-
-    for draw in &draws {
-        let Some(Object::Stream(stream)) =
-            shadings_dict.get::<Object<'_>>(draw.shading_name.as_slice())
-        else {
-            return Ok(None);
-        };
-        let Some(spec) = parse_type5_spec(stream.dict()) else {
-            return Ok(None);
-        };
-        let key = (
-            stream.raw_data().as_ptr() as usize,
-            draw.ctm.as_coeffs().map(f64::to_bits),
-        );
-        let layer = layer_cache
-            .entry(key)
-            .or_insert_with(|| rasterise_type5_shading(&stream, &spec, draw.ctm, w, h))
-            .clone();
-
-        let smask_buf: Option<(SMaskKind, Vec<u8>)> =
-            if let (Some((kind, sh_name, sm_ctm)), Some((gname, _))) =
-                (&draw.gs.smask, &draw.smask_form_ptr)
-            {
-                let form_stream = gs_dict
-                    .as_ref()
-                    .and_then(|d| d.get::<Dict<'_>>(gname.as_slice()))
-                    .and_then(|gd| gd.get::<Dict<'_>>(keys::SMASK))
-                    .and_then(|sm| sm.get::<Object<'_>>(keys::G));
-                let sh_obj = if let Some(Object::Stream(form)) = form_stream {
-                    form.dict()
-                        .get::<Dict<'_>>(keys::RESOURCES)
-                        .and_then(|r| r.get::<Dict<'_>>(keys::SHADING))
-                        .and_then(|sd| sd.get::<Object<'_>>(sh_name.as_slice()))
-                } else {
-                    None
-                };
-                // A mask that is not itself an eligible mesh is still a
-                // mask: the page goes to a renderer that can draw one.
-                let Some(Object::Stream(mstream)) = sh_obj else {
-                    return Ok(None);
-                };
-                {
-                    let Some(mspec) = parse_type5_spec(mstream.dict()) else {
-                        return Ok(None);
-                    };
-                    let mkey = (
-                        mstream.raw_data().as_ptr() as usize,
-                        sm_ctm.as_coeffs().map(f64::to_bits),
-                    );
-                    let mbuf = layer_cache
-                        .entry(mkey)
-                        .or_insert_with(|| rasterise_type5_shading(&mstream, &mspec, *sm_ctm, w, h))
-                        .clone();
-                    Some((*kind, mbuf))
-                }
-            } else {
-                None
+    let mut layers = Layers::new(w, h);
+    let view = Rect::new(0., 0., f64::from(width), f64::from(height));
+    for draw in draws {
+        let layer = layers.get(&draw.stream, &draw.spec, draw.ctm)?;
+        let mask_pixels;
+        let mask = if let Some(mask) = &draw.gs.smask {
+            let Some(spec) = parse_type5_spec(mask.stream.dict()) else {
+                return Ok(None);
             };
-
-        composite_layer(
-            &mut canvas,
-            &layer,
-            draw.gs.ca,
-            draw.gs.bm,
-            smask_buf.as_ref().map(|(k, b)| (*k, b.as_slice())),
-        );
+            mask_pixels = layers.get(&mask.stream, &spec, mask.ctm)?;
+            let bounds = mask.bounds.intersect(view);
+            Some(Coverage {
+                kind: mask.kind,
+                pixels: &mask_pixels,
+                clip: (bounds != view).then_some(bounds),
+                width: w,
+            })
+        } else {
+            None
+        };
+        composite_layer(&mut canvas, &layer, draw.gs.ca, draw.gs.bm, mask);
     }
 
+    if isolated {
+        canvas = crate::pdf::finish_page(canvas);
+    }
     Ok(Some(Raster::from_rgba(width, height, canvas)))
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod unit_tests {
     use super::*;
 
     #[test]
     fn gouraud_triangle_barycentric_interpolation() {
         let mut buf = vec![0u8; 10 * 10 * 4];
-        let v0 = Vertex { x: 0.0, y: 0.0, r: 1.0, g: 0.0, b: 0.0 };
-        let v1 = Vertex { x: 10.0, y: 0.0, r: 0.0, g: 1.0, b: 0.0 };
-        let v2 = Vertex { x: 0.0, y: 10.0, r: 0.0, g: 0.0, b: 1.0 };
+        let v0 = Vertex {
+            x: 0.0,
+            y: 0.0,
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+        };
+        let v1 = Vertex {
+            x: 10.0,
+            y: 0.0,
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+        };
+        let v2 = Vertex {
+            x: 0.0,
+            y: 10.0,
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+        };
         rasterise_tri_in_band(v0, v1, v2, 10, 0, 10, &mut buf);
         // Pixel (1, 1) is inside the triangle near v0 (mostly red).
-        let o = (1 * 10 + 1) * 4;
+        let o = (10 + 1) * 4;
         assert_eq!(buf[o + 3], 255);
         assert!(buf[o] > 150 && buf[o + 1] < 80 && buf[o + 2] < 80);
         // Pixel (9, 9) is outside the triangle.
@@ -1062,7 +1065,12 @@ mod tests {
             &src,
             0.8,
             MeshBlendMode::Hue,
-            Some((SMaskKind::Luminosity, &mask_black)),
+            Some(Coverage {
+                kind: SMaskKind::Luminosity,
+                pixels: &mask_black,
+                clip: None,
+                width: 1,
+            }),
         );
         assert_eq!(dst, vec![100, 100, 200, 255]);
 
@@ -1073,7 +1081,12 @@ mod tests {
             &src,
             0.8,
             MeshBlendMode::Hue,
-            Some((SMaskKind::Luminosity, &mask_white)),
+            Some(Coverage {
+                kind: SMaskKind::Luminosity,
+                pixels: &mask_white,
+                clip: None,
+                width: 1,
+            }),
         );
         // Hue changed from blue toward red while keeping similar luminosity.
         assert!(dst[0] > dst[2]);

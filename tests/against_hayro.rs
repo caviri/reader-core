@@ -8,10 +8,10 @@
 
 use std::sync::Arc;
 
-use hayro::hayro_interpret::InterpreterSettings;
+#[path = "../examples/support/mod.rs"]
+mod support;
 use hayro::hayro_syntax::Pdf;
-use hayro::vello_cpu::color::AlphaColor;
-use hayro::{RenderCache, RenderSettings};
+use hayro::RenderCache;
 use reader_core::pdf_fast::FastSessionCache;
 use reader_core::{FastPdf, Raster, RenderPath};
 
@@ -106,21 +106,12 @@ fn draw(pdf: &[u8], side: u32) -> Drawn {
     }
 }
 
-/// The same page from stock `hayro`, stretched to the same pixels.
+/// The same page from stock `hayro`, fitted at the same scale.
 fn hayro_reference(pdf: &[u8], width: u32, height: u32) -> Vec<u8> {
     let doc = Pdf::new(Arc::new(pdf.to_vec())).expect("hayro opens the document");
     let pages = doc.pages();
     let page = pages.first().expect("page one");
-    let (wpt, hpt) = page.render_dimensions();
-    let settings = RenderSettings {
-        x_scale: width as f32 / wpt,
-        y_scale: height as f32 / hpt,
-        width: u16::try_from(width).ok(),
-        height: u16::try_from(height).ok(),
-        bg_color: AlphaColor::from_rgba8(0xFF, 0xFF, 0xFF, 0xFF),
-    };
-    let cache = RenderCache::new();
-    hayro::render(page, &cache, &InterpreterSettings::default(), &settings)
+    support::render(page, &RenderCache::new(), width, height)
         .data_as_u8_slice()
         .to_vec()
 }
@@ -201,7 +192,11 @@ fn a_clipped_function_shading_stays_inside_its_clip() {
         red_function_shading(),
     );
     let drawn = draw(&pdf, 400);
-    assert_ne!(drawn.path, Some(RenderPath::PsShading));
+    assert_eq!(drawn.path, Some(RenderPath::PsShading));
+    for (p, colour) in [(49.75, WHITE), (50.25, RED), (149.75, RED), (150.25, WHITE)] {
+        assert_eq!(drawn.at((p, 100.), SQUARE), colour, "x = {p}");
+        assert_eq!(drawn.at((100., p), SQUARE), colour, "y = {p}");
+    }
     assert_near(drawn.at((100.0, 100.0), SQUARE), RED, "inside the clip");
     assert_near(drawn.at((10.0, 10.0), SQUARE), WHITE, "outside the clip");
     assert!(off_from_hayro(&pdf, &drawn) < 1.0);
@@ -347,7 +342,7 @@ fn a_diamond_in_a_pattern_is_not_drawn_as_its_bounding_box() {
     let pdf =
         nested_pattern("1 1 0 rg 0 0 100 100 re f 0 0 1 rg 70 50 m 90 70 l 70 90 l 50 70 l h f");
     let drawn = draw(&pdf, 400);
-    assert_ne!(drawn.path, Some(RenderPath::NestedTiling));
+    assert_eq!(drawn.path, Some(RenderPath::NestedTiling));
     assert_near(
         drawn.at(in_leaf_cell(70.0, 70.0), SHEET),
         BLUE,
@@ -361,10 +356,35 @@ fn a_diamond_in_a_pattern_is_not_drawn_as_its_bounding_box() {
 }
 
 #[test]
+fn a_cell_keeps_curves_open_subpaths_and_both_fill_rules() {
+    // Two open paths describe the corners of a leaf, followed by a
+    // rectangular cutout. The curved path is deliberately not a circle.
+    for (op, cutout) in [("f*", "60 60 20 20 re"), ("f", "80 60 -20 20 re")] {
+        let pdf = nested_pattern(&format!(
+            "1 1 0 rg 0 0 100 100 re f 0 0 1 rg \
+             10 10 10 20 re 25 40 m 5 55 l 20 75 l \
+             40 40 m 65 30 95 30 95 55 c 95 95 72 95 v 40 95 40 70 y \
+             {cutout} {op}"
+        ));
+        let drawn = draw(&pdf, 400);
+        assert_eq!(drawn.path, Some(RenderPath::NestedTiling));
+        let at = |x, y| drawn.at(in_leaf_cell(x, y), SHEET);
+        assert_near(at(70., 70.), YELLOW, "cutout in the leaf");
+        assert_near(at(50., 64.), BLUE, "filled leaf");
+        assert_near(at(40., 92.), YELLOW, "outside the curved edge");
+        assert_near(at(14., 55.), BLUE, "implicitly closed triangle");
+        assert!(
+            off_from_hayro(&pdf, &drawn) < 2.,
+            "the contours match at all four levels"
+        );
+    }
+}
+
+#[test]
 fn a_pattern_with_gaps_shows_what_is_behind_it() {
     let pdf = nested_pattern("0 0 1 rg 50 50 40 40 re f");
     let drawn = draw(&pdf, 400);
-    assert_ne!(drawn.path, Some(RenderPath::NestedTiling));
+    assert_eq!(drawn.path, Some(RenderPath::NestedTiling));
     assert_near(
         drawn.at(in_leaf_cell(70.0, 70.0), SHEET),
         BLUE,
@@ -375,6 +395,188 @@ fn a_pattern_with_gaps_shows_what_is_behind_it() {
         GREEN,
         "where no level paints, the page beneath",
     );
+}
+
+#[test]
+fn clipping_inside_a_nested_pattern_still_reaches_the_general_renderer() {
+    let pdf =
+        nested_pattern("1 1 0 rg 0 0 100 100 re f 50 50 40 40 re W n 0 0 1 rg 0 0 100 100 re f");
+    let drawn = draw(&pdf, 400);
+    assert_ne!(drawn.path, Some(RenderPath::NestedTiling));
+    assert_near(drawn.at(in_leaf_cell(70., 70.), SHEET), BLUE, "inside");
+    assert_near(drawn.at(in_leaf_cell(20., 20.), SHEET), YELLOW, "outside");
+}
+
+#[test]
+fn a_magnified_pattern_keeps_its_form_origin_and_scale() {
+    // Each child is one third the size of its parent. In the form the
+    // final motif has a period of 20, despite a root matrix too large
+    // for a decimal parser that accumulates the mantissa in a u64.
+    let levels = 45;
+    let scale = 3u128.pow(levels);
+    let mut objects = vec![stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 120] /Matrix [2 0 0 1 52 36] \
+         /Resources << /Pattern << /Weave 6 0 R >> >>",
+        b"0.5 0 0 0.5 0 0 cm /Pattern cs /Weave scn 0 0 200 240 re f",
+    )];
+    for i in 0..=levels {
+        let factor = if i == 0 {
+            format!("{scale}.0")
+        } else {
+            "0.3333333333333333".to_string()
+        };
+        let (resources, content) = if i == levels {
+            (
+                "<< >>".to_string(),
+                "1 1 0 rg -10 -10 20 20 re f 0 0 1 rg -7 -7 m 7 -7 l 0 7 l f",
+            )
+        } else {
+            (
+                format!("<< /Pattern << /Inner {} 0 R >> >>", 7 + i),
+                "/Pattern cs /Inner scn -10 -10 20 20 re f",
+            )
+        };
+        objects.push(stream(
+            &format!(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 /BBox [-10 -10 10 10] \
+                 /XStep 20 /YStep 20 /Matrix [{factor} 0 0 {factor} 0 0] /Resources {resources}"
+            ),
+            content.as_bytes(),
+        ));
+    }
+    let pdf = one_page(
+        (320, 256),
+        "<< /XObject << /Fabric 5 0 R >> >>",
+        "/Fabric Do",
+        objects,
+    );
+    let drawn = draw(&pdf, 320);
+    assert_eq!(drawn.path, Some(RenderPath::NestedTiling));
+    for (x, y) in [(92., 56.), (132., 76.), (172., 96.)] {
+        assert_near(drawn.at((x, y), (320, 256)), BLUE, "inside motif");
+        assert_near(drawn.at((x + 14., y), (320, 256)), YELLOW, "outside motif");
+    }
+    assert_near(drawn.at((40., 76.), (320, 256)), WHITE, "outside form");
+}
+
+#[test]
+fn a_minified_pattern_averages_only_the_visible_part_of_its_child() {
+    // The leaf is half red and half blue. Its blue half is hidden under
+    // an opaque green stripe in the parent. The stripes are too narrow to
+    // resolve, but no amount of zooming out should reveal the covered blue.
+    let mut levels = Vec::new();
+    for i in 0..4 {
+        let child = format!("/Pattern << /Fine {} 0 R >>", i + 6);
+        let resources = if i == 3 { "" } else { &child };
+        let matrix = if i == 0 {
+            ".005 0 0 .005 0 0"
+        } else {
+            "1 0 0 1 0 0"
+        };
+        let content = match i {
+            3 => "1 0 0 rg 0 0 10 20 re f 0 0 1 rg 10 0 10 20 re f",
+            2 => "/Pattern cs /Fine scn 0 0 20 20 re f 0 1 0 rg 10 0 10 20 re f",
+            _ => "/Pattern cs /Fine scn 0 0 20 20 re f",
+        };
+        levels.push(stream(
+            &format!(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] \
+                 /XStep 20 /YStep 20 /Matrix [{matrix}] /Resources << {resources} >>"
+            ),
+            content.as_bytes(),
+        ));
+    }
+    let media = (120, 120);
+    let pdf = one_page(
+        media,
+        "<< /Pattern << /Cloth 5 0 R >> >>",
+        "/Pattern cs /Cloth scn 0 0 120 120 re f",
+        levels,
+    );
+    let drawn = draw(&pdf, 120);
+    assert_eq!(drawn.path, Some(RenderPath::NestedTiling));
+    assert_near(drawn.at((45., 32.), media), [128, 128, 0], "stripe blend");
+}
+
+#[test]
+fn equal_sized_pattern_cells_keep_their_ink_and_paint_opacity() {
+    // Two coloured cells with identical dictionaries share the same
+    // nested background. Paint one again at half opacity, alongside a
+    // single sparse cell and a shallow repeating cell.
+    let cell = |child: u32, step: u32, contents: &str| {
+        let resources = if child == 0 {
+            String::new()
+        } else {
+            format!("/Pattern << /Below {child} 0 R >>")
+        };
+        stream(
+            &format!(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] \
+                 /XStep {step} /YStep {step} /Resources << {resources} >>"
+            ),
+            contents.as_bytes(),
+        )
+    };
+    let media = (160, 80);
+    let pdf = one_page(
+        media,
+        "<< /Pattern << /R#23#20#2F 5 0 R /B 6 0 R /Sparse 10 0 R /Shallow 11 0 R >> \
+         /ExtGState << /Half << /ca 0.5 >> >> >>",
+        "/Pattern cs /R#23#20#2F scn 0 40 80 40 re f /B scn 80 40 80 40 re f \
+         /Half gs /R#23#20#2F scn 40 0 40 40 re f /B scn 80 0 40 40 re f \
+         /Sparse scn 0 0 40 40 re f /Shallow scn 120 0 40 40 re f",
+        vec![
+            cell(
+                7,
+                20,
+                "/Pattern cs /Below scn 0 0 20 20 re f 1 0 0 rg 0 0 10 20 re f",
+            ),
+            cell(
+                7,
+                20,
+                "/Pattern cs /Below scn 0 0 20 20 re f 0 0 1 rg 0 0 10 20 re f",
+            ),
+            cell(8, 20, "/Pattern cs /Below scn 0 0 20 20 re f"),
+            cell(9, 20, "/Pattern cs /Below scn 0 0 20 20 re f"),
+            cell(0, 20, "1 1 0 rg 0 0 20 20 re f"),
+            cell(0, 5000, "0 0 1 rg 0 0 20 20 re f 1 0 0 rg 0 0 10 20 re f"),
+            cell(0, 20, "0 0 1 rg 0 0 20 20 re f 1 0 0 rg 0 0 10 20 re f"),
+        ],
+    );
+    let drawn = draw(&pdf, 320);
+    assert_eq!(drawn.path, Some(RenderPath::NestedTiling));
+    let at = |x, y| drawn.at((x, y), media);
+    assert_near(at(5., 50.), RED, "escaped resource name");
+    assert_near(at(85., 50.), BLUE, "same dictionary, different stream");
+    assert_near(at(95., 50.), YELLOW, "shared background");
+    for x in [5., 45., 125.] {
+        assert_near(at(x, 10.), [255, 127, 127], "opacity after overlap");
+    }
+    assert_near(at(85., 10.), [127, 127, 255], "translucent blue");
+    assert_near(at(25., 10.), WHITE, "transparent gap");
+}
+
+#[test]
+fn a_sparse_pattern_keeps_vector_detail_and_both_clips() {
+    // A hairline and a colour swatch, rotated a quarter-turn. Only the
+    // second cell reaches the page. Space between cells is not image data.
+    let pdf = one_page(
+        (256, 256),
+        "<< /Pattern << /Grid 5 0 R >> >>",
+        "/Pattern cs /Grid scn 0 0 256 256 re 120 20 20 120 re f*",
+        vec![stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [5 10 155 115] \
+             /XStep 4000 /YStep -5000 /Matrix [0 1 -1 0 180 -4000] /Resources << >>",
+            b"0 0 1 rg 25 0 20 150 re f 1 0 0 RG 1 w 80 0 m 80 150 l S",
+        )],
+    );
+    let drawn = draw(&pdf, 512);
+    let at = |x, y| drawn.at((x, y), (256, 256));
+    assert_near(at(100., 80.), RED, "one-point rule");
+    assert_near(at(100., 81.), WHITE, "next to the rule");
+    assert_near(at(100., 30.), BLUE, "cell interior");
+    assert_near(at(55., 30.), WHITE, "outside the cell box");
+    assert_near(at(130., 30.), WHITE, "even-odd hole in the page path");
 }
 
 // ---------------------------------------------------------------------------

@@ -10,8 +10,9 @@ use std::borrow::Cow;
 
 use flate2::{Decompress, FlushDecompress, Status};
 use hayro::hayro_syntax::object::dict::keys;
-use hayro::hayro_syntax::object::{Name, Object, Stream};
+use hayro::hayro_syntax::object::{Array, MaybeRef, Name, Object, Stream};
 use hayro::hayro_syntax::page::Page;
+use hayro::hayro_syntax::xref::XRef;
 
 use super::{
     effective_flate_stream_limit, FLATE_EXPANSION_BOUND, MASSIVE_STREAM_BYTES,
@@ -19,18 +20,84 @@ use super::{
 };
 use crate::{ReaderError, Result};
 
+/// A page program is required to interpret every subsequent graphics
+/// operation. The general decoder drops unknown names from a filter
+/// chain, which could make encoded bytes look like a drawing program.
+/// Check the declared stages against the same decoder before use. This
+/// does not require decoding unrelated streams (e.g. metadata).
+pub(super) fn check_content_filters(stream: &Stream<'_>) -> Result<()> {
+    let dict = stream.dict();
+    let entry = dict
+        .get::<Object<'_>>(keys::F)
+        .filter(|o| !matches!(o, Object::Null(_)))
+        .or_else(|| dict.get::<Object<'_>>(keys::FILTER));
+    let invalid = || ReaderError::Pdf("unsupported page content filter chain".into());
+    let count = match entry {
+        None | Some(Object::Null(_)) => return Ok(()),
+        // Avoid collecting parameters for the most common case.
+        Some(Object::Name(name)) if matches!(name.as_ref(), b"Fl" | b"FlateDecode") => {
+            return Ok(())
+        }
+        Some(Object::Name(name)) => {
+            if stream.filters().len() != 1 {
+                // Keep document-supplied bytes out of log control sequences.
+                if name.len() <= 64
+                    && name
+                        .iter()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+                {
+                    return Err(ReaderError::Pdf(format!(
+                        "unsupported page content filter {name}"
+                    )));
+                }
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        Some(Object::Array(array)) => array.raw_iter().take(33).count(),
+        _ => return Err(invalid()),
+    };
+    if count > 32 || stream.filters().len() != count {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// Resolving an array with a typed iterator can stop at the first
+// unreadable member. A prefix is never a complete page. Keep explicit
+// nulls harmless, but signal an unresolved object to the caller.
+pub(super) fn members<'a>(
+    array: &Array<'a>,
+    xref: &'a XRef,
+) -> impl Iterator<Item = Option<Stream<'a>>> + 'a {
+    array.raw_iter().filter_map(move |object| {
+        let resolved = match object {
+            MaybeRef::NotRef(value) => Some(value),
+            MaybeRef::Ref(id) => xref.get::<Object<'_>>(id.into()),
+        };
+        match resolved {
+            Some(Object::Null(_)) => None,
+            Some(Object::Stream(s)) => Some(Some(s)),
+            _ => Some(None),
+        }
+    })
+}
+
 const WINDOW: usize = 256 * 1024;
 const MAX_PARTS: usize = 4096;
+pub(super) const MIN_PIPELINED_FLATE_BYTES: usize = 8 * 1024 * 1024;
 
-struct Part<'a> {
-    data: Cow<'a, [u8]>,
-    flate: bool,
+pub(super) struct Part<'a> {
+    pub(super) data: Cow<'a, [u8]>,
+    pub(super) flate: bool,
 }
 
 impl<'a> Part<'a> {
     fn new(stream: Stream<'a>) -> Option<Self> {
         let dict = stream.dict();
-        if dict.get::<Object<'_>>(b"F").is_some() {
+        // The decoder accepts abbreviated filter names as well. Do not
+        // ignore a predictor or external-file filter it would have used.
+        if dict.contains_key(keys::F) || dict.contains_key(keys::DP) {
             return None;
         }
         let is_flate = |name: &Name<'_>| matches!(name.as_ref(), b"FlateDecode" | b"Fl");
@@ -78,6 +145,27 @@ impl<'a> Part<'a> {
     }
 }
 
+/// Decode a byte-valued object without first allocating its entire
+/// expansion. Use the page reader's filter checks and checksum handling.
+pub(crate) fn limited_bytes(stream: Stream<'_>, limit: usize) -> Option<Vec<u8>> {
+    let part = Part::new(stream)?;
+    if !part.flate {
+        return (part.data.len() <= limit).then(|| part.data.into_owned());
+    }
+    let source = Input {
+        parts: vec![part],
+        limit: limit as u64,
+    };
+    let mut bytes = Vec::new();
+    source
+        .decode(|chunk| {
+            bytes.extend_from_slice(chunk);
+            true
+        })
+        .ok()?
+        .then_some(bytes)
+}
+
 pub(super) struct Input<'a> {
     parts: Vec<Part<'a>>,
     limit: u64,
@@ -97,10 +185,8 @@ impl<'a> Input<'a> {
         match page.raw().get::<Object<'_>>(keys::CONTENTS)? {
             Object::Stream(s) => parts.push(Part::new(s)?),
             Object::Array(a) => {
-                for item in a.iter::<Object<'_>>() {
-                    let Object::Stream(s) = item else {
-                        return None;
-                    };
+                for item in members(&a, page.xref()) {
+                    let s = item?;
                     if parts.len() == MAX_PARTS {
                         return None;
                     }
@@ -117,7 +203,11 @@ impl<'a> Input<'a> {
             let ratio = if p.flate { FLATE_EXPANSION_BOUND } else { 1 };
             n.saturating_add(1 + p.data.len() as u64 * ratio)
         });
-        if size < MASSIVE_STREAM_BYTES as u64 / 2 && upper <= MAX_SAFE_CONTENT_STREAM_BYTES {
+        let large_array = parts.len() > 1 && size >= MIN_PIPELINED_FLATE_BYTES as u64;
+        if !large_array
+            && size < MASSIVE_STREAM_BYTES as u64 / 2
+            && upper <= MAX_SAFE_CONTENT_STREAM_BYTES
+        {
             return None;
         }
 
@@ -128,9 +218,23 @@ impl<'a> Input<'a> {
         let limit = if parts.iter().any(|p| p.flate) {
             effective_flate_stream_limit(size.min(usize::MAX as u64) as usize, 2 << 30)
         } else {
-            size.max(MAX_SAFE_CONTENT_STREAM_BYTES).min(2 << 30)
+            // The decoder emits one space between adjacent members, even
+            // if the same stream object occurs more than once.
+            size.saturating_add(parts.len().saturating_sub(1) as u64)
+                .clamp(MAX_SAFE_CONTENT_STREAM_BYTES, 2 << 30)
         };
         Some(Self { parts, limit })
+    }
+
+    /// The parallel decoder and its sequential fallback must agree on the
+    /// filters, predictor and order of every part of the same page program.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn parallel_parts(&self) -> Option<&[Part<'a>]> {
+        if matches!(self.parts.as_slice(), [part] if !part.flate) {
+            return None;
+        }
+        let bytes = self.parts.iter().map(|p| p.data.len() as u64).sum::<u64>();
+        (bytes >= MIN_PIPELINED_FLATE_BYTES as u64).then_some(&self.parts)
     }
 
     /// The consumer returns false as soon as it needs the general renderer.
@@ -223,11 +327,122 @@ mod tests {
         }
     }
 
+    fn content_document(contents: &str, filters: &str, raw: &str) -> Vec<u8> {
+        use crate::pdf_fast::test_pdf::{document, stream};
+        document(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Count 2 /Kids [3 0 R 8 0 R] /MediaBox [0 0 40 40] /Resources << >> >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /Contents {contents} >>"),
+            stream(filters,raw),
+            stream("", "0 0 1 rg 0 0 40 40 re f"),
+            "[ /ASCIIHexDecode 7 0 R ]".into(),
+            "/Future#44ecode".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Metadata 4 0 R >>".into(),
+        ])
+    }
+
+    #[test]
+    fn unknown_filters_do_not_turn_encoded_data_into_a_valid_page_program() {
+        for (contents, filters) in [
+            ("4 0 R", "/Filter /Future#44ecode"),
+            ("[5 0 R 4 0 R]", "/Filter 6 0 R"),
+            ("[4 0 R 5 0 R]", "/Filter [/Unknown /ASCIIHexDecode]"),
+            ("4 0 R", "/Filter /Unsupported#0AName"),
+        ] {
+            let bytes = content_document(contents, filters, "0 0 40 40 re f");
+            let mut ordinary = crate::EngineDoc::from_bytes(bytes.clone()).unwrap();
+            let mut streamed = crate::pdf_stream::StreamingPdf::from_bytes(bytes).unwrap();
+            let mut check = |page| [ordinary.render_fit(page, 80), streamed.render_fit(page, 80)];
+            for result in check(0) {
+                let message = result
+                    .err()
+                    .expect("unknown drawing filter was ignored")
+                    .to_string();
+                assert!(
+                    message.contains("unsupported") && message.contains("filter"),
+                    "{message}"
+                );
+                assert!(!message.contains('\n'));
+                if filters.contains("Future") {
+                    assert!(message.ends_with("filter /FutureDecode"));
+                }
+            }
+            for result in check(1) {
+                let image = result.unwrap();
+                assert_eq!(&image.rgba[..4], [0, 0, 255, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn only_null_or_undefined_contents_mean_no_drawing_program() {
+        for contents in ["4 0 R", "[5 0 R 4 0 R]"] {
+            // A truncated stream dictionary at a valid xref location.
+            // Keep all offsets intact, including the next page's objects.
+            let mut bytes = content_document(contents, "/Filter /FlateDecode", "abcdefgh");
+            let offset = memchr::memmem::find(&bytes, b">>\nstream").unwrap();
+            bytes[offset] = b' ';
+            let mut ordinary = crate::EngineDoc::from_bytes(bytes.clone()).unwrap();
+            let mut streamed = crate::pdf_stream::StreamingPdf::from_bytes(bytes).unwrap();
+            assert!(ordinary.render_fit(0, 80).is_err(), "direct {contents}");
+            assert!(streamed.render_fit(0, 80).is_err(), "streamed {contents}");
+            assert_eq!(
+                &ordinary.render_fit(1, 80).unwrap().rgba[..4],
+                [0, 0, 255, 255]
+            );
+        }
+        for contents in [
+            "null",
+            "99 0 R",
+            "4 1 R",
+            "[null]",
+            "[99 0 R]",
+            "[99 0 R 5 0 R]",
+        ] {
+            let bytes = content_document(contents, "", "");
+            let mut ordinary = crate::EngineDoc::from_bytes(bytes.clone()).unwrap();
+            let mut streamed = crate::pdf_stream::StreamingPdf::from_bytes(bytes).unwrap();
+            let expected = if contents.contains("5 0 R") {
+                [0, 0, 255, 255]
+            } else {
+                [255; 4]
+            };
+            for r in [ordinary.render_fit(0, 80), streamed.render_fit(0, 80)] {
+                assert_eq!(&r.unwrap().rgba[..4], expected, "{contents}");
+            }
+        }
+    }
+
+    #[test]
+    fn null_and_known_filters_preserve_contents_and_blank_pages() {
+        for (spec, body) in [
+            ("", "0 0 40 40 re f"),
+            ("/Filter null", "0 0 40 40 re f"),
+            ("/Filter /AHx", "3020302034302034302072652066>"),
+            ("/Filter [/ASCIIHexDecode]", "3020302034302034302072652066>"),
+        ] {
+            let pdf = content_document("4 0 R", spec, body);
+            let r = crate::FastPdf::open(pdf)
+                .unwrap()
+                .render_fit(0, 80)
+                .unwrap();
+            assert_eq!(&r.rgba[..4], [0, 0, 0, 255]);
+        }
+        let pdf = content_document("[]", "/Filter /IgnoreMe", "");
+        let r = crate::FastPdf::open(pdf)
+            .unwrap()
+            .render_fit(0, 80)
+            .unwrap();
+        assert!(r.rgba.iter().all(|&v| v == 255));
+    }
+
     #[test]
     fn predictors_and_filter_chains_stay_with_the_general_decoder() {
         use hayro::hayro_syntax::Pdf;
         for spec in [
             "/Filter /FlateDecode /DecodeParms << /Predictor 2 >>",
+            "/Filter /FlateDecode /DP << /Predictor 15 /Columns 4 >>",
+            "/F /Fl /Filter /FlateDecode",
             "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 12 >>]",
             "/Filter [/ASCII85Decode /FlateDecode] /DecodeParms [null null]",
         ] {
@@ -275,6 +490,91 @@ trailer << /Root 1 0 R /Size 5 >>
         assert_eq!(bytes, b"1 0 0 rg 20 20 4 4 re f");
         input.limit -= 1;
         assert!(input.read(|_| true).is_err());
+    }
+
+    #[test]
+    fn iso_sequential_reader_keeps_instructions_across_filters_and_parts() {
+        // Split the colour operands, rectangle, clip, close-and-stroke,
+        // text object and TJ array, always between complete lexical tokens.
+        let program = [
+            "q /DeviceRGB cs 1 0",
+            "0 scn 10 10 20",
+            "20 re W*",
+            "n 0 0 100 100 re f",
+            "Q 2 w 50 50 m 80 50 l 80 80 l",
+            "s BT /F",
+            "9 Tf 10 80 Td [(A)",
+            "-25 (B)] TJ ET",
+        ];
+        let whole = program.join(" ");
+        let source = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]\n\
+             /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >> endobj\n\
+             4 0 obj << /Length {} >> stream\n{whole}\nendstream\nendobj\n\
+             5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+             trailer << /Root 1 0 R >>\n%%EOF",
+            whole.len()
+        );
+        let pdf = hayro::hayro_syntax::Pdf::new(source.into_bytes()).unwrap();
+        let input = Input {
+            parts: program
+                .iter()
+                .enumerate()
+                .map(|(i, part)| {
+                    if i % 2 == 0 {
+                        compressed(part.as_bytes())
+                    } else {
+                        Part {
+                            data: Cow::Borrowed(part.as_bytes()),
+                            flate: false,
+                        }
+                    }
+                })
+                .collect(),
+            limit: whole.len() as u64,
+        };
+        let render = |source| {
+            let page = &pdf.pages()[0];
+            let base = super::super::page_to_device_affine(page, 1., 1.);
+            super::super::graphics::render(page, base, 100, 100, source, &crate::fonts::settings())
+                .unwrap()
+                .unwrap()
+                .rgba
+        };
+        let actual = render(Some(&input));
+        assert!(actual == render(None));
+        let pixel = |x, y| {
+            let offset = (y * 100usize + x) * 4;
+            &actual[offset..offset + 3]
+        };
+        assert_eq!(pixel(20, 80), [255, 0, 0]);
+        assert_eq!(pixel(40, 60), [255; 3]);
+        assert_eq!(pixel(65, 34), [0; 3]);
+    }
+
+    #[test]
+    fn iso_reused_raw_parts_budget_includes_each_separator() {
+        // Reuse a single borrowed stream to exercise the large-page allowance
+        // without materialising the combined page.
+        let len = 640 * 1024;
+        let count = 1024;
+        let data = " ".repeat(len);
+        let refs = "4 0 R ".repeat(count);
+        let source = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]\n\
+             /Resources << >> /Contents [{refs}] >> endobj\n\
+             4 0 obj << /Length {len} >> stream\n{data}\nendstream\nendobj\n\
+             trailer << /Root 1 0 R >>\n%%EOF"
+        );
+        let pdf = hayro::hayro_syntax::Pdf::new(source.into_bytes()).unwrap();
+        let input = Input::large(&pdf.pages()[0]).unwrap();
+        assert_eq!(input.limit, (count * len + count - 1) as u64);
     }
 
     #[test]

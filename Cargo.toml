@@ -2,7 +2,7 @@
 
 [package]
 name = "reader-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
@@ -24,23 +24,50 @@ name = "arena"
 path = "examples/arena.rs"
 
 [features]
-default = []
+default = ["unicode-fallback"]
+unicode-fallback = ["dep:dejavu", "dep:brotli", "dep:harfrust", "dep:skrifa", "dep:unicode-bidi"]
 wasm = ["dep:wasm-bindgen"]
+
+[build-dependencies]
+brotli = { version = "8", default-features = false, features = ["std"], optional = true }
+dejavu = { version = "2.37", optional = true }
+
+[dev-dependencies]
+dejavu = "2.37"
 
 [dependencies]
 blake3 = { version = "1.8.7", default-features = false, features = ["std"] }
+# The same safe, pure Rust decoder already used by hayro-cmap.
+brotli-decompressor = "5.0.3"
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+# Offline Unicode shaping and missing outlines.
+harfrust = { version = "0.16.2", optional = true }
+skrifa = { version = "0.50", optional = true }
+unicode-bidi = { version = "0.3.18", optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-hayro = "0.7.1"
-# The resampler `hayro` already links, named here so the session device can
-# shrink an image exactly as `hayro::render` does.
+hayro = "0.10.0"
+# Use the same encoding and glyph advances as the interpreter for form layout.
+hayro-font = "0.6"
+# Use the existing codec for JPX images with no supported colour specification.
+hayro-jpeg2000 = { version = "0.6", default-features = false }
+memchr = "2"
+# Validate sampled scan profiles with the same colour engine as Hayro.
+moxcms = "0.8"
+# Share Hayro's resampler for downsampling scans and stencil masks.
 pic-scale = { version = "0.7.9", default-features = false }
+# Read simple glyphs from damaged embedded TrueType subsets.
+read-fonts = "0.47"
+# Non-executing XHTML in PDF rich text values and markup annotations.
+roxmltree = { version = "0.21.3", default-features = false }
 thiserror = "2.0.20"
 wasm-bindgen = { version = "0.2.127", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Combine RFC 1950 checksums over the same parallel jobs used for rendering.
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 rayon = "1.12"
-vello_cpu = { version = "0.0.8", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
+vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
 
 [package.metadata.wasm-pack.profile.release]
 # Avoid older Binaryen wasm-opt (e.g. v108) corrupting multi-table externref exports;

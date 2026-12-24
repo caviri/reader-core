@@ -8,7 +8,7 @@
 use hayro::vello_cpu::color::PremulRgba8;
 use hayro::vello_cpu::kurbo::{BezPath, PathEl, Point};
 use hayro::vello_cpu::peniko::Fill;
-use hayro::vello_cpu::{Mask, Pixmap, RenderContext};
+use hayro::vello_cpu::{Mask, RenderContext};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
@@ -30,7 +30,7 @@ pub(crate) fn paint(
     let Some(pixels) = render(w.into(), h.into(), clips, colors) else {
         return false;
     };
-    crate::pdf::paint_patch(ctx, 0., 0., Pixmap::from_parts(pixels, w, h));
+    crate::pdf::paint_patch(ctx, 0., 0., crate::pdf::premul_pixmap(pixels, w, h));
     true
 }
 
@@ -527,11 +527,11 @@ mod tests {
         assert!(paint(&mut ctx, &clips, &[RED]));
         assert_eq!(*ctx.transform(), matrix);
         ctx.fill_rect(&Rect::new(4., 0., 10., 3.));
-        ctx.pop_clip_path();
+        ctx.pop_clip();
         ctx.fill_rect(&Rect::new(8., 0., 10., 8.));
-        let mut pixmap = Pixmap::new(12, 8);
+        let mut pixmap = hayro::vello_cpu::Pixmap::new(12, 8);
         ctx.flush();
-        ctx.render_to_pixmap(&mut Resources::new(), &mut pixmap);
+        ctx.render(&mut pixmap, &mut Resources::new());
         let row = pixmap.data();
         assert_eq!(row[0].to_u8_array(), [255, 0, 0, 255]);
         assert_eq!(row[5].to_u8_array(), [0, 0, 255, 255]);
@@ -553,9 +553,9 @@ mod tests {
         assert!(!paint(&mut ctx, &clips, &[RED, GREEN]));
         assert!(!paint(&mut ctx, &clips, &[RED]));
         assert!(!paint(&mut ctx, &clips, &[RED, [f32::NAN; 3]]));
-        let mut pixmap = Pixmap::new(11, 12);
+        let mut pixmap = hayro::vello_cpu::Pixmap::new(11, 12);
         ctx.flush();
-        ctx.render_to_pixmap(&mut Resources::new(), &mut pixmap);
+        ctx.render(&mut pixmap, &mut Resources::new());
         assert!(pixmap.data().iter().all(|pixel| pixel.a == 0));
     }
 }

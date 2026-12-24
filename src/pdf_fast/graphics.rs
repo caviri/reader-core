@@ -61,6 +61,7 @@ pub(super) fn render(
     width: u32,
     height: u32,
     input: Option<&Input<'_>>,
+    settings: &InterpreterSettings,
 ) -> Result<Option<Raster>> {
     let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
         return Ok(None);
@@ -73,7 +74,7 @@ pub(super) fn render(
     {
         return Ok(None);
     }
-    let mut renderer = Renderer::new(page, base, w, h);
+    let mut renderer = Renderer::new(page, base, w, h, settings.clone());
     let accepted = if let Some(input) = input {
         input.read(|chunk| renderer.feed(chunk))?
     } else {
@@ -137,6 +138,7 @@ struct Renderer<'p, 'a> {
     form_bytes: u64,
     repeated_form_bytes: u64,
     cache: InterpreterCache<'a>,
+    settings: InterpreterSettings,
     canvas: Canvas,
     state: State,
     stack: Vec<State>,
@@ -147,11 +149,19 @@ struct Renderer<'p, 'a> {
     window: Vec<u8>,
     text: Vec<u8>,
     in_text: bool,
+    pending_font: bool,
+    font_reads: super::work_limits::FontReads,
     labels: Labels,
 }
 
 impl<'p, 'a> Renderer<'p, 'a> {
-    fn new(page: &'p Page<'a>, base: Affine, w: u16, h: u16) -> Self {
+    fn new(
+        page: &'p Page<'a>,
+        base: Affine,
+        w: u16,
+        h: u16,
+        settings: InterpreterSettings,
+    ) -> Self {
         let mut canvas = Canvas::new(w, h);
         push_crop_clip_if_needed(page, base, w.into(), h.into(), &mut canvas);
         let mut state = State::default();
@@ -166,6 +176,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
             form_bytes: 0,
             repeated_form_bytes: 0,
             cache: InterpreterCache::new(),
+            settings,
             canvas,
             state,
             stack: Vec::new(),
@@ -176,6 +187,8 @@ impl<'p, 'a> Renderer<'p, 'a> {
             window: Vec::new(),
             text: Vec::new(),
             in_text: false,
+            pending_font: false,
+            font_reads: super::work_limits::FontReads::default(),
             labels: Labels::new(),
         }
     }
@@ -423,8 +436,9 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 // Fast inline numeric array parser for simple `[a b ...]` dash
                 // patterns; falls back to `TypedIter` if comments or non-simple
                 // tokens appear inside the array.
-                let pattern = if let Some(inner) =
-                    arr_bytes.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"]"))
+                let pattern = if let Some(inner) = arr_bytes
+                    .strip_prefix(b"[")
+                    .and_then(|s| s.strip_suffix(b"]"))
                 {
                     let mut fast = Vec::new();
                     let mut pos = 0usize;
@@ -618,11 +632,12 @@ impl<'p, 'a> Renderer<'p, 'a> {
         let stack = std::mem::take(&mut self.stack);
         let mut outer = None;
         if let Some(own) = dict.get::<Dict<'a>>(keys::RESOURCES) {
-            let own = Resources::from_parent(own, self.resources.clone());
+            let own = Resources::new(own);
             if remaps_device_colors(&own) {
                 return None;
             }
             outer = Some(std::mem::replace(&mut self.resources, own));
+            self.font_reads.change_scope();
             self.labels.forget();
             self.state.font_is_foreign = !self.state.font.is_empty();
         }
@@ -657,6 +672,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
 
         if let Some(outer) = outer {
             self.resources = outer;
+            self.font_reads.change_scope();
             self.labels.forget();
         }
         self.stack = stack;
@@ -713,13 +729,25 @@ impl<'p, 'a> Renderer<'p, 'a> {
             (b"BT", None, []) if !self.in_text && self.path.is_empty() && self.clip.is_none() => {
                 self.in_text = true;
                 self.labels.begin();
-                self.text.extend_from_slice(&self.state.font);
+                self.pending_font = !self.state.font.is_empty();
                 for setting in &self.state.text_settings {
                     self.text.extend_from_slice(setting);
                 }
             }
             (b"ET", None, []) if self.in_text => self.in_text = false,
-            (b"Tf" | b"TL" | b"Tc" | b"Tw" | b"Tz" | b"Ts", ..) => {
+            (b"Tf", ..) => {
+                // Tf sets a pair of text-state values. No operator in this
+                // subset reads them until a show, and ET leaves them intact.
+                // Do not resolve (or even buffer) a superseded selection.
+                if !self.state.font_is_foreign && self.state.font.strip_suffix(b"\n") == Some(raw) {
+                    return Some(());
+                }
+                self.text_setting(op, object, args, raw)?;
+                self.pending_font = true;
+                self.labels.observe(op, args, 0..0);
+                return Some(());
+            }
+            (b"TL" | b"Tc" | b"Tw" | b"Tz" | b"Ts", ..) => {
                 self.text_setting(op, object, args, raw)?;
             }
             // Also sets the leading to -ty. As a setting it is replayed ahead
@@ -733,6 +761,14 @@ impl<'p, 'a> Renderer<'p, 'a> {
             // carries. What has no effect need not be replayed.
             _ if self.in_text => return self.inert_op(op, object, args),
             _ => return None,
+        }
+        if self.pending_font && matches!(op, b"Tj" | b"TJ" | b"'") {
+            let name = Name::new(&self.state.font_name)?;
+            if !self.font_reads.select(&self.resources, &name) {
+                return None;
+            }
+            self.text.extend_from_slice(&self.state.font);
+            self.pending_font = false;
         }
         if !matches!(op, b"BT" | b"ET") {
             let start = self.text.len();
@@ -770,7 +806,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
             self.canvas.bounds(),
             &self.cache,
             self.page.xref(),
-            InterpreterSettings::default(),
+            self.settings.clone(),
         );
         interpret(
             TypedIter::new(&self.text),
@@ -975,7 +1011,7 @@ trailer << /Root 1 0 R /Size 5 >>
     fn an_exhausted_geometry_budget_never_retries_unbounded() {
         let pdf = document();
         let page = pdf.pages().first().unwrap();
-        let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40);
+        let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40, crate::fonts::settings());
         renderer.state.clip_elements = crate::clip_runs::MAX_ELEMENTS;
         let accepted = renderer.feed(b"10 10 20 20 re W n\n");
         assert!(!accepted);
@@ -994,7 +1030,8 @@ trailer << /Root 1 0 R /Size 5 >>
 BT /Text 6 Tf 1 26 Td (A\(B\) (ET)%\134) Tj ET
 BT 2 32 Td [(x]) 18 <4142>] TJ ET Q % final comment";
         let paint = |parts: &[&[u8]]| {
-            let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40);
+            let mut renderer =
+                Renderer::new(page, Affine::IDENTITY, 40, 40, crate::fonts::settings());
             for part in parts {
                 assert!(renderer.feed(part));
             }
@@ -1024,7 +1061,8 @@ BT 2 32 Td [(x]) 18 <4142>] TJ ET Q % final comment";
             "/Layer /Invisible BDC 1 g 10 10 10 10 re f EMC",
             "/Im Do",
         ] {
-            let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40);
+            let mut renderer =
+                Renderer::new(page, Affine::IDENTITY, 40, 40, crate::fonts::settings());
             assert!(renderer.feed(b"1 0 0 rg 0 0 40 40 re f\n"));
             assert!(
                 !renderer.feed(tail.as_bytes()) || renderer.finish(true).unwrap().is_none(),
@@ -1068,14 +1106,22 @@ BT 2 32 Td [(x]) 18 <4142>] TJ ET Q % final comment";
         let page = &pdf.pages()[0];
         let (w, h) = page.render_dimensions();
         let base = super::super::page_to_device_affine(page, 1., 1.);
-        let raster = render(page, base, w as u32, h as u32, None).unwrap()?;
+        let raster = render(
+            page,
+            base,
+            w as u32,
+            h as u32,
+            None,
+            &crate::fonts::settings(),
+        )
+        .unwrap()?;
         Some(raster.rgba)
     }
 
     /// The largest channel difference between this reader and the interpreter.
     fn off_from_hayro(pdf: &Pdf) -> u8 {
         let ours = paint(pdf).expect("a supported page");
-        let settings = hayro::RenderSettings {
+        let settings = hayro::PixmapSettings {
             bg_color: hayro::vello_cpu::color::AlphaColor::from_rgba8(255, 255, 255, 255),
             ..Default::default()
         };
@@ -1083,6 +1129,11 @@ BT 2 32 Td [(x]) 18 <4142>] TJ ET Q % final comment";
             &pdf.pages()[0],
             &hayro::RenderCache::new(),
             &InterpreterSettings::default(),
+            &hayro::RenderSettings {
+                hinting: false,
+                glyph_caching: false,
+                ..Default::default()
+            },
             &settings,
         );
         let reference = reference.data_as_u8_slice();
@@ -1240,7 +1291,8 @@ BT 0 -11 TD (D) Tj ET BT 3 34 Td T* (E) Tj ET ";
         let pdf = page_with(40, STATES, "", &[]);
         let page = &pdf.pages()[0];
         let paint = |parts: &[&[u8]]| {
-            let mut renderer = Renderer::new(page, Affine::IDENTITY, 40, 40);
+            let mut renderer =
+                Renderer::new(page, Affine::IDENTITY, 40, 40, crate::fonts::settings());
             for part in parts {
                 assert!(renderer.feed(part));
             }

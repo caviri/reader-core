@@ -1,4 +1,5 @@
-//! Knockout and non-isolated transparency groups (ISO 32000-1 §11.4).
+//! Knockout and non-isolated transparency groups (ISO 32000-1 §11.4)
+//! and paths painted with a single fill-and-stroke operator (§11.7.4.4).
 //!
 //! `hayro` draws every group as if it were isolated and not a knockout: into
 //! a transparent layer, each element over the ones before it. Most groups
@@ -11,7 +12,7 @@
 //!   backdrop and replaces the elements before it (§11.4.6). That shows only
 //!   where one of them is translucent.
 //!
-//! [`page_needs_groups`] finds the pages with such a group, from their
+//! [`page_needs`] finds the pages with such a group, from their
 //! dictionaries alone, and [`try_render`] draws them.
 //!
 //! # Compositing
@@ -27,6 +28,8 @@
 //! ```
 //!
 //! With `k = 1` that is `Pn`: the group is painted straight onto the page.
+//! A group soft mask multiplies `k` separately at every pixel. Multiplying
+//! each element instead would change the result where elements overlap.
 //!
 //! An element of a knockout group with shape `f`, opacity `a` and colour `C`
 //! turns `P` into
@@ -40,25 +43,27 @@
 //!
 //! # Telling groups apart
 //!
-//! The interpreter announces a group to its device without saying of which
-//! kind, and announces an image in the same words. So the page is walked
-//! beforehand and the groups and images it will announce are written down in
-//! order. The device checks each announcement against that list. Should the
+//! The interpreter announces an image like an isolated group and splits a
+//! combined paint into two calls. Walk the content beforehand to tell those
+//! apart and to find groups that need their outer backdrop. The device
+//! checks each announcement against that list. Should the
 //! two ever disagree the page is declined, as it is for anything met on the
-//! way that is not modelled here: soft masks, shadings, optional content.
+//! way that is not modelled here, such as nested soft masks.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use hayro::hayro_interpret::font::Glyph;
+use hayro::hayro_interpret::encode::{texture_dimensions, EncodedShadingType};
+use hayro::hayro_interpret::font::{Glyph, GlyphRun};
+use hayro::hayro_interpret::pattern::{Pattern, ShadingPattern};
 use hayro::hayro_interpret::{
-    interpret, BlendMode, ClipPath, Context, Device, FillRule, GlyphDrawMode, Image,
-    InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, MaskType, Paint, SoftMask,
 };
 use hayro::hayro_syntax::content::ops::TypedInstruction;
 use hayro::hayro_syntax::content::TypedIter;
 use hayro::hayro_syntax::object::dict::keys;
-use hayro::hayro_syntax::object::{Array, Dict, Name, Object, Stream};
+use hayro::hayro_syntax::object::{Dict, Name, Object, Stream};
 use hayro::hayro_syntax::page::{Page, Resources};
 use hayro::hayro_syntax::xref::XRef;
 use hayro::vello_cpu::color::{AlphaColor, PremulRgba8, Srgb};
@@ -66,10 +71,11 @@ use hayro::vello_cpu::kurbo::{self, Affine, BezPath, Rect, Shape};
 use hayro::vello_cpu::peniko::{
     BlendMode as VelloBlend, Compose, Fill, ImageQuality, ImageSampler, Mix,
 };
-use hayro::vello_cpu::{Image as VelloImage, ImageSource, PaintType, Pixmap, RenderContext};
+use hayro::vello_cpu::{Image as VelloImage, ImageSource, Mask, PaintType, Pixmap, RenderContext};
 
 use crate::pdf_fast::{
-    collect_stream_names, push_crop_clip_if_needed, to_peniko_blend, DeepPatternDevice,
+    changes_color_state, collect_stream_names, push_crop_clip_if_needed, to_peniko_blend,
+    DeepPatternDevice, PageColors,
 };
 use crate::raster::Raster;
 
@@ -83,6 +89,10 @@ const MAX_FORM_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BUFFERS: usize = 8;
 /// Pixels copied between buffers over the whole page.
 const MAX_COPIED_PIXELS: u64 = 1 << 31;
+/// The shading sampler uses one temporary RGBA float canvas. Retained
+/// textures use at most four bytes per pixel. Charge masks against both.
+const MAX_TEXTURE_PIXELS: usize = 8 * 1024 * 1024;
+const MAX_PAGE_TEXTURE_PIXELS: usize = 32 * 1024 * 1024;
 
 // ----------------------------------------------------------------------------
 // Which pages
@@ -95,15 +105,24 @@ struct Traits {
     blends: bool,
     /// Paint something that is not opaque.
     translucent: bool,
+    /// A stroke may show the paint underneath it.
+    stroke_alpha: bool,
     /// Paint a group whose kind makes a difference.
     special: bool,
+    paired_image: bool,
+    calibrated: bool,
+    fonts: bool,
 }
 
 impl Traits {
     fn merge(&mut self, other: Self) {
         self.blends |= other.blends;
         self.translucent |= other.translucent;
+        self.stroke_alpha |= other.stroke_alpha;
         self.special |= other.special;
+        self.paired_image |= other.paired_image;
+        self.calibrated |= other.calibrated;
+        self.fonts |= other.fonts;
     }
 }
 
@@ -141,7 +160,10 @@ struct Survey {
 
 impl Survey {
     fn resources(&mut self, resources: &Resources<'_>, depth: usize) -> Traits {
-        let mut traits = Traits::default();
+        let mut traits = Traits {
+            fonts: !resources.fonts.is_empty(),
+            ..Traits::default()
+        };
         for key in resources.ext_g_states.keys() {
             if let Some(state) = resources.ext_g_states.get::<Dict<'_>>(key.as_ref()) {
                 traits.merge(state_traits(&state));
@@ -159,6 +181,8 @@ impl Survey {
         let dict = stream.dict();
         match dict.get::<Name<'_>>(keys::SUBTYPE).as_deref() {
             Some(b"Image") => Traits {
+                paired_image: crate::pdf_fast::uses_paired_grid(dict),
+                calibrated: PageColors::needed(dict, &parent.color_spaces),
                 translucent: dict.contains_key(keys::SMASK)
                     || dict
                         .get::<i32>(b"SMaskInData")
@@ -183,7 +207,7 @@ impl Survey {
             return Traits::default();
         }
         let mut traits = match dict.get::<Dict<'_>>(keys::RESOURCES) {
-            Some(own) => self.resources(&Resources::from_parent(own, parent.clone()), depth + 1),
+            Some(own) => self.resources(&Resources::new(own), depth + 1),
             // It uses its parent's, which hold this very form.
             None => self.resources(parent, depth + 1),
         };
@@ -208,47 +232,68 @@ fn state_traits(state: &Dict<'_>) -> Traits {
     Traits {
         blends,
         translucent: blends || masked || faint(b"ca") || faint(b"CA"),
-        special: false,
+        stroke_alpha: faint(b"CA"),
+        fonts: state.contains_key(keys::FONT),
+        ..Traits::default()
     }
 }
 
-/// The resources a page names things in, which it may inherit.
-fn page_resources<'p, 'a>(page: &'p Page<'a>) -> &'p Resources<'a> {
-    let mut resources = page.resources();
-    while resources.x_objects.keys().next().is_none() {
-        let Some(parent) = resources.parent() else {
-            break;
-        };
-        resources = parent;
-    }
-    resources
+/// A masked raster can use the session device unless the page needs
+/// compositing. Keep this independent of group eligibility. In particular,
+/// an ordinary opaque fill-and-stroke next to an image is still ordinary.
+#[derive(Default)]
+pub(crate) struct PageNeeds {
+    pub(crate) groups: bool,
+    pub(crate) paired_images: bool,
+    pub(crate) calibrated: bool,
+    pub(crate) fonts: bool,
 }
 
-/// Whether `page` paints a group that has to be drawn as the kind it is.
-///
-/// Reads dictionaries only, and none at all on a page without XObjects.
-pub(crate) fn page_needs_groups(page: &Page<'_>) -> bool {
-    let resources = page_resources(page);
+impl PageNeeds {
+    fn include(&mut self, traits: Traits) {
+        self.groups |= traits.special || traits.stroke_alpha;
+        self.paired_images |= traits.paired_image;
+        self.calibrated |= traits.calibrated;
+        self.fonts |= traits.fonts;
+    }
+}
+
+pub(crate) fn page_needs(page: &Page<'_>) -> PageNeeds {
+    let resources = page.resources();
+    let mut needs = PageNeeds {
+        fonts: !resources.fonts.is_empty(),
+        ..PageNeeds::default()
+    };
+    for key in resources.ext_g_states.keys() {
+        if let Some(state) = resources.ext_g_states.get::<Dict<'_>>(key.as_ref()) {
+            needs.include(state_traits(&state));
+        }
+    }
     let mut survey = Survey::default();
+    // Highlight appearances commonly use a non-isolated Multiply group
+    // so the ink on the page remains legible beneath the colour.
+    for appearance in crate::pdf::normal_appearances(page) {
+        needs.include(survey.form(appearance.dict(), resources, 0));
+    }
+    let mut inspect = |name: &[u8]| {
+        if let Some(stream) = resources.x_objects.get::<Stream<'_>>(name) {
+            needs.include(survey.x_object(&stream, resources, 0));
+        }
+    };
     // The pages of a document commonly share one long list of XObjects, of
     // which each paints a few.
     if resources.x_objects.keys().nth(24).is_some() {
         if let Some(names) = page.page_stream().and_then(collect_stream_names) {
-            return names.into_iter().any(|name| {
-                resources
-                    .x_objects
-                    .get::<Stream<'_>>(name)
-                    .is_some_and(|stream| survey.x_object(&stream, resources, 0).special)
-            });
+            for name in names {
+                inspect(name);
+            }
+            return needs;
         }
     }
-    let special = resources.x_objects.keys().any(|key| {
-        resources
-            .x_objects
-            .get::<Stream<'_>>(key.as_ref())
-            .is_some_and(|stream| survey.x_object(&stream, resources, 0).special)
-    });
-    special
+    for key in resources.x_objects.keys() {
+        inspect(key.as_ref());
+    }
+    needs
 }
 
 // ----------------------------------------------------------------------------
@@ -258,7 +303,9 @@ pub(crate) fn page_needs_groups(page: &Page<'_>) -> bool {
 /// What the interpreter announces with `push_transparency_group`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Announcement {
-    Image,
+    Image {
+        colors: Option<usize>,
+    },
     Group {
         kind: GroupKind,
         /// A group inside it needs to see what this one has painted.
@@ -266,67 +313,135 @@ enum Announcement {
     },
 }
 
-/// Walks the content the way the interpreter will.
-struct Itinerary {
+#[derive(Default)]
+struct DrawPlan<'a> {
+    // The same image object can have different defaults each time it is
+    // painted. Record the active resource scope at each Do or BI operator.
+    colors: HashMap<usize, PageColors<'a>>,
     announcements: VecDeque<Announcement>,
+    /// Only combined operations need a marker. Ordinary fills and strokes
+    /// cost one count even on pages containing many thousands of paths.
+    combined: VecDeque<usize>,
+    paths: usize,
+    sample_textures: bool,
+}
+
+/// Walks the content the way the interpreter will.
+struct Itinerary<'a> {
+    plan: DrawPlan<'a>,
+    allow_colors: bool,
     survey: Survey,
     forms_left: usize,
     bytes_left: usize,
+    visible_layers: bool,
+    paired_image: bool,
 }
 
-impl Itinerary {
-    fn of(page: &Page<'_>) -> Option<VecDeque<Announcement>> {
-        // Appearances are drawn after the content, by rules of their own.
-        let annotations = page.raw().get::<Array<'_>>(keys::ANNOTS);
-        if annotations.is_some_and(|a| a.iter::<Dict<'_>>().any(|a| a.contains_key(keys::AP))) {
-            return None;
-        }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    Groups,
+    GroupsAndImages,
+    Colors,
+    AppearancesOnly,
+}
+
+impl<'a> Itinerary<'a> {
+    fn of(page: &Page<'a>, visit: Visit) -> Option<DrawPlan<'a>> {
+        let xref = page.xref();
         let mut walk = Self {
-            announcements: VecDeque::new(),
+            plan: DrawPlan::default(),
+            allow_colors: true,
+            paired_image: false,
             survey: Survey::default(),
             forms_left: MAX_FORMS,
             bytes_left: MAX_FORM_BYTES,
+            // Only direct OCGs in a configuration with every layer enabled
+            // can be counted without evaluating membership policies.
+            visible_layers: xref.has_optional_content_groups()
+                && xref
+                    .get::<Dict<'_>>(xref.root_id())
+                    .and_then(|r| r.get::<Dict<'_>>(keys::OCPROPERTIES))
+                    .and_then(|p| p.get::<Dict<'_>>(keys::D))
+                    .is_some_and(|d| {
+                        !d.contains_key(keys::OFF)
+                            && d.get::<Name<'_>>(keys::BASE_STATE).as_deref() != Some(b"OFF")
+                    }),
         };
-        walk.content(page.typed_operations(), page.resources(), 0)?;
-        Some(walk.announcements)
+        let mut needs_backdrop = visit == Visit::AppearancesOnly
+            || walk.content(page.typed_operations(), page.resources(), 0)?;
+        for appearance in crate::pdf::normal_appearances(page) {
+            needs_backdrop |= walk.form(&appearance, page.resources(), 0)?;
+        }
+        walk.plan.sample_textures = needs_backdrop
+            || visit == Visit::Colors
+            || (walk.paired_image && visit == Visit::GroupsAndImages);
+        let special =
+            walk.plan.announcements.iter().any(
+                |entry| matches!(entry, Announcement::Group { kind, .. } if kind.is_special()),
+            );
+        (matches!(visit, Visit::AppearancesOnly | Visit::Colors)
+            || special
+            || (walk.paired_image && visit == Visit::GroupsAndImages)
+            || !walk.plan.combined.is_empty())
+        .then_some(walk.plan)
     }
 
     /// Returns whether a non-isolated group was met, or `None` to decline.
     fn content(
         &mut self,
         mut ops: TypedIter<'_>,
-        resources: &Resources<'_>,
+        resources: &Resources<'a>,
         depth: usize,
     ) -> Option<bool> {
         let mut non_isolated = false;
+        let inherited = self.allow_colors;
+        self.allow_colors &= !changes_color_state(resources);
         while let Some(op) = ops.next() {
             match op {
+                TypedInstruction::FillAndStrokeEvenOdd(_)
+                | TypedInstruction::FillAndStrokeNonZero(_)
+                | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
+                | TypedInstruction::CloseFillAndStrokeNonZero(_) => {
+                    if self.plan.combined.len() >= 1 << 20 {
+                        return None;
+                    }
+                    self.plan.combined.push_back(self.plan.paths);
+                    self.plan.paths += 2;
+                }
+                TypedInstruction::FillPathEvenOdd(_)
+                | TypedInstruction::FillPathNonZero(_)
+                | TypedInstruction::FillPathNonZeroCompatibility(_)
+                | TypedInstruction::StrokePath(_)
+                | TypedInstruction::CloseAndStrokePath(_)
+                | TypedInstruction::Shading(_) => self.plan.paths += 1,
                 TypedInstruction::XObject(x) => {
                     let Some(stream) = resources.get_x_object(x.0) else {
                         continue;
                     };
                     let dict = stream.dict();
                     match dict.get::<Name<'_>>(keys::SUBTYPE).as_deref() {
-                        Some(b"Image") => self.image(dict)?,
+                        Some(b"Image") => self.image(dict, resources)?,
                         Some(b"Form") => non_isolated |= self.form(&stream, resources, depth)?,
                         _ => {}
                     }
                 }
-                TypedInstruction::InlineImage(image) => self.image(image.0.dict())?,
+                TypedInstruction::InlineImage(image) => self.image(image.0.dict(), resources)?,
                 // Optional content may be hidden, and then is not announced.
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
                     let layer = match bdc.1 {
                         Object::Dict(inline) => inline.contains_key(b"OC"),
-                        Object::Name(name) => resources
-                            .properties
-                            .get::<Dict<'_>>(name.as_ref())
-                            .is_none_or(|properties| {
-                                properties.contains_key(b"OCGs")
-                                    || matches!(
-                                        properties.get::<Name<'_>>(keys::TYPE).as_deref(),
-                                        Some(b"OCG" | b"OCMD")
-                                    )
-                            }),
+                        Object::Name(name) => {
+                            let properties = resources.properties.get::<Dict<'_>>(name.as_ref())?;
+                            let kind = properties.get::<Name<'_>>(keys::TYPE);
+                            if self.visible_layers
+                                && bdc.0.as_ref() == keys::OC
+                                && kind.as_deref() == Some(b"OCG")
+                            {
+                                continue;
+                            }
+                            properties.contains_key(keys::OCGS)
+                                || matches!(kind.as_deref(), Some(b"OCG" | b"OCMD"))
+                        }
                         _ => true,
                     };
                     if layer || bdc.0.as_ref() == b"OC" {
@@ -336,10 +451,11 @@ impl Itinerary {
                 _ => {}
             }
         }
+        self.allow_colors = inherited;
         Some(non_isolated)
     }
 
-    fn image(&mut self, dict: &Dict<'_>) -> Option<()> {
+    fn image(&mut self, dict: &Dict<'_>, resources: &Resources<'a>) -> Option<()> {
         if dict.contains_key(keys::OC) {
             return None;
         }
@@ -350,12 +466,27 @@ impl Itinerary {
                 .is_some_and(|length| length > 0)
         };
         if sized(b"W", b"Width") && sized(b"H", b"Height") {
-            self.announcements.push_back(Announcement::Image);
+            self.paired_image |= crate::pdf_fast::uses_paired_grid(dict);
+            if self.plan.announcements.len() >= 1 << 20 {
+                return None;
+            }
+            let spaces = &resources.color_spaces;
+            let colors = (self.allow_colors && PageColors::needed(dict, spaces)).then(|| {
+                let key = spaces.data().as_ptr() as usize;
+                self.plan
+                    .colors
+                    .entry(key)
+                    .or_insert_with(|| PageColors::new(spaces));
+                key
+            });
+            self.plan
+                .announcements
+                .push_back(Announcement::Image { colors });
         }
         Some(())
     }
 
-    fn form(&mut self, stream: &Stream<'_>, parent: &Resources<'_>, depth: usize) -> Option<bool> {
+    fn form(&mut self, stream: &Stream<'a>, parent: &Resources<'a>, depth: usize) -> Option<bool> {
         let dict = stream.dict();
         if dict.contains_key(keys::OC) || depth >= MAX_FORM_DEPTH {
             return None;
@@ -367,19 +498,19 @@ impl Itinerary {
 
         let traits = self.survey.form(dict, parent, 0);
         let kind = GroupKind::of(dict, traits);
-        let index = self.announcements.len();
+        let index = self.plan.announcements.len();
         if let Some(kind) = kind {
-            self.announcements.push_back(Announcement::Group {
+            self.plan.announcements.push_back(Announcement::Group {
                 kind,
                 holds_non_isolated: false,
             });
         }
-        let own = dict.get::<Dict<'_>>(keys::RESOURCES).unwrap_or_default();
-        let resources = Resources::from_parent(own, parent.clone());
-        let inside = self.content(TypedIter::new(&content), &resources, depth + 1)?;
+        let own = dict.get::<Dict<'_>>(keys::RESOURCES).map(Resources::new);
+        let resources = own.as_ref().unwrap_or(parent);
+        let inside = self.content(TypedIter::new(&content), resources, depth + 1)?;
         if let Some(Announcement::Group {
             holds_non_isolated, ..
-        }) = kind.and(self.announcements.get_mut(index))
+        }) = kind.and(self.plan.announcements.get_mut(index))
         {
             *holds_non_isolated = inside;
         }
@@ -391,37 +522,90 @@ impl Itinerary {
 // Drawing them
 // ----------------------------------------------------------------------------
 
+pub(crate) struct PagePaint<'b> {
+    pub ordered: bool,
+    pub tints: Option<&'b [u8]>,
+    pub with_colors: bool,
+    pub with_images: bool,
+}
+
 /// Draw `page`, or `None` if it holds something this device does not model.
 pub(crate) fn try_render<'a>(
     page: &Page<'a>,
     xref: &'a XRef,
     cache: &InterpreterCache<'a>,
+    settings: &InterpreterSettings,
     base: Affine,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    paint: PagePaint<'_>,
 ) -> Option<Raster> {
     let (w, h) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
     if w == 0 || h == 0 {
         return None;
     }
-    let mut device = GroupDevice::new(w, h, base, Itinerary::of(page)?);
+    let visit = if paint.with_colors {
+        Visit::Colors
+    } else if paint.with_images {
+        Visit::GroupsAndImages
+    } else {
+        Visit::Groups
+    };
+    let mut device = GroupDevice::new(w, h, base, Itinerary::of(page, visit)?);
     let mut context = Context::new(
         base,
         Rect::new(0., 0., f64::from(w), f64::from(h)),
         cache,
         xref,
-        InterpreterSettings::default(),
+        settings.clone(),
     );
     let cropped = push_crop_clip_if_needed(page, base, width, height, &mut device);
-    interpret(
-        page.typed_operations(),
-        page.resources(),
-        &mut context,
-        &mut device,
-    );
-    if cropped {
-        device.pop_clip_path();
+    if paint.ordered || paint.tints.is_some() {
+        let ops = paint
+            .tints
+            .map(TypedIter::new)
+            .unwrap_or_else(|| page.typed_operations());
+        hayro::hayro_interpret::interpret(ops, page.resources(), &mut context, &mut device);
+        if paint.ordered {
+            crate::pdf::markup::draw_ordered(
+                page,
+                base,
+                Rect::new(0., 0., width.into(), height.into()),
+                cache,
+                settings,
+                &mut device,
+            )?;
+        }
+    } else {
+        interpret_page(page, &mut context, &mut device);
     }
+    if cropped {
+        device.pop_clip();
+    }
+    device.finish()
+}
+
+/// A normal appearance may use blends or gradients even when it has
+/// no Group dictionary. Keep the page renderer for the underlying art.
+/// Interpret only the appearances here, in visibility and placement order.
+pub(crate) fn over_page<'a>(
+    page: &Page<'a>,
+    cache: &InterpreterCache<'a>,
+    settings: &InterpreterSettings,
+    base: Affine,
+    (w, h): (u16, u16),
+    render_page: impl FnOnce(&mut RenderContext),
+) -> Option<Raster> {
+    let plan = Itinerary::of(page, Visit::AppearancesOnly)?;
+    let mut device = GroupDevice::new(w, h, base, plan);
+    render_page(&mut device.painter.ctx);
+    crate::pdf::markup::draw_ordered(
+        page,
+        base,
+        Rect::new(0., 0., w.into(), h.into()),
+        cache,
+        settings,
+        &mut device,
+    )?;
     device.finish()
 }
 
@@ -447,13 +631,21 @@ enum Target {
     Layer,
     /// Settled by [`GroupDevice::draw_image`], since an image is all there is
     /// in one of these.
-    Image { opacity: f32, blend: BlendMode },
+    Image {
+        opacity: f32,
+        blend: BlendMode,
+        colors: Option<usize>,
+    },
     /// What is beneath it. Fade the difference from the backdrop.
-    Faded { backdrop: Backdrop, opacity: f32 },
+    Faded {
+        backdrop: Backdrop,
+        opacity: f32,
+        mask: Option<Mask>,
+    },
     /// A context of its own, because a group inside has to read it back.
     /// Composite the result with the one set aside here.
     Buffer {
-        beneath: DeepPatternDevice<'static>,
+        beneath: Box<DeepPatternDevice<'static>>,
         clip_base: usize,
         opacity: f32,
         blend: BlendMode,
@@ -472,15 +664,19 @@ enum Expected {
     /// A form clips to its bounding box.
     Clip,
     Image,
+    Stroke,
 }
 
-struct GroupDevice {
+struct GroupDevice<'a> {
     width: u16,
     height: u16,
     base: Affine,
     /// Draws paths, glyphs and images onto the buffer in use.
     painter: DeepPatternDevice<'static>,
-    itinerary: VecDeque<Announcement>,
+    #[cfg(feature = "unicode-fallback")]
+    text_clip: crate::pdf::glyph::clip::Live,
+    plan: DrawPlan<'a>,
+    paths: usize,
     expected: Expected,
     groups: Vec<OpenGroup>,
     clips: Vec<ClipPath>,
@@ -490,6 +686,8 @@ struct GroupDevice {
     /// See [`Self::thinned`].
     thinned: Option<(Backdrop, u8, Backdrop)>,
     copied_pixels: u64,
+    in_mask: bool,
+    texture_pixels: usize,
     declined: bool,
 }
 
@@ -507,16 +705,19 @@ fn painter(width: u16, height: u16, base: Affine) -> DeepPatternDevice<'static> 
     painter
 }
 
-impl GroupDevice {
-    fn new(width: u16, height: u16, base: Affine, itinerary: VecDeque<Announcement>) -> Self {
+impl<'doc> GroupDevice<'doc> {
+    fn new(width: u16, height: u16, base: Affine, plan: DrawPlan<'doc>) -> Self {
         Self {
             width,
             height,
             base,
             // Transparent, and laid on paper at the end: the page is itself
             // an isolated group (§11.4.7).
+            #[cfg(feature = "unicode-fallback")]
+            text_clip: Default::default(),
             painter: painter(width, height, base),
-            itinerary,
+            plan,
+            paths: 0,
             expected: Expected::Anything,
             groups: Vec::new(),
             clips: Vec::new(),
@@ -524,6 +725,8 @@ impl GroupDevice {
             blend: BlendMode::Normal,
             thinned: None,
             copied_pixels: 0,
+            in_mask: false,
+            texture_pixels: 0,
             declined: false,
         }
     }
@@ -531,7 +734,9 @@ impl GroupDevice {
     fn finish(mut self) -> Option<Raster> {
         self.declined |= self.painter.hit_unsupported
             || self.expected != Expected::Anything
-            || !self.itinerary.is_empty()
+            || !self.plan.announcements.is_empty()
+            || !self.plan.combined.is_empty()
+            || self.paths != self.plan.paths
             || !self.groups.is_empty()
             || !self.clips.is_empty();
         if self.declined {
@@ -572,12 +777,12 @@ impl GroupDevice {
         self.count_copy();
         let ctx = &mut self.painter.ctx;
         for _ in self.clip_base..self.clips.len() {
-            ctx.pop_clip_path();
+            ctx.pop_clip();
         }
         ctx.pop_layer();
         ctx.flush();
         let mut pixels = Pixmap::new(self.width, self.height);
-        ctx.render_to_pixmap(&mut hayro::vello_cpu::Resources::new(), &mut pixels);
+        ctx.render(&mut pixels, &mut hayro::vello_cpu::Resources::new());
         ctx.reset();
         push_layer(ctx, VelloBlend::default(), 1.);
         pixels
@@ -607,15 +812,113 @@ impl GroupDevice {
         self.groups.iter().map(extra).sum()
     }
 
+    /// Reserve space before sampling. The sampler temporarily holds four
+    /// floats per pixel and the painter retains one RGBA texture.
+    fn reserve_texture(&mut self, w: u16, h: u16) -> Option<()> {
+        let n = usize::from(w) * usize::from(h);
+        self.texture_pixels = self.texture_pixels.checked_add(n)?;
+        (n <= MAX_TEXTURE_PIXELS && self.texture_pixels <= MAX_PAGE_TEXTURE_PIXELS).then_some(())
+    }
+
+    fn shade(
+        &mut self,
+        path: &BezPath,
+        transform: Affine,
+        shading: &ShadingPattern,
+        rule: &FillRule,
+    ) -> Option<()> {
+        // A group can require its own backdrop or image sampling rules.
+        // Keep neighboring shadings in the same device pixel coordinates.
+        let inverse = transform.inverse();
+        if !(self.plan.sample_textures || self.in_mask)
+            || shading.shading.clip_path.is_some()
+            || !inverse.is_finite()
+        {
+            return None;
+        }
+        let viewport = Rect::new(0., 0., self.width.into(), self.height.into());
+        let mut bbox = transform
+            .transform_rect_bbox(path.bounding_box())
+            .intersect(viewport);
+        for clip in &self.clips {
+            bbox = bbox.intersect(clip.path.bounding_box());
+        }
+        if bbox.is_zero_area() {
+            return Some(());
+        }
+        let bbox = bbox.expand();
+        let (w, h) = texture_dimensions(bbox, 1.);
+        let (w, h) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
+        self.reserve_texture(w, h)?;
+        let encoded = shading.encode();
+        if !matches!(
+            &encoded.shading_type,
+            EncodedShadingType::RadialAxial(_) | EncodedShadingType::Mesh(_)
+        ) {
+            return None;
+        }
+        let mut pixmap = Pixmap::new(w, h);
+        let mut dest = pixmap.data_mut().iter_mut();
+        let (_, _, texture) = encoded.sample_texture(bbox, 1., |sample| {
+            if let Some(next) = dest.next() {
+                *next = AlphaColor::<Srgb>::new(sample).premultiply().to_rgba8();
+            }
+        });
+        let ctx = &mut self.painter.ctx;
+        ctx.set_transform(transform);
+        ctx.set_fill_rule(fill_rule(rule));
+        ctx.set_paint_transform(inverse * texture);
+        ctx.set_paint(pixels_paint(Arc::new(pixmap)));
+        ctx.fill_path(path);
+        Some(())
+    }
+
+    /// Within a normal, fully opaque mask group no readback is needed.
+    /// Only simple vector fills are handled. More elaborate masks are
+    /// left to the general renderer along with the rest of the page.
+    fn render_mask(&mut self, mask: &SoftMask<'_>) -> Option<Mask> {
+        if !self.plan.sample_textures
+            || mask.transfer_function().is_some()
+            || mask.background_color().to_rgba().to_rgba8() != [0, 0, 0, 255]
+        {
+            return None;
+        }
+        self.reserve_texture(self.width, self.height)?;
+        let mut device = Self::new(self.width, self.height, self.base, DrawPlan::default());
+        device.in_mask = true;
+        device.texture_pixels = self.texture_pixels;
+        mask.interpret(&mut device);
+        if device.declined || device.painter.hit_unsupported || !device.clips.is_empty() {
+            return None;
+        }
+        self.texture_pixels = device.texture_pixels;
+        let pixmap = device.take_pixels();
+        Some(match mask.mask_type() {
+            MaskType::Luminosity => Mask::new_luminance(&pixmap),
+            MaskType::Alpha => Mask::new_alpha(&pixmap),
+        })
+    }
+
     // --- groups -------------------------------------------------------------
 
-    fn open_group(&mut self, announced: Announcement, opacity: f32, blend: BlendMode) {
+    fn open_group(
+        &mut self,
+        announced: Announcement,
+        opacity: f32,
+        blend: BlendMode,
+        mask: Option<Mask>,
+    ) {
         let around = self.knockout();
         let (kind, holds_non_isolated) = match announced {
-            Announcement::Image => {
+            Announcement::Image { colors } => {
+                self.declined |= mask.is_some();
                 self.expected = Expected::Image;
                 self.groups.push(OpenGroup {
-                    target: Target::Image { opacity, blend },
+                    target: Target::Image {
+                        opacity,
+                        blend,
+                        colors,
+                    },
                     knockout: around,
                 });
                 return;
@@ -628,7 +931,10 @@ impl GroupDevice {
         self.expected = Expected::Clip;
         // As an element of a knockout group, a group has a shape of its own
         // to keep track of.
-        if !matches!(around, Knockout::No) || self.buffers() >= MAX_BUFFERS {
+        if !matches!(around, Knockout::No)
+            || self.buffers() >= MAX_BUFFERS
+            || (mask.is_some() && (kind.knockout || holds_non_isolated))
+        {
             self.declined = true;
             return;
         }
@@ -638,13 +944,19 @@ impl GroupDevice {
                 let own = painter(self.width, self.height, self.base);
                 let clip_base = std::mem::replace(&mut self.clip_base, self.clips.len());
                 Target::Buffer {
-                    beneath: std::mem::replace(&mut self.painter, own),
+                    beneath: Box::new(std::mem::replace(&mut self.painter, own)),
                     clip_base,
                     opacity,
                     blend,
                 }
             } else {
-                push_layer(&mut self.painter.ctx, to_peniko_blend(blend), opacity);
+                self.painter.ctx.push_layer(
+                    None,
+                    Some(to_peniko_blend(blend)),
+                    Some(opacity),
+                    mask,
+                    None,
+                );
                 Target::Layer
             };
             let knockout = if kind.knockout {
@@ -662,12 +974,13 @@ impl GroupDevice {
             self.declined = true;
             return;
         }
-        let fades = opacity < 1.;
+        let fades = opacity < 1. || mask.is_some();
         let backdrop = (fades || kind.knockout).then(|| self.backdrop());
         let target = match &backdrop {
             Some(backdrop) if fades => Target::Faded {
                 backdrop: backdrop.clone(),
                 opacity,
+                mask,
             },
             _ => Target::Beneath,
         };
@@ -686,9 +999,13 @@ impl GroupDevice {
         match group.target {
             Target::Beneath | Target::Image { .. } => {}
             Target::Layer => self.painter.ctx.pop_layer(),
-            Target::Faded { backdrop, opacity } => {
+            Target::Faded {
+                backdrop,
+                opacity,
+                mask,
+            } => {
                 let mut pixels = self.take_pixels();
-                fade(&mut pixels, &backdrop, opacity);
+                fade(&mut pixels, &backdrop, opacity, mask.as_ref());
                 self.put_pixels(Arc::new(pixels));
             }
             Target::Buffer {
@@ -702,7 +1019,7 @@ impl GroupDevice {
                     pixels.multiply_alpha(level(opacity));
                 }
                 self.declined |= self.painter.hit_unsupported;
-                self.painter = beneath;
+                self.painter = *beneath;
                 self.clip_base = clip_base;
                 let blend = to_peniko_blend(blend);
                 paint_pixels(&mut self.painter.ctx, Arc::new(pixels), blend);
@@ -802,99 +1119,173 @@ impl GroupDevice {
         path: &BezPath,
         transform: Affine,
         props: &hayro::hayro_interpret::StrokeProps,
-        is_text: bool,
         color: AlphaColor<Srgb>,
         backdrop: Option<Backdrop>,
     ) {
-        let (stroke, coverage) = DeepPatternDevice::apply_stroke_props(props, transform, is_text);
+        let (path, transform, stroke, coverage) =
+            DeepPatternDevice::stroke_geometry(path, transform, props);
         let scale = crate::pdf_fast::max_scale_factor(transform).max(1e-12);
         let options = kurbo::StrokeOpts::default();
-        let outline = transform * kurbo::stroke(path.iter(), &stroke, &options, 0.1 / scale);
+        let outline = transform
+            * crate::pdf_fast::polygons::broad_outline(&path, &stroke, transform)
+                .unwrap_or_else(|| kurbo::stroke(path.iter(), &stroke, &options, 0.1 / scale));
         self.knock_out(&outline, Fill::NonZero, coverage, color, backdrop);
     }
 }
 
-impl<'a> Device<'a> for GroupDevice {
-    fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
-        self.declined |= mask.is_some();
+impl<'a> crate::pdf::markup::AppearanceDevice<'a> for GroupDevice<'_> {
+    fn canvas(&mut self) -> Option<&mut RenderContext> {
+        Some(&mut self.painter.ctx)
     }
+}
 
-    fn set_blend_mode(&mut self, blend_mode: BlendMode) {
-        self.blend = blend_mode;
-    }
-
-    fn draw_path(
-        &mut self,
-        path: &BezPath,
-        transform: Affine,
-        paint: &Paint<'a>,
-        draw_mode: &PathDrawMode,
-    ) {
+impl<'a> Device<'a> for GroupDevice<'_> {
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
+        self.declined |= self.in_mask
+            && (props.blend_mode != BlendMode::Normal || !matches!(draw_mode, DrawMode::Fill(_)));
+        self.declined |= props.soft_mask.is_some();
+        self.blend = props.blend_mode;
+        let transform = props.transform;
+        let paint = &props.paint;
+        let combined = self.plan.combined.front() == Some(&self.paths);
+        self.paths += 1;
+        if combined {
+            self.plan.combined.pop_front();
+        }
+        if self.expected == Expected::Stroke {
+            let DrawMode::Stroke(stroke) = draw_mode else {
+                self.declined = true;
+                return;
+            };
+            if self.accepts(Expected::Stroke) {
+                if let Some(color) = self.solid(paint) {
+                    self.knock_out_stroke(path, transform, stroke, color, None);
+                }
+            }
+            self.painter.ctx.pop_layer();
+            return;
+        }
         if !self.accepts(Expected::Anything) || path.elements().is_empty() {
             return;
         }
         let Some(backdrop) = self.knockout_backdrop() else {
-            self.painter.ctx.set_blend_mode(to_peniko_blend(self.blend));
-            self.painter.draw_path(path, transform, paint, draw_mode);
+            if combined {
+                // B, B*, b and b* paint one object. Within a private layer
+                // remove the stroke's shape from the fill before adding its
+                // colour. The original backdrop then shows through the
+                // whole border. A knockout group already does this itself.
+                if !matches!(draw_mode, DrawMode::Fill(_)) {
+                    self.declined = true;
+                    return;
+                }
+                self.painter.ctx.set_blend_mode(VelloBlend::default());
+                push_layer(&mut self.painter.ctx, to_peniko_blend(self.blend), 1.);
+                self.expected = Expected::Stroke;
+            } else {
+                self.painter.ctx.set_blend_mode(to_peniko_blend(self.blend));
+            }
+            if let (Paint::Pattern(p), DrawMode::Fill(rule)) = (paint, draw_mode) {
+                if let Pattern::Shading(shading) = p.as_ref() {
+                    self.declined |=
+                        combined || self.shade(path, transform, shading, rule).is_none();
+                    return;
+                }
+            }
+            self.painter.draw_path(
+                path,
+                DrawProps {
+                    blend_mode: BlendMode::Normal,
+                    ..props
+                },
+                draw_mode,
+            );
             return;
         };
         let Some(color) = self.solid(paint) else {
             return;
         };
         match draw_mode {
-            PathDrawMode::Fill(rule) => {
+            DrawMode::Fill(rule) => {
                 let outline = transform * path;
                 self.knock_out(&outline, fill_rule(rule), 1., color, backdrop);
             }
-            PathDrawMode::Stroke(props) => {
-                self.knock_out_stroke(path, transform, props, false, color, backdrop);
+            DrawMode::Stroke(props) => {
+                self.knock_out_stroke(path, transform, props, color, backdrop);
             }
+            DrawMode::Invisible => {}
+            DrawMode::FillAndStroke(..) => self.declined = true,
         }
     }
 
-    fn draw_glyph(
+    fn draw_glyph_run(
         &mut self,
-        glyph: &Glyph<'a>,
-        transform: Affine,
-        glyph_transform: Affine,
-        paint: &Paint<'a>,
-        draw_mode: &GlyphDrawMode,
+        run: &GlyphRun<'_, 'a>,
+        props: DrawProps<'a>,
+        draw_mode: &DrawMode,
     ) {
-        if !self.accepts(Expected::Anything) || matches!(draw_mode, GlyphDrawMode::Invisible) {
+        #[cfg(feature = "unicode-fallback")]
+        self.text_clip.glyphs(run, props.transform, draw_mode);
+        self.declined |= self.in_mask || props.soft_mask.is_some();
+        self.blend = props.blend_mode;
+        if !self.accepts(Expected::Anything) || matches!(draw_mode, DrawMode::Invisible) {
             return;
         }
-        let Glyph::Outline(outline) = glyph else {
-            self.declined = true;
-            return;
-        };
         let Some(backdrop) = self.knockout_backdrop() else {
             self.painter.ctx.set_blend_mode(to_peniko_blend(self.blend));
-            self.painter
-                .draw_glyph(glyph, transform, glyph_transform, paint, draw_mode);
+            self.painter.draw_glyph_run(
+                run,
+                DrawProps {
+                    blend_mode: BlendMode::Normal,
+                    ..props
+                },
+                draw_mode,
+            );
             return;
         };
-        let Some(color) = self.solid(paint) else {
+        let Some(color) = self.solid(&props.paint) else {
             return;
         };
-        let outline = glyph_transform * outline.outline();
-        match draw_mode {
-            GlyphDrawMode::Fill => {
-                self.knock_out(&(transform * outline), Fill::NonZero, 1., color, backdrop);
+        let transform = props.transform;
+
+        let selector = crate::pdf::glyph::Selector::new(run);
+        for positioned in run.glyphs() {
+            let glyph_transform = positioned.transform();
+            let glyph: &Glyph<'a> = positioned;
+
+            let Glyph::Outline(outline) = glyph else {
+                self.declined = true;
+                return;
+            };
+            let backdrop = backdrop.clone();
+            let outline = glyph_transform * selector.select(outline).outline();
+            match draw_mode {
+                DrawMode::Fill(_) => {
+                    self.knock_out(&(transform * outline), Fill::NonZero, 1., color, backdrop);
+                }
+                DrawMode::Stroke(props) => {
+                    self.knock_out_stroke(&outline, transform, props, color, backdrop);
+                }
+                DrawMode::Invisible => {}
+                DrawMode::FillAndStroke(..) => self.declined = true,
             }
-            GlyphDrawMode::Stroke(props) => {
-                self.knock_out_stroke(&outline, transform, props, true, color, backdrop);
-            }
-            GlyphDrawMode::Invisible => {}
         }
     }
 
-    fn draw_image(&mut self, image: Image<'a, '_>, transform: Affine) {
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        self.declined |= props.soft_mask.is_some();
+        self.blend = props.blend_mode;
+        let transform = props.transform;
         self.declined |= self.expected != Expected::Image;
         if !self.accepts(Expected::Image) {
             return;
         }
         let Some(&OpenGroup {
-            target: Target::Image { opacity, blend },
+            target:
+                Target::Image {
+                    opacity,
+                    blend,
+                    colors,
+                },
             ..
         }) = self.groups.last()
         else {
@@ -931,11 +1322,25 @@ impl<'a> Device<'a> for GroupDevice {
         }
         self.painter.ctx.set_blend_mode(VelloBlend::default());
         push_layer(&mut self.painter.ctx, blend, opacity);
-        self.painter.draw_image(image, transform);
+        let scope = colors.and_then(|key| self.plan.colors.get(&key));
+        self.painter.paint_image(image, transform, scope);
         self.painter.ctx.pop_layer();
     }
 
+    #[cfg(feature = "unicode-fallback")]
+    fn begin_marked_content(&mut self, tag: &[u8], _: Option<&Dict<'_>>) {
+        self.text_clip.begin(tag);
+    }
+    #[cfg(feature = "unicode-fallback")]
+    fn end_marked_content(&mut self) {
+        self.text_clip.end();
+    }
+
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        #[cfg(feature = "unicode-fallback")]
+        let updated = self.text_clip.take();
+        #[cfg(feature = "unicode-fallback")]
+        let clip_path = updated.as_ref().unwrap_or(clip_path);
         if !self.accepts(Expected::Clip) {
             return;
         }
@@ -943,7 +1348,7 @@ impl<'a> Device<'a> for GroupDevice {
         self.clips.push(clip_path.clone());
     }
 
-    fn pop_clip_path(&mut self) {
+    fn pop_clip(&mut self) {
         if !self.accepts(Expected::Anything) {
             return;
         }
@@ -952,7 +1357,7 @@ impl<'a> Device<'a> for GroupDevice {
             return;
         }
         self.clips.pop();
-        self.painter.ctx.pop_clip_path();
+        self.painter.ctx.pop_clip();
     }
 
     fn push_transparency_group(
@@ -960,19 +1365,35 @@ impl<'a> Device<'a> for GroupDevice {
         opacity: f32,
         mask: Option<SoftMask<'a>>,
         blend_mode: BlendMode,
+        _isolated: bool,
+        knockout: bool,
     ) {
-        self.declined |= mask.is_some();
+        if self.in_mask {
+            self.declined |=
+                knockout || mask.is_some() || opacity != 1. || blend_mode != BlendMode::Normal;
+            return;
+        }
         if !self.accepts(Expected::Anything) {
             return;
         }
-        match self.itinerary.pop_front() {
-            Some(announced) => self.open_group(announced, opacity.clamp(0., 1.), blend_mode),
+        let mask = match mask {
+            None => None,
+            Some(mask) => {
+                let Some(mask) = self.render_mask(&mask) else {
+                    self.declined = true;
+                    return;
+                };
+                Some(mask)
+            }
+        };
+        match self.plan.announcements.pop_front() {
+            Some(announced) => self.open_group(announced, opacity.clamp(0., 1.), blend_mode, mask),
             None => self.declined = true,
         }
     }
 
     fn pop_transparency_group(&mut self) {
-        if self.accepts(Expected::Anything) {
+        if !self.in_mask && self.accepts(Expected::Anything) {
             self.close_group();
         }
     }
@@ -1039,12 +1460,21 @@ fn paint_pixels(ctx: &mut RenderContext, pixels: Backdrop, blend: VelloBlend) {
 }
 
 /// `(1 - opacity) * backdrop + opacity * pixels`
-fn fade(pixels: &mut Pixmap, backdrop: &Pixmap, opacity: f32) {
-    let mix = |to: u8, from: u8| {
-        let (to, from) = (f32::from(to), f32::from(from));
-        (from + (to - from) * opacity + 0.5) as u8
-    };
-    for (to, from) in pixels.data_mut().iter_mut().zip(backdrop.data()) {
+fn fade(pixels: &mut Pixmap, backdrop: &Pixmap, opacity: f32, mask: Option<&Mask>) {
+    let width = pixels.width() as usize;
+    for (i, (to, from)) in pixels
+        .data_mut()
+        .iter_mut()
+        .zip(backdrop.data())
+        .enumerate()
+    {
+        let alpha = mask.map_or(opacity, |m| {
+            opacity * m.sample((i % width) as u16, (i / width) as u16) as f32 / 255.
+        });
+        let mix = |to: u8, from: u8| {
+            let (to, from) = (f32::from(to), f32::from(from));
+            (from + (to - from) * alpha + 0.5) as u8
+        };
         *to = PremulRgba8 {
             r: mix(to.r, from.r),
             g: mix(to.g, from.g),
@@ -1119,7 +1549,11 @@ mod tests {
     }
 
     fn draw(content: &str, forms: &[Form<'_>]) -> Drawn {
-        let doc = FastPdf::open(page(STATES, content, forms)).unwrap();
+        draw_with_states(STATES, content, forms)
+    }
+
+    fn draw_with_states(states: &str, content: &str, forms: &[Form<'_>]) -> Drawn {
+        let doc = FastPdf::open(page(states, content, forms)).unwrap();
         let mut session = FastSessionCache::new();
         let side = SIDE * SCALE;
         let raster = doc.render_fit_with_session(0, side, &mut session).unwrap();
@@ -1154,6 +1588,46 @@ mod tests {
     const PAPER: &str = "0 0 1 rg 0 0 100 100 re f ";
     /// Yellow on the left three quarters, green on the right three quarters.
     const TWO: &str = "1 1 0 rg 0 0 75 100 re f 0 .8 0 rg 25 0 75 100 re f";
+
+    const INKS: &str = "/Ink << /CA .5 /ca .75 >> /Clear << /CA 0 /ca 1 >>";
+    const BOX: &str = "1 0 0 rg 0 1 0 RG 12 w 20 20 60 60 re";
+
+    #[test]
+    fn a_transparent_border_replaces_the_fill_of_its_own_object() {
+        for op in ["B", "b", "B*", "b*"] {
+            let drawn = draw_with_states(
+                INKS,
+                &format!("{PAPER} q /Ink gs {BOX} 40 40 20 20 re {op} Q"),
+                &[],
+            );
+            // A green stroke over blue on both sides of the red fill's edge.
+            for x in [17, 22] {
+                assert_rgba(drawn.at(x, 50), [0, 128, 127, 255]);
+            }
+            assert_rgba(drawn.at(30, 50), [191, 0, 64, 255]);
+            let center = if op.ends_with('*') {
+                [0, 0, 255, 255]
+            } else {
+                [191, 0, 64, 255]
+            };
+            assert_rgba(drawn.at(50, 50), center);
+        }
+    }
+
+    #[test]
+    fn separate_paints_still_accumulate_beside_a_combined_paint() {
+        let drawn = draw_with_states(
+            INKS,
+            &format!("{PAPER} /Ink gs {BOX} f 20 20 60 60 re S q 50 0 50 100 re W n /F0 Do Q"),
+            &[Form("", &format!("/Clear gs {BOX} B"))],
+        );
+        // The left edge is painted in two operations, the right in one
+        // inside a clipped form. A zero-opacity stroke still has a shape.
+        assert_rgba(drawn.at(22, 50), [95, 128, 32, 255]);
+        assert_rgba(drawn.at(32, 50), [191, 0, 64, 255]);
+        assert_rgba(drawn.at(65, 50), [255, 0, 0, 255]);
+        assert_rgba(drawn.at(77, 50), [95, 128, 32, 255]);
+    }
 
     #[test]
     fn a_knockout_group_replaces_earlier_elements() {
@@ -1310,7 +1784,7 @@ mod tests {
         let needs = |states: &str, group: &str| {
             let forms = [Form(group, "/A gs 1 0 0 rg 0 0 50 100 re f")];
             let doc = FastPdf::open(page(states, "/F0 Do", &forms)).unwrap();
-            let needs = page_needs_groups(&doc.pdf().pages()[0]);
+            let needs = page_needs(&doc.pdf().pages()[0]).groups;
             needs
         };
         // Opaque elements hide what they knock out, and without a blend mode
@@ -1324,6 +1798,63 @@ mod tests {
             assert_eq!(needs(states, NON_ISOLATED), non_isolated, "{states}");
             assert_eq!(needs(states, KNOCKOUT), knockout, "{states}");
             assert!(!needs(states, ""), "{states}");
+        }
+    }
+
+    #[test]
+    fn masked_non_isolated_paints_share_a_backdrop_and_fade_once() {
+        // Two opaque inks overlap. The group carries both the mask and
+        // constant opacity. Its elements each paint at full opacity.
+        for blend in ["Screen", "Multiply"] {
+            for (mask, content) in [
+                ("Alpha", "1 g 20 0 60 100 re f"),
+                ("Luminosity", "/Ramp sh"),
+            ] {
+                let bytes = document(&[
+                    "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /ON [7 0 R] >> >> >>".into(),
+                    "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+                    format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+                    /Resources << /XObject << /Inks 5 0 R >> /Properties << /Layer 7 0 R >> \
+                    /ExtGState << /Fade << /ca .75 /SMask << /S /{mask} /G 6 0 R >> >> >> >> >>"),
+                    stream("", ".2 .4 .8 rg 0 0 100 100 re f /OC /Layer BDC /Fade gs /Inks Do EMC"),
+                    stream(&format!("/Subtype /Form /BBox [0 0 100 100] {NON_ISOLATED} \
+                        /Resources << /ExtGState << /Tint << /ca 1 /BM /{blend} >> >> >>"),
+                        "/Tint gs 1 0 0 rg 10 0 50 100 re f 0 1 0 rg 40 0 50 100 re f"),
+                    stream("/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceGray >> \
+                        /Resources << /Shading << /Ramp << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                        /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >> >>", content),
+                    "<< /Type /OCG /Name (Ink) >>".into(),
+                ]);
+                let doc = FastPdf::open(bytes).unwrap();
+                let mut session = FastSessionCache::new();
+                let image = doc.render_fit_with_session(0, 100, &mut session).unwrap();
+                assert_eq!(session.last_path(), Some(RenderPath::Groups));
+                let paper = [51., 102., 204.];
+                for x in [14, 25, 50, 75, 87] {
+                    let ink = match (blend, x) {
+                        ("Screen", 0..40) => [255., 102., 204.],
+                        ("Screen", 40..60) => [255., 255., 204.],
+                        ("Screen", _) => [51., 255., 204.],
+                        (_, 0..40) => [51., 0., 0.],
+                        (_, 40..60) => [0., 0., 0.],
+                        _ => [0., 102., 0.],
+                    };
+                    let k = 0.75
+                        * if mask == "Alpha" {
+                            f64::from((20..80).contains(&x))
+                        } else {
+                            (x as f64 + 0.5) / 100.
+                        };
+                    for c in 0..3 {
+                        let expected = paper[c] + k * (ink[c] - paper[c]);
+                        let got = image.rgba[(5000 + x) * 4 + c];
+                        assert!(
+                            (f64::from(got) - expected).abs() <= 2.,
+                            "{blend} {mask} x={x}, expected {expected}, got {got}"
+                        );
+                    }
+                }
+            }
         }
     }
 

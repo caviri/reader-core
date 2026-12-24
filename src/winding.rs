@@ -23,10 +23,82 @@ const UNIT: u32 = 1 << SHIFT;
 const DIR: u32 = 1 << 31;
 const SPARSE: usize = 16;
 const MAX_KNOTS: usize = 32;
+// Maximum extra crossings introduced by sloping edges in a row with
+// dense rectangular marks. More complex rows use normal band sampling.
+const MAX_GRID_EXTRA: usize = 1024;
 pub(crate) const MAX_SEGMENTS: usize = 4 * 1024 * 1024;
 const MAX_MASK_BYTES: usize = 128 * 1024 * 1024;
 const SCRATCH_BYTES: usize = 96 * 1024 * 1024;
 const MAX_CROSSINGS: u64 = 4_000_000_000;
+
+/// Use a page mask when it fits. For a small screen surrounded by wide
+/// margins, integrate just its visible bounds and paint one device-space
+/// patch. Both the coverage and the premultiplied color fit the same budget.
+pub(crate) fn bounded_fill(
+    ctx: &mut RenderContext,
+    path: impl Iterator<Item = PathEl> + Clone,
+    transform: Affine,
+    even_odd: bool,
+    budget: usize,
+) -> bool {
+    use hayro::vello_cpu::peniko::{ImageQuality, ImageSampler};
+    use hayro::vello_cpu::{Image, ImageSource, PaintType, Pixmap};
+    let (w, h) = (ctx.width(), ctx.height());
+    if usize::from(w) * usize::from(h) <= budget {
+        return fill(ctx, path, transform, even_odd);
+    }
+    let PaintType::Solid(color) = *ctx.paint() else {
+        return false;
+    };
+    let mut bounds: Option<Rect> = None;
+    for el in path.clone() {
+        let r = match transform * el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => Rect::from_points(p, p),
+            PathEl::QuadTo(a, b) => Rect::from_points(a, b),
+            PathEl::CurveTo(a, b, c) => Rect::from_points(a, b).union_pt(c),
+            PathEl::ClosePath => continue,
+        };
+        if !r.is_finite() {
+            return false;
+        }
+        bounds = Some(bounds.map_or(r, |b| b.union(r)));
+    }
+    let viewport = Rect::new(0., 0., w.into(), h.into());
+    let visible = bounds.unwrap_or_default().intersect(viewport);
+    if visible.is_zero_area() {
+        return true;
+    }
+    let rect = visible.expand();
+    let (w, h) = (rect.width() as u16, rect.height() as u16);
+    if usize::from(w) * usize::from(h) > budget / 5 {
+        return false;
+    }
+    let offset = Affine::translate((rect.x0, rect.y0));
+    let Some(alpha) = coverage_iter(path, offset.inverse() * transform, even_odd, w, h) else {
+        return false;
+    };
+    let mut patch = Pixmap::new(w, h);
+    for (pixel, coverage) in patch.data_mut().iter_mut().zip(alpha) {
+        *pixel = color
+            .multiply_alpha(f32::from(coverage) / 255.)
+            .premultiply()
+            .to_rgba8();
+    }
+    let blend = ctx.blend_mode();
+    let state = ctx.take_current_state();
+    ctx.set_blend_mode(blend);
+    ctx.set_paint_transform(offset);
+    ctx.set_paint(PaintType::Image(Image {
+        image: ImageSource::Pixmap(patch.into()),
+        sampler: ImageSampler {
+            quality: ImageQuality::Low,
+            ..Default::default()
+        },
+    }));
+    ctx.fill_rect(&rect);
+    ctx.restore_state(state);
+    true
+}
 
 /// The caller has selected a solid paint and uses no other per-draw mask.
 /// A decline leaves the context untouched. The clip stack stays in place.
@@ -133,7 +205,6 @@ struct Sweep {
     segments: usize,
     extent_x: f64,
     extent_y: f64,
-    orthogonal: bool,
 }
 
 impl Sweep {
@@ -145,7 +216,6 @@ impl Sweep {
             segments: 0,
             extent_x: 0.,
             extent_y: 0.,
-            orthogonal: true,
         }
     }
 
@@ -191,16 +261,17 @@ impl Sweep {
         }
         if top % UNIT != 0 {
             self.rows[first].knot(top);
+            self.rows[first].grid |= a.x == b.x;
         }
         if bottom % UNIT != 0 {
             self.rows[last].knot(bottom);
+            self.rows[last].grid |= a.x == b.x;
         }
         let slope = (b.x - a.x) / (b.y - a.y);
         let intercept = (a.x - a.y * slope) * f64::from(UNIT);
         if !slope.is_finite() || !intercept.is_finite() {
             return None;
         }
-        self.orthogonal &= slope == 0.;
         // An edge travelling more than four columns per row can step over
         // whole pixels. Range-add its excess travel, weighting both end
         // rows by the fraction of the row crossed.
@@ -397,8 +468,9 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
         peak = peak.max(row.count);
         if row.knots.len() > MAX_KNOTS {
             row.knots.clear();
-            row.grid = sweep.orthogonal;
             grid_rows += u64::from(row.grid);
+        } else {
+            row.grid = false;
         }
         extra += row.count as u64 * row.knots.len() as u64;
         if row.count > SPARSE {
@@ -437,8 +509,10 @@ fn render(mut sweep: Sweep, even_odd: bool, limit: u64) -> Option<Pass> {
     // A saturated orthogonal row can instead sweep x once, keeping a
     // histogram of winding along y. Reserve its extra space and work
     // up front. Ordinary band sampling stays within budget if it declines.
-    let per_worker = peak * 8 + width * 24 + LOW_BUCKETS * 4 + 64;
-    let grid_bytes = peak * 16 + (UNIT as usize + 1) * 4;
+    let per_worker = peak * (size_of::<Edge>() + 8) + width * 24 + LOW_BUCKETS * 4 + 64;
+    // Each crossing uses eight bytes and at most two u16 interval
+    // boundaries. A split edge still contributes only one winding at y.
+    let grid_bytes = (peak + MAX_GRID_EXTRA) * 12 + peak * 8 + (UNIT as usize + 2) * 4;
     let grid_budget = if grid_rows > 0 && per_worker + grid_bytes <= SCRATCH_BYTES {
         let updates = (remaining / grid_rows).min(4 * u64::from(UNIT));
         remaining -= updates * grid_rows;
@@ -640,7 +714,9 @@ impl Scratch {
     /// Regular crosshatching can coincide with *both* sampling axes.
     /// For vertical edges, integrate every change in the covered height
     /// exactly at tick precision. Full-height crossings just shift the
-    /// histogram's origin. Only shorter ones need to visit individual ticks.
+    /// histogram's origin. Sloping edges are sampled at the same bands as
+    /// in sample_bands. A curve elsewhere must not turn off exact coverage
+    /// for every hatch in this path.
     fn grid_row(
         &mut self,
         sweep: &Sweep,
@@ -651,42 +727,76 @@ impl Scratch {
     ) -> bool {
         let top = y as u32 * UNIT;
         let size = sweep.rows[y].count;
-        let mut work = 0;
-        let mut ordered = Vec::with_capacity(size);
+        let mut ordered = Vec::with_capacity(size + MAX_GRID_EXTRA);
+        let mut cuts = Vec::with_capacity(2 * (size + MAX_GRID_EXTRA) + 2);
+        cuts.extend([0u16, UNIT as u16]);
+        let bands = &sweep.rows[y].knots;
+        let mut extra = 0;
         for e in sweep.candidates(y) {
             if e.top >= top + UNIT || e.bottom() <= top {
                 continue;
             }
-            let span = e.bottom().min(top + UNIT) - e.top.max(top);
-            if span < UNIT {
-                work += span as usize;
-                if work > budget {
+            let mut emit = |lo: u32, hi: u32| {
+                let x = (e.x(f64::from(lo + hi) * 0.5) + 0.5) as u32;
+                if x >= right {
+                    return;
+                }
+                let (a, b) = ((lo - top) as u16, (hi - top) as u16);
+                ordered.push(((x << 1) | (e.end >> 31), a, b));
+                if hi - lo < UNIT {
+                    cuts.extend([a, b]);
+                }
+            };
+            if e.slope == 0. {
+                emit(e.top.max(top), e.bottom().min(top + UNIT));
+            } else {
+                let start = bands.partition_point(|&v| v <= e.top).saturating_sub(1);
+                let end = bands
+                    .partition_point(|&v| v < e.bottom())
+                    .min(bands.len() - 1);
+                extra += end.saturating_sub(start + 1);
+                if extra > MAX_GRID_EXTRA {
                     return false;
                 }
+                for span in bands[start..=end].windows(2) {
+                    emit(e.top.max(span[0]), e.bottom().min(span[1]));
+                }
             }
-            ordered.push(e);
         }
-        ordered.sort_unstable_by_key(|e| (e.intercept + 0.5) as u32);
-        let mut winding = vec![0i32; UNIT as usize];
+        // Compress shared heights. A partial edge visits one entry per
+        // interval where winding can change, not one per fixed-point tick.
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut work = 0;
+        for (_, lo, hi) in &mut ordered {
+            if *lo == 0 && *hi == UNIT as u16 {
+                continue;
+            }
+            *lo = cuts.partition_point(|v| v < lo) as u16;
+            *hi = cuts.partition_point(|v| v < hi) as u16;
+            work += usize::from(*hi - *lo);
+            if work > budget {
+                return false;
+            }
+        }
+        ordered.sort_unstable_by_key(|e| e.0);
+        let mut winding = vec![0i32; cuts.len() - 1];
         let mut hist = vec![0i32; 2 * size + 1];
         hist[size] = UNIT as i32;
         let (mut offset, mut odd, mut covered) = (0i32, 0i32, 0i32);
-        for e in ordered {
-            let x = (e.intercept + 0.5) as u32;
-            if x >= right {
-                break;
-            }
-            let dir = (e.end >> 31) as i32 * 2 - 1;
-            if e.top <= top && e.bottom() >= top + UNIT {
+        for (event, lo, hi) in ordered {
+            let x = event >> 1;
+            let dir = (event & 1) as i32 * 2 - 1;
+            if lo == 0 && hi == UNIT as u16 {
                 offset += dir;
             } else {
-                let lo = e.top.max(top) - top;
-                let hi = e.bottom().min(top + UNIT) - top;
-                for w in &mut winding[lo as usize..hi as usize] {
-                    hist[(size as i32 + *w) as usize] -= 1;
+                for i in usize::from(lo)..usize::from(hi) {
+                    let w = &mut winding[i];
+                    let height = i32::from(cuts[i + 1] - cuts[i]);
+                    hist[(size as i32 + *w) as usize] -= height;
                     *w += dir;
-                    hist[(size as i32 + *w) as usize] += 1;
-                    odd += (*w & 1) * 2 - 1;
+                    hist[(size as i32 + *w) as usize] += height;
+                    odd += ((*w & 1) * 2 - 1) * height;
                 }
             }
             let now = if even_odd {
@@ -786,7 +896,7 @@ impl Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hayro::vello_cpu::{color::AlphaColor, kurbo::Shape, PaintType, RenderMode, Resources};
+    use hayro::vello_cpu::{color::AlphaColor, kurbo::Shape, PaintType, Resources};
 
     fn mask(p: &BezPath, even_odd: bool, w: u16, h: u16) -> Vec<u8> {
         coverage(p, Affine::IDENTITY, even_odd, w, h).unwrap()
@@ -858,6 +968,30 @@ mod tests {
         }
         assert_eq!(mask(&p, false, 1, 1), [191]);
         assert_eq!(mask(&p, true, 1, 1), [128]);
+    }
+
+    #[test]
+    fn nearby_curves_do_not_change_the_coverage_of_a_print_screen() {
+        // Two quarter-duty screens. A separate curved contour occupies
+        // some of the same scanlines but none of the same columns.
+        let mut p = BezPath::new();
+        for i in 0..256 {
+            let t = f64::from(i) / 64.;
+            let end = t + 1. / 256.;
+            p.extend(Rect::new(t, 0., end, 4.).to_path(0.1));
+            p.extend(Rect::new(0., t, 4., end).to_path(0.1));
+        }
+        p.move_to((6., 0.));
+        p.curve_to((11., 0.), (11., 4.), (6., 4.));
+        p.close_path();
+        for (parity, expected) in [(false, 112), (true, 96)] {
+            let alpha = mask(&p, parity, 10, 4);
+            for row in alpha.chunks_exact(10) {
+                assert_eq!(&row[..4], &[expected; 4]);
+                assert_eq!(row[5], 0);
+            }
+            assert_eq!(alpha[17], 255);
+        }
     }
 
     #[test]
@@ -952,15 +1086,12 @@ mod tests {
         assert_eq!(*ctx.transform(), saved);
         ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(0, 0, 255, 255)));
         ctx.fill_rect(&Rect::new(0., 0., 3., 2.));
-        ctx.pop_clip_path();
+        ctx.pop_clip();
         let mut pixels = [0; 8 * 8 * 4];
         ctx.flush();
-        ctx.render_to_buffer(
+        ctx.render(
+            hayro::vello_cpu::PixmapMut::new(8, 8, &mut pixels).unwrap(),
             &mut Resources::new(),
-            &mut pixels,
-            8,
-            8,
-            RenderMode::OptimizeSpeed,
         );
         let pixel = |x: usize, y: usize| &pixels[(y * 8 + x) * 4..][..4];
         assert_eq!(pixel(0, 2), [0, 0, 0, 0]);

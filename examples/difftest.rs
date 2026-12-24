@@ -20,10 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use hayro::hayro_interpret::InterpreterSettings;
+mod support;
 use hayro::hayro_syntax::Pdf;
-use hayro::vello_cpu::color::AlphaColor;
-use hayro::{RenderCache, RenderSettings};
+use hayro::RenderCache;
 use reader_core::{EngineDoc, RenderPath};
 
 /// Channel difference past which a pixel counts as different.
@@ -222,19 +221,8 @@ fn run_file(
         let Some(page) = pages.get(index) else {
             continue;
         };
-        let (wpt, hpt) = page.render_dimensions();
-        // The page stretched to exactly the size the engine drew, which is how
-        // the engine maps it: a whole number of pixels on each axis.
-        let (width, height) = (raster.width, raster.height);
-        let settings = RenderSettings {
-            x_scale: (f64::from(width) / f64::from(wpt).max(f64::MIN_POSITIVE)) as f32,
-            y_scale: (f64::from(height) / f64::from(hpt).max(f64::MIN_POSITIVE)) as f32,
-            width: u16::try_from(width).ok(),
-            height: u16::try_from(height).ok(),
-            bg_color: AlphaColor::from_rgba8(0xFF, 0xFF, 0xFF, 0xFF),
-        };
         let started = Instant::now();
-        let pixmap = hayro::render(page, &cache, &InterpreterSettings::default(), &settings);
+        let pixmap = support::render(page, &cache, raster.width, raster.height);
         let hayro_ms = started.elapsed().as_secs_f64() * 1e3;
 
         let theirs = (u32::from(pixmap.width()), u32::from(pixmap.height()));
