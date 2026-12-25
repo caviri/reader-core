@@ -808,7 +808,7 @@ fn mixed_content_streams_carry_operands_paths_and_cancellation() {
     // Stored DEFLATE blocks force a streaming read without an enormous
     // test file. Split a number at a window edge and an operand list and
     // a contour across streams. A late image is painted where it stands,
-    // and late outlined text requires a full retry.
+    // and an unknown operator requires a full retry.
     let mut data = vec![b' '; 3 * 256 * 1024 - 1];
     data.extend_from_slice(b"40.5 40 l 140 140 l 40 140 l");
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::none());
@@ -830,7 +830,7 @@ fn mixed_content_streams_carry_operands_paths_and_cancellation() {
             last.push_str(" q 20 0 0 20 155 50 cm /Im Do Q");
         }
         if retried {
-            last.push_str(" q BT 1 Tr ET Q");
+            last.push_str(" q 1 Unknown Q");
         }
         let pdf = document(vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),

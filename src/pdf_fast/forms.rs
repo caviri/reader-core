@@ -79,8 +79,12 @@ pub(crate) fn plain_form(dict: &Dict<'_>) -> Option<PlainForm> {
 /// Overprint is inert because each paint here becomes opaque RGB, which
 /// replaces all three components. Simulating separations would change that.
 pub(crate) fn ext_gstate_is_inert(dict: &Dict<'_>) -> bool {
-    dict.keys().all(|key| {
-        let key: &[u8] = key.as_ref();
+    dict.keys().all(|key| is_inert_entry(dict, key.as_ref()))
+}
+
+/// The same for one entry of the dictionary.
+pub(crate) fn is_inert_entry(dict: &Dict<'_>, key: &[u8]) -> bool {
+    {
         match key {
             b"Type" => is_name(dict, key, &[b"ExtGState"]),
 
@@ -106,7 +110,7 @@ pub(crate) fn ext_gstate_is_inert(dict: &Dict<'_>) -> bool {
             // Line style, font, and whatever is not in the table.
             _ => false,
         }
-    })
+    }
 }
 
 fn is_name(dict: &Dict<'_>, key: &[u8], accepted: &[&[u8]]) -> bool {

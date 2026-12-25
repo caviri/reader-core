@@ -9,13 +9,17 @@
 
 use std::io::Write;
 
-use hayro::hayro_interpret::{InterpreterCache, InterpreterSettings};
+use hayro::hayro_interpret::font::GlyphRun;
+use hayro::hayro_interpret::{
+    interpret, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    InterpreterCache, InterpreterSettings, SoftMask,
+};
 use hayro::hayro_syntax::content::TypedIter;
 use hayro::hayro_syntax::object::dict::keys;
 use hayro::hayro_syntax::object::{Dict, Name, Object, Stream};
 use hayro::hayro_syntax::page::Resources;
 use hayro::hayro_syntax::xref::XRef;
-use hayro::vello_cpu::kurbo::{Affine, Cap, Join, PathEl};
+use hayro::vello_cpu::kurbo::{Affine, BezPath, Cap, Join, PathEl, Rect};
 use hayro::vello_cpu::Pixmap;
 
 use super::{shading, tiling, FormIdentity, GState};
@@ -283,6 +287,11 @@ pub(super) struct Borrowed {
     /// Each `gs` that changes the picture, and the matrix it was made
     /// under, to which a soft mask belongs (§11.6.5.3).
     states: Vec<(Affine, Vec<u8>)>,
+    /// Whether one of them does more than set the constant opacities, which
+    /// the reader keeps as well.
+    complex: bool,
+    /// The text rendering mode (§9.3.6).
+    pub mode: f64,
 }
 
 impl Borrowed {
@@ -293,11 +302,17 @@ impl Borrowed {
             fill: Ink::default(),
             stroke: Ink::default(),
             states: Vec::new(),
+            complex: false,
+            mode: 0.,
         }
     }
 
     pub(super) fn has_states(&self) -> bool {
         !self.states.is_empty()
+    }
+
+    pub(super) fn is_complex(&self) -> bool {
+        self.complex
     }
 
     pub(super) fn is_plain(&self) -> bool {
@@ -320,7 +335,8 @@ impl Borrowed {
     }
 
     /// `None` if there are too many to carry along.
-    pub(super) fn push_state(&mut self, raw: &[u8]) -> Option<()> {
+    pub(super) fn push_state(&mut self, raw: &[u8], complex: bool) -> Option<()> {
+        self.complex |= complex;
         if self.states.len() >= 64 || raw.len() > 256 {
             return None;
         }
@@ -378,6 +394,9 @@ impl Borrowed {
             let _ = write!(out, "{dash} ");
         }
         let _ = writeln!(out, "] {} d", style.dash_offset);
+        if self.mode != 0. {
+            let _ = writeln!(out, "{} Tr", self.mode);
+        }
     }
 }
 
@@ -401,6 +420,111 @@ pub(super) fn write_path(out: &mut Vec<u8>, path: impl Iterator<Item = PathEl>) 
             PathEl::ClosePath => writeln!(out, "h"),
         };
     }
+}
+
+/// Asks the interpreter what an operator would do, by watching it.
+#[derive(Default)]
+pub(super) struct Probe {
+    paths: usize,
+    clips: Vec<ClipPath>,
+}
+
+impl Probe {
+    fn run<'a>(
+        program: &[u8],
+        resources: &Resources<'a>,
+        (xref, cache, settings): (&'a XRef, &InterpreterCache<'a>, &InterpreterSettings),
+        matrix: Affine,
+        bounds: Rect,
+    ) -> Self {
+        let mut probe = Self::default();
+        let mut context = Context::new(matrix, bounds, cache, xref, settings.clone());
+        interpret(TypedIter::new(program), resources, &mut context, &mut probe);
+        probe
+    }
+
+    /// Whether marked content that begins with `begin` shows. It may belong
+    /// to a layer, or to one of a set of layers under some policy (§8.11).
+    pub(super) fn shows<'a>(
+        begin: &[u8],
+        resources: &Resources<'a>,
+        scope: (&'a XRef, &InterpreterCache<'a>, &InterpreterSettings),
+    ) -> bool {
+        let program = [begin, b" 0 0 1 1 re f EMC"].concat();
+        let bounds = Rect::new(0., 0., 1., 1.);
+        Self::run(&program, resources, scope, Affine::IDENTITY, bounds).paths > 0
+    }
+
+    /// The clip that a text object leaves behind, in device space.
+    pub(super) fn text_clip<'a>(
+        program: &[u8],
+        resources: &Resources<'a>,
+        scope: (&'a XRef, &InterpreterCache<'a>, &InterpreterSettings),
+        origin: Affine,
+        bounds: Rect,
+    ) -> Vec<ClipPath> {
+        Self::run(program, resources, scope, origin, bounds).clips
+    }
+}
+
+impl<'a> Device<'a> for Probe {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {
+        self.paths += 1;
+    }
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        self.clips.push(clip.clone());
+    }
+    fn pop_clip(&mut self) {}
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+    fn pop_transparency_group(&mut self) {}
+    fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+}
+
+/// The end of an inline image whose `BI` ends at `from`. `Some(None)` if there
+/// is more of it to come, `None` if that is not what this is. With `whole`,
+/// `data` is all there is.
+///
+/// Nothing states the length of the data, and `EI` can occur in it (§8.9.7).
+/// What follows the real one is a content stream again.
+pub(super) fn inline_image_end(data: &[u8], from: usize, whole: bool) -> Option<Option<usize>> {
+    const LOOK_AHEAD: usize = 24;
+    let white = |b: &u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
+    let token = |at: usize, name: &[u8]| {
+        data[at..].starts_with(name)
+            && at > 0
+            && white(&data[at - 1])
+            && data.get(at + 2).is_none_or(white)
+    };
+    let find = |from: usize, name: &[u8]| {
+        memchr::memmem::find_iter(&data[from..], name)
+            .map(|at| from + at)
+            .find(|&at| token(at, name))
+    };
+    let Some(start) = find(from, b"ID") else {
+        return (data.len() - from < 64 * 1024).then_some(None);
+    };
+    let mut at = start + 3;
+    while let Some(end) = data.get(at..).and_then(|_| find(at, b"EI")) {
+        let after = &data[end + 2..];
+        if after.len() < LOOK_AHEAD && !whole {
+            return Some(None);
+        }
+        let after = &after[..after.len().min(LOOK_AHEAD)];
+        if after.iter().all(|b| white(b) || (32..127).contains(b)) {
+            return Some(Some(end + 2));
+        }
+        at = end + 2;
+    }
+    Some(None)
 }
 
 /// How many placements each form amounts to, counted once.

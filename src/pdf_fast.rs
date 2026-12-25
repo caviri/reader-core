@@ -123,7 +123,8 @@ use crate::settled::SettledContext;
 // Shared with the fast paths in the child modules and `form_cache`.
 #[allow(unused_imports)]
 pub(crate) use forms::{
-    blend_mode, ext_gstate_is_inert, gap_cap_alpha, plain_form, subpixel_dash_alpha, PlainForm,
+    blend_mode, ext_gstate_is_inert, gap_cap_alpha, is_inert_entry, plain_form,
+    subpixel_dash_alpha, PlainForm,
 };
 
 /// Threshold (segments in a single filled path) above which we switch to the
@@ -644,6 +645,10 @@ impl FastPdf {
             Some(&mut persistent.no_deep_pat_res),
         )? {
             persistent.last_path = Some(path);
+            if path == RenderPath::Elements && has_appearances(page) {
+                // Its annotations are on it already.
+                return Ok(raster);
+            }
             return finish(raster);
         }
 
@@ -1387,15 +1392,21 @@ fn try_render_page_fast_with_session(
     // element to the renderer that is best at it.
     if !streamed
         && !dense
-        && !appearances
         && (max_form_nodes >= crate::form_cache::FORM_DAG_FANOUT_THRESHOLD
             || ((has_shading || has_pattern || has_xobject)
                 && elements::page_holds_heavy_paint(page.resources())))
     {
         if let Some(raster) =
-            graphics::render(page, base_transform, (width, height), None, settings, true)?
+            graphics::render_content(page, base_transform, (width, height), None, settings, true)?
         {
-            return Ok(Some((raster, RenderPath::Elements)));
+            let raster = if appearances {
+                annotate(page, base_transform, raster, settings)
+            } else {
+                Some(raster)
+            };
+            if let Some(raster) = raster {
+                return Ok(Some((raster, RenderPath::Elements)));
+            }
         }
     }
 
@@ -1429,6 +1440,33 @@ fn try_render_page_fast_with_session(
     }
 
     Ok(None)
+}
+
+/// Whether annotations bring artwork that has to be painted with the page.
+/// Marks that the reader makes up itself go on top of any raster.
+fn has_appearances(page: &Page<'_>) -> bool {
+    page.raw().contains_key(keys::ANNOTS)
+        && (crate::pdf::annotations::needs_ordered_appearances(page)
+            || crate::pdf::normal_appearances(page).next().is_some())
+}
+
+/// Paint the annotations of a page over a picture of its content.
+fn annotate(
+    page: &Page<'_>,
+    base: Affine,
+    raster: Raster,
+    settings: &InterpreterSettings,
+) -> Option<Raster> {
+    let size = (
+        u16::try_from(raster.width).ok()?,
+        u16::try_from(raster.height).ok()?,
+    );
+    let mut content = Pixmap::new(size.0, size.1);
+    content.data_as_u8_slice_mut().copy_from_slice(&raster.rgba);
+    let cache = InterpreterCache::new();
+    crate::groups::over_page(page, &cache, settings, base, size, |ctx| {
+        crate::pdf::paint_patch(ctx, 0., 0., content);
+    })
 }
 
 /// Filter only. Text and comments can produce false positives. Inspect

@@ -27,7 +27,7 @@ use hayro::hayro_interpret::{
 };
 use hayro::hayro_syntax::content::TypedIter;
 use hayro::hayro_syntax::object::dict::keys;
-use hayro::hayro_syntax::object::{Dict, Name, Object};
+use hayro::hayro_syntax::object::{Dict, Name};
 use hayro::hayro_syntax::page::Page;
 use hayro::vello_cpu::color::AlphaColor;
 use hayro::vello_cpu::kurbo::{
@@ -3824,7 +3824,7 @@ fn replay<'r>(
                 }
                 ChunkDrawOp::ForeignState { start, len } => {
                     st.borrow(base)
-                        .push_state(slice_of(&res.text, start, len))?;
+                        .push_state(slice_of(&res.text, start, len), true)?;
                 }
                 ChunkDrawOp::Element { start, len } => {
                     st.borrow(base);
@@ -4815,8 +4815,7 @@ pub(super) fn render(
     // Decline pages with unmodelled page-level features (annotations,
     // transparency groups, default color space overrides, or sub-viewport crop
     // boxes) so the general/streaming renderers handle them exactly.
-    if page.raw().get::<Object<'_>>(b"Annots").is_some()
-        || page.raw().get::<Object<'_>>(b"Group").is_some()
+    if super::has_appearances(page)
         || [b"DefaultGray".as_slice(), b"DefaultRGB"]
             .iter()
             .any(|name| {

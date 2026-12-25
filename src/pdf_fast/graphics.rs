@@ -15,24 +15,24 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use hayro::hayro_interpret::{interpret, Context, InterpreterCache, InterpreterSettings};
+use hayro::hayro_interpret::{interpret, Context, FillRule, InterpreterCache, InterpreterSettings};
 use hayro::hayro_syntax::content::{ops::TypedInstruction, TypedIter};
 use hayro::hayro_syntax::object::dict::keys;
-use hayro::hayro_syntax::object::{Dict, FromBytes, Name, Object, Stream};
+use hayro::hayro_syntax::object::{Array, Dict, FromBytes, Name, Object, Stream};
 use hayro::hayro_syntax::page::{Page, Resources};
 use hayro::vello_cpu::kurbo::{Affine, Cap, Join, Point, Rect, Shape};
 use hayro::vello_cpu::peniko::Fill;
 
 use super::canvas::Canvas;
 use super::elements::{
-    can_repeat_state, shading_kind, write_path, Borrowed, Graphs, Ink, Kind, Loans,
+    inline_image_end, shading_kind, write_path, Borrowed, Graphs, Ink, Kind, Loans, Probe,
 };
 use super::input::Input;
 use super::labels::Labels;
 use super::path::Path;
 use super::{
-    check_stream_budget, ext_gstate_is_inert, plain_form, push_crop_clip_if_needed, scan_parse_f64,
-    GState, PlainForm, MAX_SAFE_CONTENT_STREAM_BYTES, MAX_SAFE_Q_DEPTH,
+    check_stream_budget, ext_gstate_is_inert, is_inert_entry, plain_form, push_crop_clip_if_needed,
+    scan_parse_f64, GState, PlainForm, MAX_SAFE_CONTENT_STREAM_BYTES, MAX_SAFE_Q_DEPTH,
 };
 use crate::{Raster, ReaderError, Result};
 
@@ -66,6 +66,26 @@ const LEADING: usize = 0;
 pub(super) fn render(
     page: &Page<'_>,
     base: Affine,
+    size: (u32, u32),
+    input: Option<&Input<'_>>,
+    settings: &InterpreterSettings,
+    lend: bool,
+) -> Result<Option<Raster>> {
+    let annotated = if lend {
+        super::has_appearances(page)
+    } else {
+        page.raw().get::<Object<'_>>(b"Annots").is_some()
+    };
+    if annotated {
+        return Ok(None);
+    }
+    render_content(page, base, size, input, settings, lend)
+}
+
+/// The same, leaving any annotations to the caller.
+pub(super) fn render_content(
+    page: &Page<'_>,
+    base: Affine,
     (width, height): (u32, u32),
     input: Option<&Input<'_>>,
     settings: &InterpreterSettings,
@@ -76,7 +96,6 @@ pub(super) fn render(
     };
     if w == 0
         || h == 0
-        || page.raw().get::<Object<'_>>(b"Annots").is_some()
         || (!lend && page.raw().get::<Object<'_>>(b"Group").is_some())
         || remaps_device_colors(page.resources())
     {
@@ -178,6 +197,14 @@ struct Renderer<'p, 'a> {
     // The program that leads up to the text object that is open, if its
     // colours are not all this reader's.
     text_state: Option<Vec<u8>>,
+    // Whether that object adds to the clip, and whether it paints at all.
+    text_clips: bool,
+    text_paints: bool,
+    // Marked content that is open, and whether it is hidden.
+    marks: Vec<bool>,
+    // No more of the content stream is to come.
+    at_end: bool,
+    layers: HashMap<Vec<u8>, bool>,
     failure: Option<ReaderError>,
 }
 
@@ -220,6 +247,11 @@ impl<'p, 'a> Renderer<'p, 'a> {
             loans: Loans::default(),
             graphs: Graphs::default(),
             text_state: None,
+            text_clips: false,
+            text_paints: true,
+            marks: Vec::new(),
+            at_end: false,
+            layers: HashMap::new(),
             failure: None,
         }
     }
@@ -231,12 +263,46 @@ impl<'p, 'a> Renderer<'p, 'a> {
 
     /// Queue an element of the page, given the operators that paint it.
     fn lend(&mut self, kind: Kind, paint: &[u8]) -> Option<()> {
+        if self.is_hidden() {
+            return Some(());
+        }
         let origin = self.state.borrowed.as_ref()?.origin;
         if !self.loans.accepts(kind, origin) {
             self.settle()?;
         }
         let borrowed = self.state.borrowed.as_ref()?;
         self.loans.push(kind, borrowed, &self.state.style, paint);
+        Some(())
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.marks.contains(&true)
+    }
+
+    fn begin_marked(&mut self, op: &[u8], tag: &[u8], object: &[u8], raw: &[u8]) -> Option<()> {
+        if op == b"DP" {
+            return marked_content_is_inert(op, tag, object).then_some(());
+        }
+        if op != b"BDC" || self.marks.len() >= MAX_SAFE_Q_DEPTH {
+            return None;
+        }
+        let hidden = if marked_content_is_inert(op, tag, object) {
+            false
+        } else if let Some(&hidden) = self.layers.get(raw) {
+            hidden
+        } else {
+            let scope = (self.page.xref(), &self.cache, &self.settings);
+            let hidden = !Probe::shows(raw, &self.resources, scope);
+            if self.layers.len() < 4096 && raw.len() < 256 {
+                self.layers.insert(raw.to_vec(), hidden);
+            }
+            hidden
+        };
+        // Part of a text object cannot be left out of it.
+        if hidden && self.in_text {
+            return None;
+        }
+        self.marks.push(hidden);
         Some(())
     }
 
@@ -275,6 +341,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
     }
 
     fn finish(mut self, accepted: bool) -> Result<Option<Raster>> {
+        self.at_end = true;
         let accepted = accepted && self.feed(b"\n") && self.settle().is_some();
         if let Some(error) = self.failure {
             return Err(error);
@@ -371,7 +438,24 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 if !self.path.is_empty() || self.clip.is_some() || !args.is_empty() {
                     return None;
                 }
-                marked_content_is_inert(op, tag, object?).then_some(())?;
+                if self.lends() {
+                    self.begin_marked(op, tag, object?, &data[start..pos])?;
+                } else {
+                    marked_content_is_inert(op, tag, object?).then_some(())?;
+                }
+            } else if self.lends() && op == b"BI" {
+                if !self.is_between_objects() || object.is_some() || !args.is_empty() {
+                    return None;
+                }
+                let Some(end) = inline_image_end(data, pos, self.at_end)? else {
+                    break;
+                };
+                self.lend(Kind::General, &data[start..end])?;
+                pos = end;
+            } else if self.lends() && op == b"EMC" {
+                self.marks.pop();
+            } else if self.lends() && op == b"BMC" {
+                self.marks.push(false);
             } else if self.in_text || op == b"BT" {
                 self.text_op(op, object, args, &data[start..pos])?;
             } else {
@@ -450,13 +534,23 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 }
                 let fills = matches!(op, b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*");
                 let strokes = matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
+                let hidden = self.is_hidden();
+                let style = &self.state.style;
+                // Both paints are one object, which a constant opacity is for.
+                let blended =
+                    fills && strokes && (style.fill_alpha < 1. || style.stroke_alpha < 1.);
+                // The long ones are stroked in parts, which must not overlap.
+                if strokes && style.stroke_alpha < 1. && self.path.small().is_none() {
+                    return None;
+                }
                 let foreign = active
                     && self.state.borrowed.as_ref().is_some_and(|b| {
-                        (fills || strokes) && b.has_states()
+                        (fills || strokes) && (b.is_complex() || blended)
                             || fills && b.fill.is_set()
                             || strokes && b.stroke.is_set()
                     });
-                if foreign {
+                if hidden {
+                } else if foreign {
                     // Longer paths belong to the renderers below.
                     if self.path.len() > MAX_LENT_PATH {
                         return None;
@@ -588,25 +682,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
                     };
                     dash.0.iter::<f64>().take(257).collect()
                 };
-                let period: f64 = pattern.iter().sum();
-                if pattern.len() > 256
-                    || pattern.iter().any(|&v| v < 0.)
-                    || !period.is_finite()
-                    || (!pattern.is_empty() && period == 0.)
-                {
-                    return None;
-                }
-                style.dash_array = pattern;
-                style.dash_offset = if period == 0. {
-                    0.
-                } else {
-                    let cycle = if style.dash_array.len() % 2 == 1 {
-                        period * 2.
-                    } else {
-                        period
-                    };
-                    phase.rem_euclid(cycle)
-                };
+                set_dash(style, pattern, phase)?;
             }
             (b"CS" | b"cs", []) => {
                 let name = Name::new(object?.strip_prefix(b"/")?)?;
@@ -694,6 +770,10 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 Some(())
             }
             (b"gs", []) if self.lends() => self.graphics_state(object?, raw),
+            (b"Tr", &[mode]) => {
+                self.state.borrowed.as_mut()?.mode = text_mode(mode)?;
+                Some(())
+            }
             (b"Tf" | b"TL" | b"Tc" | b"Tw" | b"Tz" | b"Ts", _) => {
                 self.text_setting(op, object, args, raw)
             }
@@ -708,8 +788,57 @@ impl<'p, 'a> Renderer<'p, 'a> {
         if ext_gstate_is_inert(&dict) && !borrowed.has_states() {
             return Some(());
         }
-        can_repeat_state(&dict).then_some(())?;
-        borrowed.push_state(raw)
+        let mut opacity = false;
+        let mut complex = false;
+        let style = &mut self.state.style;
+        for key in dict.keys() {
+            match key.as_ref() {
+                key @ (b"ca" | b"CA") => {
+                    let alpha = dict.get::<f32>(key)?.clamp(0., 1.);
+                    if key == b"ca" {
+                        style.fill_alpha = alpha;
+                    } else {
+                        style.stroke_alpha = alpha;
+                    }
+                    opacity = true;
+                }
+                b"LW" => style.line_width = dict.get::<f64>(b"LW").filter(|w| *w >= 0.)?,
+                b"ML" => style.miter_limit = dict.get::<f64>(b"ML").filter(|m| *m >= 1.)?,
+                b"LC" => {
+                    style.line_cap = match dict.get::<i32>(b"LC")? {
+                        0 => Cap::Butt,
+                        1 => Cap::Round,
+                        2 => Cap::Square,
+                        _ => return None,
+                    }
+                }
+                b"LJ" => {
+                    style.line_join = match dict.get::<i32>(b"LJ")? {
+                        0 => Join::Miter,
+                        1 => Join::Round,
+                        2 => Join::Bevel,
+                        _ => return None,
+                    }
+                }
+                b"D" => {
+                    let dash = dict.get::<Array<'_>>(b"D")?;
+                    let mut parts = dash.flex_iter();
+                    let pattern = parts.next::<Array<'_>>()?;
+                    let phase = parts.next::<f64>().unwrap_or(0.);
+                    let pattern = pattern.iter::<f64>().take(257).collect();
+                    set_dash(style, pattern, phase)?;
+                }
+                // Text and transfer functions belong to other readers.
+                key @ (b"Font" | b"TR" | b"TR2") => {
+                    is_inert_entry(&dict, key).then_some(())?;
+                }
+                key => complex |= !is_inert_entry(&dict, key),
+            }
+        }
+        if opacity || complex || borrowed.has_states() {
+            borrowed.push_state(raw, complex)?;
+        }
+        Some(())
     }
 
     // A form that only places its content is read in place. Of the others, and
@@ -718,7 +847,10 @@ impl<'p, 'a> Renderer<'p, 'a> {
         let Some(borrowed) = &self.state.borrowed else {
             return self.form(object);
         };
-        let plain = borrowed.is_plain();
+        if self.is_hidden() {
+            return Some(());
+        }
+        let plain = borrowed.is_plain() && borrowed.mode < 4.;
         let name = Name::new(object.strip_prefix(b"/")?)?;
         let stream = self.resources.get_x_object(&name)?;
         let dict = stream.dict();
@@ -812,6 +944,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
             }
             self.settle()?;
             outer = Some(std::mem::replace(&mut self.resources, own));
+            self.layers.clear();
             self.font_reads.change_scope();
             self.labels.forget();
             self.state.font_is_foreign = !self.state.font.is_empty();
@@ -835,6 +968,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
         }
 
         self.form_depth += 1;
+        let outer_end = std::mem::replace(&mut self.at_end, true);
         let used = self.consume(&content)?;
         // The end of the stream delimits its last token.
         let mut tail = content[used..].to_vec();
@@ -848,6 +982,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
         {
             return None;
         }
+        self.at_end = outer_end;
         self.form_depth -= 1;
 
         if outer.is_some() || saved.clips != self.canvas.clip_depth() {
@@ -855,6 +990,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
         }
         if let Some(outer) = outer {
             self.resources = outer;
+            self.layers.clear();
             self.font_reads.change_scope();
             self.labels.forget();
         }
@@ -912,7 +1048,15 @@ impl<'p, 'a> Renderer<'p, 'a> {
             (b"BT", None, []) if !self.in_text && self.path.is_empty() && self.clip.is_none() => {
                 self.in_text = true;
                 self.text_state = None;
-                if self.state.borrowed.as_ref().is_some_and(|b| !b.is_plain()) {
+                let mode = self.state.borrowed.as_ref().map_or(0., |b| b.mode);
+                self.text_clips = mode >= 4.;
+                self.text_paints = !matches!(mode as u8, 3 | 7);
+                if self
+                    .state
+                    .borrowed
+                    .as_ref()
+                    .is_some_and(|b| !b.is_plain() || mode != 0.)
+                {
                     self.keep_text_state();
                 }
                 self.labels.begin();
@@ -944,10 +1088,16 @@ impl<'p, 'a> Renderer<'p, 'a> {
             (b"Td", None, [_, _]) | (b"Tm", None, [_, _, _, _, _, _]) | (b"T*", None, []) => {}
             (b"Tj" | b"'", Some(s), []) if s.starts_with(b"(") || s.starts_with(b"<") => {}
             (b"TJ", Some(s), []) if s.starts_with(b"[") => {}
-            (b"Tr", None, &[0.]) if self.in_text && self.lends() => return Some(()),
+            (b"Tr", None, &[mode]) if self.in_text && self.lends() => {
+                let mode = text_mode(mode)?;
+                self.keep_text_state();
+                self.text_clips |= mode >= 4.;
+                self.text_paints |= !matches!(mode as u8, 3 | 7);
+                self.state.borrowed.as_mut()?.mode = mode;
+            }
             (
                 b"rg" | b"RG" | b"g" | b"G" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"SC" | b"scn"
-                | b"SCN" | b"gs",
+                | b"SCN" | b"gs" | b"w" | b"J" | b"j" | b"M" | b"d",
                 ..,
             ) if self.in_text && self.lends() => {
                 // Part of the text object, and of the state it leaves behind.
@@ -982,11 +1132,31 @@ impl<'p, 'a> Renderer<'p, 'a> {
         if !self.in_text {
             let text = std::mem::take(&mut self.text);
             if let Some(state) = self.text_state.take() {
-                let mut program = b"Q q\n".to_vec();
-                program.extend_from_slice(&state);
-                program.extend_from_slice(&text);
-                self.lend(Kind::General, &program)?;
-            } else {
+                let program = [state, text].concat();
+                if self.text_paints {
+                    self.lend(Kind::General, &[b"Q q\n", &program[..]].concat())?;
+                }
+                if self.text_clips {
+                    self.settle()?;
+                    let origin = self.state.borrowed.as_ref()?.origin;
+                    let scope = (self.page.xref(), &self.cache, &self.settings);
+                    let bounds = self.canvas.bounds();
+                    let clips = Probe::text_clip(&program, &self.resources, scope, origin, bounds);
+                    if clips.is_empty() {
+                        // Not a glyph to see anything through.
+                        self.canvas.clip(Default::default(), Fill::NonZero);
+                    }
+                    for clip in clips {
+                        self.charge_clip(clip.path.elements().len() + 1)?;
+                        let rule = match clip.fill {
+                            FillRule::NonZero => Fill::NonZero,
+                            FillRule::EvenOdd => Fill::EvenOdd,
+                        };
+                        self.canvas.clip(clip.path, rule);
+                    }
+                    self.state.clips = self.canvas.clip_depth();
+                }
+            } else if !self.is_hidden() {
                 self.settle()?;
                 self.text = text;
                 self.interpret_text();
@@ -1039,6 +1209,33 @@ impl<'p, 'a> Renderer<'p, 'a> {
             self.labels.remember(metrics);
         }
     }
+}
+
+fn set_dash(style: &mut GState, pattern: Vec<f64>, phase: f64) -> Option<()> {
+    let period: f64 = pattern.iter().sum();
+    if pattern.len() > 256
+        || pattern.iter().any(|&v| v < 0.)
+        || !period.is_finite()
+        || (!pattern.is_empty() && period == 0.)
+    {
+        return None;
+    }
+    style.dash_array = pattern;
+    style.dash_offset = if period == 0. {
+        0.
+    } else {
+        let cycle = if style.dash_array.len() % 2 == 1 {
+            period * 2.
+        } else {
+            period
+        };
+        phase.rem_euclid(cycle)
+    };
+    Some(())
+}
+
+fn text_mode(mode: f64) -> Option<f64> {
+    (mode.fract() == 0. && (0. ..=7.).contains(&mode)).then_some(mode)
 }
 
 // The device operators then stand for other colour spaces.

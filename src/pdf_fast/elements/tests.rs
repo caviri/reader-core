@@ -349,3 +349,126 @@ fn the_first_known_blend_mode_of_a_list_counts() {
         near(at(&image, 50., 50.), want, list);
     }
 }
+
+/// Six to the fifth placements, which only the cache of forms can draw.
+fn graph() -> Vec<String> {
+    let mut extra: Vec<_> = (6..14)
+        .map(|child| {
+            let calls: String = [(0, 0), (50, 0), (0, 50), (50, 50), (25, 25), (10, 30)]
+                .iter()
+                .map(|(x, y)| format!("q .5 0 0 .5 {x} {y} cm /F Do Q "))
+                .collect();
+            form(
+                &format!(
+                    "/Group << /S /Transparency >> \
+                     /Resources << /XObject << /F {child} 0 R >> >>"
+                ),
+                &calls,
+            )
+        })
+        .collect();
+    extra.push(form("/Resources << >>", "0 0 1 rg 0 0 100 100 re f"));
+    extra
+}
+
+#[test]
+fn anything_a_page_can_hold_may_stand_beside_a_graph() {
+    let resources = "/XObject << /G 5 0 R >> \
+        /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> >> \
+        /ExtGState << /Pen << /LW 10 /LC 0 /D [[] 0] /CA .5 >> /Half << /ca .5 >> >> \
+        /Properties << /On 14 0 R /Off 15 0 R >>";
+    // Everything goes on a white square at the bottom left.
+    let base = "/G Do 1 g 0 0 50 50 re f 1 0 0 rg 1 0 0 RG ";
+    for (what, content, (x, y), want) in [
+        (
+            "an inline image",
+            "q 40 0 0 40 5 5 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID 00FF00> EI Q",
+            (25., 25.),
+            [0, 255, 0],
+        ),
+        (
+            "outlined text",
+            "BT /F 60 Tf 1 Tr 12 w 5 5 Td (I) Tj 0 Tr ET",
+            (8., 25.),
+            [255, 0, 0],
+        ),
+        (
+            "text as a clip",
+            "q BT /F 60 Tf 7 Tr 5 5 Td (I) Tj ET 0 1 0 rg 0 0 50 50 re f Q",
+            (40., 25.),
+            [255; 3],
+        ),
+        (
+            "text as a clip",
+            "q BT /F 60 Tf 7 Tr 5 5 Td (I) Tj ET 0 1 0 rg 0 0 50 50 re f Q",
+            (13.5, 25.),
+            [0, 255, 0],
+        ),
+        (
+            "a line style from a state",
+            "/Pen gs 0 25 m 50 25 l S",
+            (25., 27.),
+            [255, 128, 128],
+        ),
+        (
+            "opacity that ends with its state",
+            "q /Half gs 0 0 20 20 re f Q 30 0 20 20 re f",
+            (40., 10.),
+            [255, 0, 0],
+        ),
+        (
+            "a layer that is on",
+            "/OC /On BDC 0 0 50 50 re f EMC",
+            (25., 25.),
+            [255, 0, 0],
+        ),
+        (
+            "a layer that is off",
+            "/OC /Off BDC 0 0 50 50 re f BT /F 60 Tf 5 5 Td (I) Tj ET EMC",
+            (13.5, 25.),
+            [255; 3],
+        ),
+    ] {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [14 0 R 15 0 R] \
+             /D << /OFF [15 0 R] >> >> >>"
+                .to_owned(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+                 /Resources << {resources} >> /Annots [16 0 R] >>"
+            ),
+            stream("", &format!("{base}{content}")),
+        ];
+        objects.extend(graph());
+        objects.push("<< /Type /OCG /Name (On) >>".into());
+        objects.push("<< /Type /OCG /Name (Off) >>".into());
+        objects.push(
+            "<< /Type /Annot /Subtype /Square /Rect [60 60 80 80] /AP << /N 17 0 R >> >>".into(),
+        );
+        objects.push(form("/Resources << >>", "1 1 0 rg 0 0 100 100 re f"));
+        // The graph has nine levels, so the numbers above follow it.
+        assert_eq!(graph().len(), 9);
+        let data = super::super::test_pdf::document(&objects);
+        let doc = FastPdf::open(data).unwrap();
+        let image = doc.render_fit(0, SIDE).unwrap();
+        near(at(&image, x, y), want, what);
+        near(at(&image, 25., 75.), [0, 0, 255], what);
+        near(at(&image, 70., 70.), [255, 255, 0], what);
+    }
+}
+
+#[test]
+fn the_data_of_an_inline_image_can_contain_its_own_end() {
+    use super::inline_image_end;
+    let content = b"BI /W 9 /H 1 ID \x01 EI \x02\xff EI Q 1 0 0 rg 0 0 10 10 re f";
+    let end = content.windows(4).position(|w| w == b"EI Q").unwrap() + 2;
+    assert_eq!(inline_image_end(content, 2, true), Some(Some(end)));
+    assert_eq!(inline_image_end(content, 2, false), Some(Some(end)));
+    // Too little follows to tell, until it is known to be all.
+    assert_eq!(inline_image_end(&content[..end + 2], 2, false), Some(None));
+    assert_eq!(
+        inline_image_end(&content[..end + 2], 2, true),
+        Some(Some(end))
+    );
+}
