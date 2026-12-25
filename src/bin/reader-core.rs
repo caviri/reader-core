@@ -89,7 +89,7 @@ fn main() {
 
     let t_open = Instant::now();
     let mut doc = match EngineDoc::open(Path::new(path)) {
-        Ok(d) => d,
+        Ok(d) => d.with_system_fonts(),
         Err(e) => {
             emit_error("abrir", 0, &e.to_string());
             std::process::exit(1);

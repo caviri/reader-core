@@ -316,9 +316,61 @@ pub struct FastPdf {
     pub(crate) labels: std::sync::OnceLock<crate::pdf_stream::navigation::Labels>,
     pub(crate) boxes: crate::pdf::BoxCache,
     pub(crate) settings: InterpreterSettings,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) installed: Option<InstalledFonts>,
+}
+
+/// The same document with its missing fonts taken from this computer. It is
+/// made once, when a page first needs a font the document does not carry.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct InstalledFonts {
+    asked: Arc<std::sync::atomic::AtomicBool>,
+    copy: std::sync::OnceLock<Option<Box<FastPdf>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FastPdf {
+    pub(crate) fn watch_fonts(&mut self) {
+        if let Some(installed) = &mut self.installed {
+            installed.copy = Default::default();
+            crate::fonts::system::watch(&mut self.settings, installed.asked.clone());
+        }
+    }
+
+    fn with_installed_fonts(&self, index: usize) -> Option<&Self> {
+        let installed = self.installed.as_ref()?;
+        if installed.copy.get().is_none()
+            && !installed.asked.load(std::sync::atomic::Ordering::Relaxed)
+            && !crate::fonts::system::is_missing_font(self.page(index).ok()?)
+        {
+            return None;
+        }
+        let copy = installed.copy.get_or_init(|| {
+            let data = crate::fonts::system::embed(&self.pdf, &self.settings)?;
+            let mut copy = Self::open_prepared(data).ok()?;
+            // An unusual cross-reference table can lose the way to the rest
+            // of the file. Keep the document as it was opened.
+            if copy.page_count() != self.page_count() {
+                return None;
+            }
+            copy.settings = self.settings.clone();
+            copy.layer_zoom = self.layer_zoom;
+            Some(Box::new(copy))
+        });
+        copy.as_deref()
+    }
 }
 
 impl FastPdf {
+    pub(crate) fn set_layer_zoom(&mut self, zoom: f64) {
+        self.layer_zoom = zoom;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(Some(copy)) = self.installed.as_mut().and_then(|i| i.copy.get_mut()) {
+            copy.layer_zoom = zoom;
+        }
+    }
+
     pub fn open(mut data: Vec<u8>) -> Result<Self> {
         let prepared = prepare_document(&mut data);
         let iterative =
@@ -350,6 +402,8 @@ impl FastPdf {
             labels: Default::default(),
             boxes: Default::default(),
             settings: crate::fonts::settings(),
+            #[cfg(not(target_arch = "wasm32"))]
+            installed: None,
         })
     }
 
@@ -502,6 +556,32 @@ impl FastPdf {
     }
 
     pub(crate) fn render_target<'a>(
+        &'a self,
+        index: usize,
+        target: PageTarget,
+        session: &mut FastSessionCache<'a>,
+    ) -> Result<Raster> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(copy) = self.with_installed_fonts(index) {
+            return copy
+                .render_own(index, target, session)
+                .or_else(|_| self.render_own(index, target, session));
+        }
+        let raster = self.render_own(index, target, session)?;
+        // A form or an unreadable font program can ask for a substitute that
+        // the page's own resources do not announce.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(copy) = self.with_installed_fonts(index) {
+            let path = session.persistent.last_path;
+            return copy.render_own(index, target, session).or_else(|_| {
+                session.persistent.last_path = path;
+                Ok(raster)
+            });
+        }
+        Ok(raster)
+    }
+
+    fn render_own<'a>(
         &'a self,
         index: usize,
         target: PageTarget,

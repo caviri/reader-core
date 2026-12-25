@@ -57,7 +57,11 @@ Use `EngineDoc::from_bytes(bytes)` for an owned buffer on either target. Page in
 
 For maps or plans with zoom-dependent layers, call `doc.set_layer_zoom(1.75)?` before borrowing a session. This means 175% viewer magnification. Raster density is independent. The default is 1.0.
 
-For unembedded CJK fonts, load a local face with `reader_core::CjkFont::new(font_bytes, 0)?` and keep the returned document with `let mut doc = doc.with_cjk_font(&font);`. The second argument selects a face in a collection. The library never downloads fonts. The default `unicode-fallback` feature adds offline shaping for generated form text, vertical alternates for supplied faces and missing glyphs from six bundled DejaVu faces. The reader loads each compressed face on first use. For CJK text, supply a font with the required regional coverage. Set `default-features = false` for a smaller build with reduced font support.
+For unembedded CJK fonts, load a local face with `reader_core::CjkFont::new(font_bytes, 0)?` and keep the returned document with `let mut doc = doc.with_cjk_font(&font);`. The second argument selects a face in a collection. The library never downloads fonts.
+
+On native targets, `let mut doc = doc.with_system_fonts();` draws fonts that a PDF names but does not carry with the installed face of that very name, such as Arial or Impact. The result then depends on the computer. The command line adapter uses it. The library does not unless you ask.
+
+The default `unicode-fallback` feature adds offline shaping for generated form text, vertical alternates for supplied faces and missing glyphs from six bundled DejaVu faces. The reader loads each compressed face on first use. For CJK text, supply a font with the required regional coverage. Set `default-features = false` for a smaller build with reduced font support.
 
 ### Use the WebAssembly API
 
