@@ -35,9 +35,10 @@ use hayro::vello_cpu::kurbo::{
     Vec2,
 };
 use hayro::vello_cpu::peniko::Fill as VelloFill;
-use hayro::vello_cpu::{PaintType, RenderSettings as VelloSettings};
+use hayro::vello_cpu::{PaintType, Pixmap, RenderSettings as VelloSettings};
 use rayon::prelude::*;
 
+use super::elements::{self, Borrowed, Graphs, Kind, Loans};
 use super::input::{Part, MIN_PIPELINED_FLATE_BYTES};
 use super::{
     effective_flate_stream_limit, ext_gstate_is_inert, for_each_chunk_mut, gap_cap_alpha,
@@ -1036,10 +1037,33 @@ enum ChunkDrawOp {
         size: f64,
     },
     SetTextParam(TextParam, f64),
-    ClipRect {
+    Clip {
         op_start: u32,
         op_len: u32,
+        even_odd: bool,
         continues_prev: bool,
+    },
+    /// An operator that paints something for another renderer, with its
+    /// operand. This and the next three are ranges of `MassiveChunkOut::text`.
+    Element {
+        start: u32,
+        len: u32,
+    },
+    /// A `gs` to repeat for whoever paints under it.
+    ForeignState {
+        start: u32,
+        len: u32,
+    },
+    /// A colour, or the space for one, that is not a device colour.
+    ForeignInk {
+        start: u32,
+        len: u32,
+        stroke: bool,
+        space: bool,
+    },
+    /// A colour came without its space, and was taken for a device colour.
+    ExpectDeviceInk {
+        stroke: bool,
     },
     Fill {
         op_start: u32,
@@ -1129,24 +1153,29 @@ struct PageFacts {
     fonts: HashMap<Vec<u8>, Vec<GlyphInk>>,
     /// Graphics state dictionaries that change nothing here.
     inert_states: HashSet<Vec<u8>>,
+    /// Those that can be left to whoever paints under them.
+    foreign_states: HashSet<Vec<u8>>,
 }
 
 impl PageFacts {
     /// Names as they are, without measuring any font.
     fn states_of(page: &Page<'_>) -> Self {
         let states = &page.resources().ext_g_states;
-        let inert_states = states
-            .keys()
-            .filter(|name| {
-                states
-                    .get::<Dict<'_>>(name.as_ref())
-                    .is_some_and(|dict| ext_gstate_is_inert(&dict))
-            })
-            .map(|name| name.as_ref().to_vec())
-            .collect();
+        let named = |test: fn(&Dict<'_>) -> bool| {
+            states
+                .keys()
+                .filter(|name| {
+                    states
+                        .get::<Dict<'_>>(name.as_ref())
+                        .is_some_and(|dict| test(&dict))
+                })
+                .map(|name| name.as_ref().to_vec())
+                .collect()
+        };
         Self {
             fonts: HashMap::new(),
-            inert_states,
+            inert_states: named(ext_gstate_is_inert),
+            foreign_states: named(elements::can_repeat_state),
         }
     }
 
@@ -1883,6 +1912,9 @@ struct ChunkState {
     params: TextParams,
     clip: Option<Rect>,
     pen: ChunkPen,
+    /// Something in force belongs to another renderer. No mark can be
+    /// resolved while parsing.
+    foreign: bool,
 }
 
 impl ChunkState {
@@ -1897,6 +1929,7 @@ impl ChunkState {
                 cap: Cap::Butt,
                 solid: true,
             },
+            foreign: false,
         }
     }
 }
@@ -1920,21 +1953,25 @@ struct MassiveChunkOut {
     /// Any unpainted path ops left open at the end of this chunk (e.g. a giant
     /// multi-chunk path) to be stitched onto the next chunk's first paint op!
     tail_path_ops: Vec<FastPathOp>,
-    /// True if a `W`/`W*` clip was seen at the end of this chunk before its `n`.
-    tail_pending_clip: bool,
+    /// A `W`/`W*` clip seen at the end of this chunk before its `n`, and
+    /// whether it was `W*`.
+    tail_pending_clip: Option<bool>,
+    entry_foreign: bool,
 }
 
 impl MassiveChunkOut {
     fn needs_retry(&self, actual: ChunkState) -> bool {
-        self.assumed.is_some_and(|entry| {
-            entry.ctm != actual.ctm
-                || entry.clip != actual.clip
-                || (self.assumed_pen && entry.pen != actual.pen)
-                || TEXT_PARAMS.iter().any(|&(param, _)| {
-                    let i = param as usize;
-                    self.assumed_params & param.bit() != 0 && actual.params[i] != entry.params[i]
-                })
-        })
+        (actual.foreign && !self.entry_foreign)
+            || self.assumed.is_some_and(|entry| {
+                entry.ctm != actual.ctm
+                    || entry.clip != actual.clip
+                    || (self.assumed_pen && entry.pen != actual.pen)
+                    || TEXT_PARAMS.iter().any(|&(param, _)| {
+                        let i = param as usize;
+                        self.assumed_params & param.bit() != 0
+                            && actual.params[i] != entry.params[i]
+                    })
+            })
     }
 }
 
@@ -1973,7 +2010,7 @@ impl ChunkParser for PageChunkParser<'_> {
     fn advance(&mut self, chunk: &MassiveChunkOut) -> std::result::Result<Option<Self::State>, ()> {
         let entry = self.current;
         self.first_wave = None;
-        self.apply_changes(chunk, false)?;
+        self.apply_changes(chunk)?;
         Ok(chunk.needs_retry(entry).then_some(entry))
     }
 }
@@ -1992,15 +2029,11 @@ impl<'a> PageChunkParser<'a> {
 
     fn probe(mut self, bytes: &[u8]) -> Option<ChunkState> {
         let chunk = self.parse(bytes, self.current)?;
-        self.apply_changes(&chunk, true).ok()?;
+        self.apply_changes(&chunk).ok()?;
         Some(self.current)
     }
 
-    fn apply_changes(
-        &mut self,
-        chunk: &MassiveChunkOut,
-        prefix: bool,
-    ) -> std::result::Result<(), ()> {
+    fn apply_changes(&mut self, chunk: &MassiveChunkOut) -> std::result::Result<(), ()> {
         for draw in &chunk.draws {
             match *draw {
                 ChunkDrawOp::SaveState => {
@@ -2025,7 +2058,7 @@ impl<'a> PageChunkParser<'a> {
                 ChunkDrawOp::SetLineWidth(width) => self.current.pen.width = width,
                 ChunkDrawOp::SetLineCap(cap) => self.current.pen.cap = cap,
                 ChunkDrawOp::SetDash(ref dash, _) => self.current.pen.solid = dash.is_empty(),
-                ChunkDrawOp::ClipRect {
+                ChunkDrawOp::Clip {
                     op_start, op_len, ..
                 } => {
                     let ops = slice_of(&chunk.ops_arena, op_start, op_len);
@@ -2035,11 +2068,10 @@ impl<'a> PageChunkParser<'a> {
                             self.current.clip =
                                 Some(self.current.clip.map_or(rect, |cr| cr.intersect(rect)));
                         }
-                    } else if prefix {
-                        // An arbitrary chunk may start halfway through the
-                        // path, but the page prefix always has its beginning.
-                        return Err(());
                     }
+                }
+                ChunkDrawOp::ForeignState { .. } | ChunkDrawOp::ForeignInk { .. } => {
+                    self.current.foreign = true;
                 }
                 _ => {}
             }
@@ -2255,11 +2287,17 @@ fn parse_massive_chunk_parallel(
         zero_dots: Vec::new(),
         draws: Vec::new(),
         tail_path_ops: Vec::new(),
-        tail_pending_clip: false,
+        tail_pending_clip: None,
+        entry_foreign: entry.foreign,
         text: Vec::new(),
     };
     let mut first_paint_seen = false;
-    let mut allow_cull_splat = true;
+    let mut allow_cull_splat = !entry.foreign;
+    // Whether the colour space for fills, and for strokes, is a device one.
+    let mut device_ink = [None::<bool>; 2];
+    let mut instruction = 0;
+    let len = chunk.len();
+    let mut i = 0usize;
 
     let mut fill_rgb = [0u8; 3];
     let mut has_fill_rgb = false;
@@ -2303,7 +2341,7 @@ fn parse_massive_chunk_parallel(
     let mut sub_y = 0.0f64;
     let mut has_cur_pt = false;
     let mut has_sub_pt = false;
-    let mut pending_clip = false;
+    let mut pending_clip: Option<bool> = None;
 
     // Text settings persist from one `BT..ET` to the next and into later
     // chunks. Those not made in this chunk are unknown here.
@@ -2432,6 +2470,32 @@ fn parse_massive_chunk_parallel(
             return out;
         }};
     }
+    // Keep the instruction that ends here as it was written.
+    macro_rules! keep {
+        () => {{
+            let start = out.text.len() as u32;
+            out.text.extend_from_slice(&chunk[instruction..i]);
+            (start, out.text.len() as u32 - start)
+        }};
+    }
+    macro_rules! foreign_ink {
+        ($stroke:expr, $space:expr) => {
+            if in_text {
+                decline!();
+            }
+            // A device colour chosen before this one is no longer in force.
+            flush_fill_state!();
+            flush_stroke_state!();
+            allow_cull_splat = false;
+            let (start, len) = keep!();
+            out.draws.push(ChunkDrawOp::ForeignInk {
+                start,
+                len,
+                stroke: $stroke,
+                space: $space,
+            });
+        };
+    }
     // Show a string whose every glyph is below the resolution of the page,
     // or give the whole text object up to the interpreter.
     macro_rules! show {
@@ -2523,8 +2587,6 @@ fn parse_massive_chunk_parallel(
         }
     }
 
-    let len = chunk.len();
-    let mut i = 0usize;
     while i < len {
         let b = chunk[i];
         if b <= b' ' {
@@ -2643,7 +2705,9 @@ fn parse_massive_chunk_parallel(
                 true
             }
             b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'" | b"\"" | b"ET" => !in_text,
-            b"BT" | b"cm" | b"q" | b"Q" => !path_ops.is_empty() || pending_clip,
+            b"BT" | b"cm" | b"q" | b"Q" | b"Do" | b"sh" | b"gs" => {
+                !path_ops.is_empty() || pending_clip.is_some()
+            }
             _ => false,
         };
         if out_of_place {
@@ -3019,10 +3083,10 @@ fn parse_massive_chunk_parallel(
             }
             b"W" | b"W*" => {
                 allow_cull_splat = false;
-                pending_clip = true;
+                pending_clip = Some(op == b"W*");
             }
             b"f" | b"F" | b"f*" => {
-                if pending_clip {
+                if pending_clip.is_some() {
                     decline!();
                 }
                 let continues_prev = !first_paint_seen;
@@ -3086,7 +3150,7 @@ fn parse_massive_chunk_parallel(
                 p_max_y = f64::NEG_INFINITY;
             }
             b"S" | b"s" => {
-                if pending_clip {
+                if pending_clip.is_some() {
                     decline!();
                 }
                 // ISO 32000-1 Table 60 defines s as h S. The entire open
@@ -3124,6 +3188,7 @@ fn parse_massive_chunk_parallel(
                         p_max_y = f64::NEG_INFINITY;
                         n_nums = 0;
                         last_object = None;
+                        instruction = i;
                         continue;
                     }
                 }
@@ -3222,14 +3287,14 @@ fn parse_massive_chunk_parallel(
             b"n" => {
                 let continues_prev = !first_paint_seen;
                 first_paint_seen = true;
-                if pending_clip {
-                    pending_clip = false;
+                if let Some(even_odd) = pending_clip.take() {
                     let op_start = out.ops_arena.len() as u32;
                     let op_len = path_ops.len() as u32;
                     out.ops_arena.extend_from_slice(&path_ops);
-                    out.draws.push(ChunkDrawOp::ClipRect {
+                    out.draws.push(ChunkDrawOp::Clip {
                         op_start,
                         op_len,
+                        even_odd,
                         continues_prev,
                     });
                 } else if continues_prev {
@@ -3254,7 +3319,7 @@ fn parse_massive_chunk_parallel(
                 if local_stack.len() >= super::MAX_SAFE_Q_DEPTH {
                     decline!();
                 }
-                local_stack.push((ctm, params, known_params, allow_cull_splat));
+                local_stack.push((ctm, params, known_params, allow_cull_splat, device_ink));
                 out.draws.push(ChunkDrawOp::SaveState);
             }
             b"Q" => {
@@ -3268,13 +3333,14 @@ fn parse_massive_chunk_parallel(
                 has_dash = false;
                 known_non_round_cap = false;
                 if let Some(saved) = local_stack.pop() {
-                    (ctm, params, known_params, allow_cull_splat) = saved;
+                    (ctm, params, known_params, allow_cull_splat, device_ink) = saved;
                     c = ctm.as_coeffs();
                     scale = max_scale_factor(ctm).max(1e-12);
                 } else {
                     // The matching q was in an earlier chunk. Keep raw
                     // coordinates for the replay until the next chunk.
                     allow_cull_splat = false;
+                    device_ink = [None; 2];
                 }
                 font = None;
                 metrics = None;
@@ -3297,6 +3363,7 @@ fn parse_massive_chunk_parallel(
                 out.draws.push(ChunkDrawOp::ConcatMatrix(m));
             }
             b"rg" if n_nums >= 3 => {
+                device_ink[0] = Some(true);
                 fill_rgb = [
                     (nums[n_nums - 3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                     (nums[n_nums - 2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
@@ -3306,6 +3373,7 @@ fn parse_massive_chunk_parallel(
                 dirty_fill_rgb = true;
             }
             b"RG" if n_nums >= 3 => {
+                device_ink[1] = Some(true);
                 stroke_rgb = [
                     (nums[n_nums - 3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
                     (nums[n_nums - 2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
@@ -3315,18 +3383,21 @@ fn parse_massive_chunk_parallel(
                 dirty_stroke_rgb = true;
             }
             b"g" if n_nums >= 1 => {
+                device_ink[0] = Some(true);
                 let v = (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 fill_rgb = [v, v, v];
                 has_fill_rgb = true;
                 dirty_fill_rgb = true;
             }
             b"G" if n_nums >= 1 => {
+                device_ink[1] = Some(true);
                 let v = (nums[n_nums - 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 stroke_rgb = [v, v, v];
                 has_stroke_rgb = true;
                 dirty_stroke_rgb = true;
             }
             b"k" if n_nums >= 4 => {
+                device_ink[0] = Some(true);
                 let (cc, m, y, k) = (
                     nums[n_nums - 4],
                     nums[n_nums - 3],
@@ -3338,6 +3409,7 @@ fn parse_massive_chunk_parallel(
                 dirty_fill_rgb = true;
             }
             b"K" if n_nums >= 4 => {
+                device_ink[1] = Some(true);
                 let (cc, m, y, k) = (
                     nums[n_nums - 4],
                     nums[n_nums - 3],
@@ -3351,10 +3423,12 @@ fn parse_massive_chunk_parallel(
             // Choosing a colour space also chooses its initial colour, which
             // is black in all three.
             b"cs" | b"CS" => {
-                if !matches!(last_name, b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK") {
-                    decline!();
-                }
-                if op == b"cs" {
+                let stroke = op == b"CS";
+                let device = matches!(last_name, b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK");
+                device_ink[usize::from(stroke)] = Some(device);
+                if !device {
+                    foreign_ink!(stroke, true);
+                } else if op == b"cs" {
                     fill_rgb = [0; 3];
                     has_fill_rgb = true;
                     dirty_fill_rgb = true;
@@ -3366,7 +3440,17 @@ fn parse_massive_chunk_parallel(
             }
             // The space may have been chosen in an earlier chunk, but each of
             // the three takes a different number of components.
+            b"sc" | b"scn" | b"SC" | b"SCN"
+                if !last_name.is_empty()
+                    || device_ink[usize::from(op[0] == b'S')] == Some(false) =>
+            {
+                foreign_ink!(op[0] == b'S', false);
+            }
             b"sc" | b"scn" | b"SC" | b"SCN" => {
+                let stroke = op[0] == b'S';
+                if device_ink[usize::from(stroke)].is_none() {
+                    out.draws.push(ChunkDrawOp::ExpectDeviceInk { stroke });
+                }
                 let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 let rgb = match nums[..n_nums] {
                     [v] => [to_u8(v); 3],
@@ -3434,7 +3518,27 @@ fn parse_massive_chunk_parallel(
                         && !last_name.contains(&b'#') => {}
                 _ => decline!(),
             },
-            b"gs" if !last_name.contains(&b'#') && facts.inert_states.contains(last_name) => {}
+            b"gs"
+                if !last_name.contains(&b'#')
+                    && !entry.foreign
+                    && allow_cull_splat
+                    && facts.inert_states.contains(last_name) => {}
+            b"gs"
+                if !in_text
+                    && !last_name.contains(&b'#')
+                    && facts.foreign_states.contains(last_name) =>
+            {
+                // One that states initial values may undo another, which only
+                // the replay knows.
+                let (start, len) = keep!();
+                allow_cull_splat &= facts.inert_states.contains(last_name);
+                out.draws.push(ChunkDrawOp::ForeignState { start, len });
+            }
+            b"Do" | b"sh" if !in_text && !last_name.is_empty() && n_nums == 0 => {
+                flush_all_state!();
+                let (start, len) = keep!();
+                out.draws.push(ChunkDrawOp::Element { start, len });
+            }
             _ => {
                 // Any unmodelled operator declines cleanly.
                 out.ok = false;
@@ -3445,6 +3549,7 @@ fn parse_massive_chunk_parallel(
         last_name = b"";
         last_object = None;
         last_array_valid = false;
+        instruction = i;
     }
 
     flush_all_state!();
@@ -3486,6 +3591,49 @@ struct ReplayState<'r> {
     /// The name as written, and the size.
     font: Option<(&'r [u8], f64)>,
     params: TextParams,
+    /// Clips that are not upright rectangles, each a mask of the sink's.
+    masks: usize,
+    /// What only another renderer has a use for, once there is any.
+    borrowed: Option<Rc<Borrowed>>,
+}
+
+impl ReplayState<'_> {
+    fn borrow(&mut self, base: Affine) -> &mut Borrowed {
+        let borrowed = self
+            .borrowed
+            .get_or_insert_with(|| Rc::new(Borrowed::new(base)));
+        let borrowed = Rc::make_mut(borrowed);
+        borrowed.user = self.user;
+        borrowed
+    }
+
+    fn style(&self) -> super::GState {
+        let color = |rgb: [u8; 3]| rgb.map(|v| f32::from(v) / 255.);
+        super::GState {
+            ctm: self.ctm,
+            stroke_rgb: color(self.stroke_rgb),
+            fill_rgb: color(self.fill_rgb),
+            line_width: self.lw,
+            line_cap: self.cap,
+            line_join: self.join,
+            miter_limit: self.miter,
+            dash_array: self.dash.clone(),
+            dash_offset: self.dash_phase,
+            ..Default::default()
+        }
+    }
+
+    /// Whether a path painted now is for another renderer to paint.
+    fn lends(&self, fills: bool) -> bool {
+        self.borrowed.as_ref().is_some_and(|b| {
+            b.has_states()
+                || if fills {
+                    b.fill.is_set()
+                } else {
+                    b.stroke.is_set()
+                }
+        })
+    }
 }
 
 /// Receives the marks of a page in the order they were painted.
@@ -3497,11 +3645,36 @@ trait Sink<'r> {
     fn text(&mut self, st: &ReplayState<'r>, object: &'r [u8]);
     fn fill(&mut self, st: &ReplayState<'r>, path: &[&'r [FastPathOp]], even_odd: bool);
     fn stroke(&mut self, st: &ReplayState<'r>, path: &[&'r [FastPathOp]]);
+    /// Something for another renderer, which `kind` says how to choose.
+    fn lend(&mut self, st: &ReplayState<'r>, what: Lent<'_, 'r>) -> Option<()>;
+    /// Everything up to the matching `unmask` shows only inside the path.
+    fn mask(&mut self, path: BezPath, even_odd: bool) -> Option<()>;
+    fn unmask(&mut self);
 }
+
+#[derive(Clone, Copy)]
+enum Lent<'s, 'r> {
+    /// `Do` or `sh`, with its name.
+    Object(&'r [u8]),
+    Text(&'r [u8]),
+    Path {
+        ops: &'s [&'r [FastPathOp]],
+        paint: &'static [u8],
+    },
+}
+
+/// Longest path written out for another renderer.
+const MAX_LENT_PATH: usize = 16 * 1024;
+/// Masks on a page, each of which copies it twice.
+const MAX_MASKS: usize = 64;
 
 /// Paints nothing: a rehearsal, to learn whether [`replay`] declines before
 /// there is anything to throw away.
-struct Rehearsal;
+#[derive(Default)]
+struct Rehearsal {
+    elements: usize,
+    masks: usize,
+}
 
 impl<'r> Sink<'r> for Rehearsal {
     fn dots(&mut self, _: &ReplayState<'r>, _: &'r [(f32, f32)], _: f64) {}
@@ -3510,6 +3683,17 @@ impl<'r> Sink<'r> for Rehearsal {
     fn text(&mut self, _: &ReplayState<'r>, _: &'r [u8]) {}
     fn fill(&mut self, _: &ReplayState<'r>, _: &[&'r [FastPathOp]], _: bool) {}
     fn stroke(&mut self, _: &ReplayState<'r>, _: &[&'r [FastPathOp]]) {}
+    fn lend(&mut self, _: &ReplayState<'r>, what: Lent<'_, 'r>) -> Option<()> {
+        self.elements += 1;
+        let long = matches!(what, Lent::Path { ops, .. }
+            if ops.iter().map(|ops| ops.len()).sum::<usize>() > MAX_LENT_PATH);
+        (self.elements <= 4096 && !long).then_some(())
+    }
+    fn mask(&mut self, _: BezPath, _: bool) -> Option<()> {
+        self.masks += 1;
+        (self.masks <= MAX_MASKS).then_some(())
+    }
+    fn unmask(&mut self) {}
 }
 
 fn slice_of<T>(arena: &[T], start: u32, len: u32) -> &[T] {
@@ -3539,11 +3723,13 @@ fn replay<'r>(
         dash_phase: 0.0,
         font: None,
         params: INITIAL_TEXT_PARAMS,
+        masks: 0,
+        borrowed: None,
     };
     let mut stack: Vec<ReplayState<'r>> = Vec::with_capacity(16);
     // A path left open by earlier chunks, and whether it is to be a clip.
     let mut pending: Vec<&'r [FastPathOp]> = Vec::new();
-    let mut pending_clip = false;
+    let mut pending_clip: Option<bool> = None;
 
     for res in chunks {
         if res.needs_retry(ChunkState {
@@ -3556,6 +3742,7 @@ fn replay<'r>(
                 cap: st.cap,
                 solid: st.dash.is_empty(),
             },
+            foreign: st.borrowed.is_some(),
         }) {
             return None;
         }
@@ -3567,6 +3754,8 @@ fn replay<'r>(
                         | ChunkDrawOp::RestoreState
                         | ChunkDrawOp::ConcatMatrix(_)
                         | ChunkDrawOp::Text { .. }
+                        | ChunkDrawOp::Element { .. }
+                        | ChunkDrawOp::ForeignState { .. }
                 )
             {
                 return None;
@@ -3579,7 +3768,11 @@ fn replay<'r>(
                     stack.push(st.clone());
                 }
                 ChunkDrawOp::RestoreState => {
-                    st = stack.pop()?;
+                    let saved = stack.pop()?;
+                    for _ in saved.masks..st.masks {
+                        sink.unmask();
+                    }
+                    st = saved;
                 }
                 ChunkDrawOp::ConcatMatrix(m) => {
                     st.user *= m;
@@ -3588,8 +3781,55 @@ fn replay<'r>(
                         return None;
                     }
                 }
-                ChunkDrawOp::SetFillRgb(rgb) => st.fill_rgb = rgb,
-                ChunkDrawOp::SetStrokeRgb(rgb) => st.stroke_rgb = rgb,
+                ChunkDrawOp::SetFillRgb(rgb) => {
+                    st.fill_rgb = rgb;
+                    if st.borrowed.as_ref().is_some_and(|b| b.fill.is_set()) {
+                        st.borrow(base).fill.clear();
+                    }
+                }
+                ChunkDrawOp::SetStrokeRgb(rgb) => {
+                    st.stroke_rgb = rgb;
+                    if st.borrowed.as_ref().is_some_and(|b| b.stroke.is_set()) {
+                        st.borrow(base).stroke.clear();
+                    }
+                }
+                ChunkDrawOp::ExpectDeviceInk { stroke } => {
+                    if st.borrowed.as_ref().is_some_and(|b| {
+                        let ink = if stroke { &b.stroke } else { &b.fill };
+                        ink.is_set()
+                    }) {
+                        return None;
+                    }
+                }
+                ChunkDrawOp::ForeignInk {
+                    start,
+                    len,
+                    stroke,
+                    space,
+                } => {
+                    let raw = slice_of(&res.text, start, len);
+                    let borrowed = st.borrow(base);
+                    let ink = if stroke {
+                        &mut borrowed.stroke
+                    } else {
+                        &mut borrowed.fill
+                    };
+                    if space {
+                        ink.set_space(raw);
+                    } else if ink.is_set() {
+                        ink.set_color(raw);
+                    } else {
+                        return None;
+                    }
+                }
+                ChunkDrawOp::ForeignState { start, len } => {
+                    st.borrow(base)
+                        .push_state(slice_of(&res.text, start, len))?;
+                }
+                ChunkDrawOp::Element { start, len } => {
+                    st.borrow(base);
+                    sink.lend(&st, Lent::Object(slice_of(&res.text, start, len)))?;
+                }
                 ChunkDrawOp::SetLineWidth(lw) => st.lw = lw,
                 ChunkDrawOp::SetLineCap(cap) => st.cap = cap,
                 ChunkDrawOp::SetLineJoin(join) => st.join = join,
@@ -3604,29 +3844,33 @@ fn replay<'r>(
                 ChunkDrawOp::SetTextParam(param, value) => st.params[param as usize] = value,
                 ChunkDrawOp::EndPath { continues_prev } => {
                     if continues_prev {
-                        if std::mem::take(&mut pending_clip) {
-                            clip_to(&mut st, &pending.concat(), canvas)?;
+                        if let Some(even_odd) = pending_clip.take() {
+                            clip_to(&mut st, &pending.concat(), even_odd, canvas, sink)?;
                         }
                         pending.clear();
                     }
                 }
-                ChunkDrawOp::ClipRect {
+                ChunkDrawOp::Clip {
                     op_start,
                     op_len,
+                    even_odd,
                     continues_prev,
                 } => {
                     let ops = slice_of(&res.ops_arena, op_start, op_len);
                     if continues_prev {
                         pending.push(ops);
-                        clip_to(&mut st, &pending.concat(), canvas)?;
+                        clip_to(&mut st, &pending.concat(), even_odd, canvas, sink)?;
                         pending.clear();
-                        pending_clip = false;
+                        pending_clip = None;
                     } else {
-                        clip_to(&mut st, ops, canvas)?;
+                        clip_to(&mut st, ops, even_odd, canvas, sink)?;
                     }
                 }
                 ChunkDrawOp::ZeroLenDots { start, len } => {
-                    if let Some(radius) = dot_radius(&st)? {
+                    if st.lends(false) {
+                        // The coordinates left are too coarse to write out.
+                        return None;
+                    } else if let Some(radius) = dot_radius(&st)? {
                         sink.dots(&st, slice_of(&res.zero_dots, start, len), radius);
                     }
                 }
@@ -3634,7 +3878,13 @@ fn replay<'r>(
                     sink.splats(slice_of(&res.splats, start, len), st.fill_rgb);
                 }
                 ChunkDrawOp::Text { start, len } => {
-                    sink.text(&st, slice_of(&res.text, start, len));
+                    let object = slice_of(&res.text, start, len);
+                    if st.lends(true) {
+                        st.borrow(base);
+                        sink.lend(&st, Lent::Text(object))?;
+                    } else {
+                        sink.text(&st, object);
+                    }
                 }
                 ChunkDrawOp::Fill {
                     op_start,
@@ -3642,16 +3892,23 @@ fn replay<'r>(
                     even_odd,
                     continues_prev,
                 } => {
-                    if pending_clip && continues_prev {
+                    if pending_clip.is_some() && continues_prev {
                         return None;
                     }
                     let ops = slice_of(&res.ops_arena, op_start, op_len);
                     if continues_prev {
                         pending.push(ops);
-                        sink.fill(&st, &pending, even_odd);
-                        pending.clear();
+                    }
+                    let path = if continues_prev { &pending[..] } else { &[ops] };
+                    if st.lends(true) {
+                        st.borrow(base);
+                        let paint: &[u8] = if even_odd { b"f*" } else { b"f" };
+                        sink.lend(&st, Lent::Path { ops: path, paint })?;
                     } else {
-                        sink.fill(&st, &[ops], even_odd);
+                        sink.fill(&st, path, even_odd);
+                    }
+                    if continues_prev {
+                        pending.clear();
                     }
                 }
                 ChunkDrawOp::Stroke {
@@ -3659,16 +3916,28 @@ fn replay<'r>(
                     op_len,
                     continues_prev,
                 } => {
-                    if pending_clip && continues_prev {
+                    if pending_clip.is_some() && continues_prev {
                         return None;
                     }
                     let ops = slice_of(&res.ops_arena, op_start, op_len);
                     if continues_prev {
                         pending.push(ops);
-                        stroke_to(&st, &pending, sink)?;
-                        pending.clear();
+                    }
+                    let path = if continues_prev { &pending[..] } else { &[ops] };
+                    if st.lends(false) {
+                        st.borrow(base);
+                        sink.lend(
+                            &st,
+                            Lent::Path {
+                                ops: path,
+                                paint: b"S",
+                            },
+                        )?;
                     } else {
-                        stroke_to(&st, &[ops], sink)?;
+                        stroke_to(&st, path, sink)?;
+                    }
+                    if continues_prev {
+                        pending.clear();
                     }
                 }
             }
@@ -3676,16 +3945,28 @@ fn replay<'r>(
         if !res.tail_path_ops.is_empty() {
             pending.push(&res.tail_path_ops);
         }
-        pending_clip |= res.tail_pending_clip;
+        pending_clip = pending_clip.or(res.tail_pending_clip);
     }
     // Balance applies to the complete page program, not to each stream.
-    (stack.is_empty() && pending.is_empty() && !pending_clip).then_some(())
+    (stack.is_empty() && pending.is_empty() && pending_clip.is_none()).then_some(())
 }
 
-/// Intersect the clip with a path, which has to be an upright rectangle. One
-/// that covers the whole canvas is no clip at all.
-fn clip_to(st: &mut ReplayState<'_>, ops: &[FastPathOp], canvas: Rect) -> Option<()> {
-    let rect = extract_axis_aligned_clip_rect(ops, st.ctm)?;
+/// Intersect the clip with a path. An upright rectangle is part of the
+/// state, or no clip at all if it covers the canvas. Any other shape is a mask.
+fn clip_to<'r>(
+    st: &mut ReplayState<'r>,
+    ops: &[FastPathOp],
+    even_odd: bool,
+    canvas: Rect,
+    sink: &mut impl Sink<'r>,
+) -> Option<()> {
+    let Some(rect) = extract_axis_aligned_clip_rect(ops, st.ctm) else {
+        let mut path: BezPath = path_elements(&[ops]).collect();
+        path.apply_affine(st.ctm);
+        sink.mask(path, even_odd)?;
+        st.masks += 1;
+        return Some(());
+    };
     if rect.contains_rect(canvas) {
         return Some(());
     }
@@ -3801,6 +4082,14 @@ struct Painter<'r, 'p, 'a> {
     dots: Vec<DotBatch<'r>>,
     dots_rgb: [u8; 3],
     grid: Option<DotSubpixelCanvas>,
+
+    loans: Loans,
+    loans_clip: Option<Rect>,
+    graphs: Graphs,
+    /// For each mask in force, the page before it and its coverage.
+    masks: Vec<(Vec<u8>, Vec<u8>)>,
+    /// An element could not be painted.
+    declined: bool,
 }
 
 impl<'r, 'p, 'a> Painter<'r, 'p, 'a> {
@@ -3836,6 +4125,66 @@ impl<'r, 'p, 'a> Painter<'r, 'p, 'a> {
             dots: Vec::new(),
             dots_rgb: [0; 3],
             grid: None,
+            loans: Loans::default(),
+            loans_clip: None,
+            graphs: Graphs::default(),
+            masks: Vec::new(),
+            declined: false,
+        }
+    }
+
+    /// Bring `pixels` up to date.
+    fn settle_all(&mut self) {
+        self.settle_loans();
+        self.settle_dots();
+        self.settle_splats();
+        self.settle_vectors();
+    }
+
+    /// Paint what was lent out. Everything before it is already in `pixels`.
+    fn settle_loans(&mut self) {
+        if self.loans.is_empty() {
+            return;
+        }
+        let Ok(Some(element)) = self.loans.take() else {
+            self.declined = true;
+            return;
+        };
+        if self.declined {
+            return;
+        }
+        let mut picture = Pixmap::new(self.width, self.height);
+        picture.data_as_u8_slice_mut().copy_from_slice(&self.pixels);
+        let scope = (self.page.xref(), &self.cache, &self.settings);
+        // An error means giving up too. The sequential reader reports it.
+        if !matches!(
+            element.paint(self.page.resources(), scope, &mut picture),
+            Ok(true)
+        ) {
+            self.declined = true;
+            return;
+        }
+        let painted = picture.data_as_u8_slice();
+        let Some(clip) = self.loans_clip else {
+            self.pixels.copy_from_slice(painted);
+            return;
+        };
+        let clip = clip.intersect(self.bounds());
+        if clip.is_zero_area() {
+            return;
+        }
+        let share = |at: usize, low: f64, high: f64| {
+            let at = at as f64;
+            ((at + 1.).min(high) - at.max(low)).clamp(0., 1.)
+        };
+        let row = 4 * usize::from(self.width);
+        for y in clip.y0 as usize..clip.y1.ceil() as usize {
+            for x in clip.x0 as usize..clip.x1.ceil() as usize {
+                let covered = share(x, clip.x0, clip.x1) * share(y, clip.y0, clip.y1);
+                let at = y * row + 4 * x;
+                let covered = (covered * 255.).round() as u8;
+                mix(&mut self.pixels[at..at + 4], &painted[at..at + 4], covered);
+            }
         }
     }
 
@@ -3845,10 +4194,11 @@ impl<'r, 'p, 'a> Painter<'r, 'p, 'a> {
 
     /// `None` if the interpreter drew something the vector layer does not do.
     fn finish(mut self) -> Option<Raster> {
-        self.settle_dots();
-        self.settle_splats();
-        self.settle_vectors();
-        (!self.device.unsupported)
+        while !self.masks.is_empty() {
+            self.unmask();
+        }
+        self.settle_all();
+        (!self.device.unsupported && !self.declined)
             .then(|| Raster::from_rgba(self.width.into(), self.height.into(), self.pixels))
     }
 
@@ -4134,21 +4484,129 @@ fn path_ops<'a>(parts: &[&'a [FastPathOp]]) -> Cow<'a, [FastPathOp]> {
     }
 }
 
+fn write_text_state(out: &mut Vec<u8>, st: &ReplayState<'_>) {
+    use std::io::Write;
+    if let Some((name, size)) = st.font {
+        out.push(b'/');
+        out.extend_from_slice(name);
+        let _ = write!(out, " {size} Tf ");
+    }
+    for (param, op) in TEXT_PARAMS {
+        let value = st.params[param as usize];
+        if value != INITIAL_TEXT_PARAMS[param as usize] {
+            let _ = write!(out, "{value} {op} ");
+        }
+    }
+}
+
+/// `(1 - covered) * under + covered * over`, in 255ths.
+fn mix(under: &mut [u8], over: &[u8], covered: u8) {
+    let k = u16::from(covered);
+    for (u, &o) in under.iter_mut().zip(over) {
+        *u = ((u16::from(*u) * (255 - k) + u16::from(o) * k + 127) / 255) as u8;
+    }
+}
+
 impl<'r> Sink<'r> for Painter<'r, '_, '_> {
+    fn lend(&mut self, st: &ReplayState<'r>, what: Lent<'_, 'r>) -> Option<()> {
+        self.settle_dots();
+        self.settle_splats();
+        self.settle_vectors();
+        let borrowed = st.borrowed.as_ref()?;
+        let resources = self.page.resources();
+        let mut program = Vec::new();
+        let kind = match what {
+            Lent::Object(raw) => {
+                program.extend_from_slice(raw);
+                let raw = raw.trim_ascii();
+                let (name, op) = raw.split_at(raw.len() - 2);
+                let name = Name::new(name.trim_ascii().strip_prefix(b"/")?)?;
+                if op == b"sh" {
+                    elements::shading_kind(resources, &name)?
+                } else if self.graphs.is_graph(resources, name.as_ref()) {
+                    Kind::Graph
+                } else {
+                    Kind::General
+                }
+            }
+            Lent::Text(object) => {
+                write_text_state(&mut program, st);
+                program.extend_from_slice(object);
+                Kind::General
+            }
+            Lent::Path { ops, paint } => {
+                elements::write_path(&mut program, path_elements(ops));
+                program.extend_from_slice(paint);
+                if paint == b"S" {
+                    Kind::General
+                } else {
+                    borrowed.fill_kind(resources)
+                }
+            }
+        };
+        if self.loans_clip != st.clip_rect || !self.loans.accepts(kind, borrowed.origin) {
+            self.settle_loans();
+        }
+        self.loans_clip = st.clip_rect;
+        self.loans.push(kind, borrowed, &st.style(), &program);
+        (!self.declined).then_some(())
+    }
+
+    fn mask(&mut self, path: BezPath, even_odd: bool) -> Option<()> {
+        self.settle_all();
+        let mut ctx = SettledContext::new(self.width, self.height, VelloSettings::default());
+        ctx.set_paint(PaintType::Solid(AlphaColor::from_rgba8(255, 255, 255, 255)));
+        ctx.set_fill_rule(if even_odd {
+            VelloFill::EvenOdd
+        } else {
+            VelloFill::NonZero
+        });
+        ctx.fill_path(&path);
+        ctx.flush();
+        let mut shape = Pixmap::new(self.width, self.height);
+        ctx.render(&mut shape, &mut hayro::vello_cpu::Resources::new());
+        let coverage = shape.data().iter().map(|p| p.a).collect();
+        self.masks.push((self.pixels.clone(), coverage));
+        Some(())
+    }
+
+    fn unmask(&mut self) {
+        self.settle_all();
+        let Some((under, coverage)) = self.masks.pop() else {
+            return;
+        };
+        for ((pixel, under), &covered) in self
+            .pixels
+            .chunks_exact_mut(4)
+            .zip(under.chunks_exact(4))
+            .zip(&coverage)
+        {
+            match covered {
+                255 => {}
+                0 => pixel.copy_from_slice(under),
+                _ => mix(pixel, under, 255 - covered),
+            }
+        }
+    }
+
     fn dots(&mut self, st: &ReplayState<'r>, dots: &'r [(f32, f32)], radius_px: f64) {
+        self.settle_loans();
         self.push_dots(st, Cow::Borrowed(dots), radius_px);
     }
 
     fn dot(&mut self, st: &ReplayState<'r>, at: (f64, f64), radius_px: f64) {
+        self.settle_loans();
         self.push_dots(st, Cow::Owned(vec![(at.0 as f32, at.1 as f32)]), radius_px);
     }
 
     fn splats(&mut self, splats: &'r [Splat], inherited: [u8; 3]) {
+        self.settle_loans();
         self.settle_dots();
         self.splats.push((Cow::Borrowed(splats), inherited));
     }
 
     fn text(&mut self, st: &ReplayState<'r>, object: &'r [u8]) {
+        self.settle_loans();
         self.settle_dots();
         self.settle_splats();
         if self.text_clip != st.clip_rect || self.text.len() >= Self::MAX_TEXT_BYTES {
@@ -4166,22 +4624,13 @@ impl<'r> Sink<'r> for Painter<'r, '_, '_> {
         }
         let [r, g, b] = st.fill_rgb.map(|v| f64::from(v) / 255.);
         let _ = write!(out, "{r} {g} {b} rg ");
-        if let Some((name, size)) = st.font {
-            out.push(b'/');
-            out.extend_from_slice(name);
-            let _ = write!(out, " {size} Tf ");
-        }
-        for (param, op) in TEXT_PARAMS {
-            let value = st.params[param as usize];
-            if value != INITIAL_TEXT_PARAMS[param as usize] {
-                let _ = write!(out, "{value} {op} ");
-            }
-        }
+        write_text_state(out, st);
         out.extend_from_slice(object);
         out.extend_from_slice(b"\nQ\n");
     }
 
     fn fill(&mut self, st: &ReplayState<'r>, path: &[&'r [FastPathOp]], even_odd: bool) {
+        self.settle_loans();
         let total: usize = path.iter().map(|ops| ops.len()).sum();
         if total == 0 {
             return;
@@ -4256,6 +4705,7 @@ impl<'r> Sink<'r> for Painter<'r, '_, '_> {
     }
 
     fn stroke(&mut self, st: &ReplayState<'r>, path: &[&'r [FastPathOp]]) {
+        self.settle_loans();
         let scale = max_scale_factor(st.ctm).max(1e-12);
         let dev_w = st.lw * scale;
         let total: usize = path.iter().map(|ops| ops.len()).sum();
@@ -4398,11 +4848,6 @@ pub(super) fn render(
         if needs_crop {
             return Ok(None);
         }
-    }
-
-    let res = page.resources();
-    if !res.x_objects.is_empty() || !res.shadings.is_empty() || !res.patterns.is_empty() {
-        return Ok(None);
     }
 
     // Querying Rayon can initialise its global pool. Ordinary pages below
@@ -4675,7 +5120,7 @@ fn paint(
     settings: &InterpreterSettings,
 ) -> Option<Raster> {
     let canvas = Rect::new(0., 0., width.into(), height.into());
-    replay(chunks, base, canvas, &mut Rehearsal)?;
+    replay(chunks, base, canvas, &mut Rehearsal::default())?;
     let mut painter = Painter::new(page, base, width, height, settings);
     replay(chunks, base, canvas, &mut painter)?;
     painter.finish()
@@ -5134,7 +5579,7 @@ mod tests {
         assert_eq!(res.zero_dots, vec![(25.0, 25.0)]);
 
         // Unmodelled operator must decline (`ok == false`), never silently drop.
-        let bad = b"0 0 10 10 re f /Im0 Do";
+        let bad = b"0 0 10 10 re f /Im0 Paint";
         let res_bad = parse_massive_chunk_parallel(
             bad,
             ChunkState::new(Affine::IDENTITY),
@@ -5355,17 +5800,74 @@ mod tests {
     }
 
     #[test]
-    fn iso_clip_must_be_a_single_real_rectangle() {
+    fn iso_a_clip_that_is_not_a_rectangle_keeps_its_shape() {
         // Walking two edges of a rectangle twice encloses no area.
         // A loop with coincident endpoints can enclose considerable area.
-        for path in [
-            "0 0 m 100 0 l 0 0 l 0 100 l h",
-            "0 0 m 100 0 l 100 100 l h 0 100 l h",
-            "0 0 m 100 0 l 100 100 l 0 100 l 90 80 50 10 0 100 c h",
+        for (path, inside, outside) in [
+            ("0 0 m 100 0 l 0 0 l 0 100 l h", None, (25., 25.)),
+            (
+                "0 0 m 100 0 l 100 100 l h 0 100 l h",
+                Some((75., 25.)),
+                (25., 75.),
+            ),
+            (
+                "0 0 m 100 0 l 100 100 l 0 100 l 90 80 50 10 0 100 c h",
+                Some((90., 10.)),
+                (39., 69.),
+            ),
         ] {
-            let source = format!("{path} W* n 0 0 100 100 re f");
-            assert!(draw_with("", &[&source]).is_none(), "{path}");
+            let source = format!("q {path} W* n 0 0 100 100 re f Q 0 0 5 5 re f");
+            let whole = draw(&[&source]);
+            if let Some((x, y)) = inside {
+                assert_eq!(at(&whole, x, y), [0; 3], "{path}");
+            }
+            assert_eq!(at(&whole, outside.0, outside.1), WHITE, "{path}");
+            assert_eq!(at(&whole, 2., 2.), [0; 3], "Q restores the clip: {path}");
         }
+    }
+
+    #[test]
+    fn lent_elements_keep_their_order_and_state_across_chunks() {
+        let resources = "/ExtGState << /Half << /ca .5 >> >> \
+            /Shading << /Ramp << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+              /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> >> >> \
+            /ColorSpace << /Tint [/Separation /Ink /DeviceRGB << /FunctionType 2 /Domain [0 1] \
+              /C0 [1 1 1] /C1 [0 1 0] /N 1 >>] >>";
+        // Under the marks, among them with a clip of its own, and over them.
+        let parts = [
+            "1 1 0 rg 0 0 100 100 re f q 50 50 m 90 50 l 90 90 l h W n".to_owned(),
+            format!(
+                "/Ramp sh Q 1 0 0 rg 10 10 30 30 re f {} q /Half gs",
+                specks("1 0 0")
+            ),
+            "0 g 20 20 10 10 re f 60 20 .2 .2 re f".to_owned(),
+            "Q q /Tint cs 1 scn 45 5 10 10 re f".to_owned(),
+            "0 0 5 5 re f Q 0 0 1 rg 95 95 5 5 re f".to_owned(),
+        ];
+        let parts: Vec<_> = parts.iter().map(String::as_str).collect();
+        let split = draw_with(resources, &parts);
+        // The state a chunk starts in is known only once it has been read.
+        assert!(split.is_none());
+        let whole = draw_with(resources, &[&parts.join("\n")]).unwrap();
+        for ((x, y), rgb, what) in [
+            ((85., 60.), [0, 0, 255], "a clipped gradient"),
+            ((60., 80.), [255, 255, 0], "outside its clip"),
+            ((15., 15.), [255, 0, 0], "the marks"),
+            ((25., 25.), [128, 0, 0], "translucent, over the marks"),
+            ((50., 10.), [0, 255, 0], "a tint"),
+            ((2., 2.), [0, 255, 0], "the same tint, later"),
+            ((97., 97.), [0, 0, 255], "a device colour after it"),
+        ] {
+            let got = at(&whole, x, y);
+            assert!(
+                got.iter()
+                    .zip(rgb)
+                    .all(|(a, b): (&u8, u8)| a.abs_diff(b) <= 2),
+                "{what}: {got:?}"
+            );
+        }
+        let retried = draw_with_resources_and_retries(resources, &parts);
+        assert!(furthest(&retried, &whole) <= 1);
     }
 
     #[test]
@@ -5541,8 +6043,16 @@ mod tests {
         assert!(spread_a > 1., "{spread_a}");
     }
 
+    fn draw_with_resources_and_retries(resources: &str, parts: &[&str]) -> Vec<u8> {
+        retry(resources, parts).0
+    }
+
     fn draw_with_retries(parts: &[&str]) -> (Vec<u8>, Vec<usize>) {
-        let pdf = page_of("");
+        retry("", parts)
+    }
+
+    fn retry(resources: &str, parts: &[&str]) -> (Vec<u8>, Vec<usize>) {
+        let pdf = page_of(resources);
         let page = &pdf.pages()[0];
         let base = Affine::new([2., 0., 0., -2., 0., 200.]);
         let mut facts = PageFacts::states_of(page);

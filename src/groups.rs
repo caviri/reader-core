@@ -346,9 +346,8 @@ enum Visit {
 }
 
 impl<'a> Itinerary<'a> {
-    fn of(page: &Page<'a>, visit: Visit) -> Option<DrawPlan<'a>> {
-        let xref = page.xref();
-        let mut walk = Self {
+    fn new(xref: &'a XRef) -> Self {
+        Self {
             plan: DrawPlan::default(),
             allow_colors: true,
             paired_image: false,
@@ -366,7 +365,11 @@ impl<'a> Itinerary<'a> {
                         !d.contains_key(keys::OFF)
                             && d.get::<Name<'_>>(keys::BASE_STATE).as_deref() != Some(b"OFF")
                     }),
-        };
+        }
+    }
+
+    fn of(page: &Page<'a>, visit: Visit) -> Option<DrawPlan<'a>> {
+        let mut walk = Self::new(page.xref());
         let mut needs_backdrop = visit == Visit::AppearancesOnly
             || walk.content(page.typed_operations(), page.resources(), 0)?;
         for appearance in crate::pdf::normal_appearances(page) {
@@ -584,6 +587,41 @@ pub(crate) fn try_render<'a>(
     device.finish()
 }
 
+/// Paint content over an opaque backdrop, which it replaces. `None`, with the
+/// backdrop as it was, if the content holds something not modelled here.
+///
+/// Unlike a whole page, a part of one is not a group (§11.4.7): its elements
+/// blend with what the page already has beneath them.
+pub(crate) fn paint_over<'a>(
+    content: &[u8],
+    resources: &Resources<'a>,
+    (xref, cache, settings): (&'a XRef, &InterpreterCache<'a>, &InterpreterSettings),
+    base: Affine,
+    backdrop: &mut Pixmap,
+) -> Option<()> {
+    let (w, h) = (backdrop.width(), backdrop.height());
+    let mut walk = Itinerary::new(xref);
+    walk.content(TypedIter::new(content), resources, 0)?;
+    walk.plan.sample_textures = true;
+    let mut device = GroupDevice::new(w, h, base, walk.plan);
+    device.put_pixels(Arc::new(backdrop.clone()));
+    let mut context = Context::new(
+        base,
+        Rect::new(0., 0., f64::from(w), f64::from(h)),
+        cache,
+        xref,
+        settings.clone(),
+    );
+    hayro::hayro_interpret::interpret(
+        TypedIter::new(content),
+        resources,
+        &mut context,
+        &mut device,
+    );
+    *backdrop = device.finish_pixels()?;
+    Some(())
+}
+
 /// A normal appearance may use blends or gradients even when it has
 /// no Group dictionary. Keep the page renderer for the underlying art.
 /// Interpret only the appearances here, in visibility and placement order.
@@ -731,7 +769,17 @@ impl<'doc> GroupDevice<'doc> {
         }
     }
 
-    fn finish(mut self) -> Option<Raster> {
+    fn finish(self) -> Option<Raster> {
+        let (width, height) = (self.width.into(), self.height.into());
+        let pixels = self.finish_pixels()?;
+        Some(Raster::from_rgba(
+            width,
+            height,
+            crate::pdf::opaque_pixmap_to_rgba(&pixels),
+        ))
+    }
+
+    fn finish_pixels(mut self) -> Option<Pixmap> {
         self.declined |= self.painter.hit_unsupported
             || self.expected != Expected::Anything
             || !self.plan.announcements.is_empty()
@@ -742,12 +790,7 @@ impl<'doc> GroupDevice<'doc> {
         if self.declined {
             return None;
         }
-        let pixels = self.take_pixels();
-        Some(Raster::from_rgba(
-            self.width.into(),
-            self.height.into(),
-            crate::pdf::opaque_pixmap_to_rgba(&pixels),
-        ))
+        Some(self.take_pixels())
     }
 
     /// Whether to draw what the interpreter sent, which has to be `call`.
@@ -897,6 +940,30 @@ impl<'doc> GroupDevice<'doc> {
             MaskType::Luminosity => Mask::new_luminance(&pixmap),
             MaskType::Alpha => Mask::new_alpha(&pixmap),
         })
+    }
+
+    /// Open a layer that shows through the soft mask of one element, and take
+    /// the mask and the blend mode over from the element.
+    fn open_mask(&mut self, props: &mut DrawProps<'_>) -> bool {
+        if self.in_mask
+            || self.expected != Expected::Anything
+            || !matches!(self.knockout(), Knockout::No)
+        {
+            return false;
+        }
+        let Some(mask) = props.soft_mask.take() else {
+            return false;
+        };
+        let Some(coverage) = self.render_mask(&mask) else {
+            props.soft_mask = Some(mask);
+            return false;
+        };
+        let blend = std::mem::replace(&mut props.blend_mode, BlendMode::Normal);
+        let blend = Some(to_peniko_blend(blend));
+        self.painter
+            .ctx
+            .push_layer(None, blend, None, Some(coverage), None);
+        true
     }
 
     // --- groups -------------------------------------------------------------
@@ -1122,8 +1189,12 @@ impl<'doc> GroupDevice<'doc> {
         color: AlphaColor<Srgb>,
         backdrop: Option<Backdrop>,
     ) {
-        let (path, transform, stroke, coverage) =
-            DeepPatternDevice::stroke_geometry(path, transform, props);
+        let (path, transform, stroke, coverage) = DeepPatternDevice::stroke_geometry(
+            path,
+            transform,
+            props,
+            Rect::new(0., 0., self.width.into(), self.height.into()),
+        );
         let scale = crate::pdf_fast::max_scale_factor(transform).max(1e-12);
         let options = kurbo::StrokeOpts::default();
         let outline = transform
@@ -1140,7 +1211,12 @@ impl<'a> crate::pdf::markup::AppearanceDevice<'a> for GroupDevice<'_> {
 }
 
 impl<'a> Device<'a> for GroupDevice<'_> {
-    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
+    fn draw_path(&mut self, path: &BezPath, mut props: DrawProps<'a>, draw_mode: &DrawMode) {
+        if self.plan.combined.front() != Some(&self.paths) && self.open_mask(&mut props) {
+            self.draw_path(path, props, draw_mode);
+            self.painter.ctx.pop_layer();
+            return;
+        }
         self.declined |= self.in_mask
             && (props.blend_mode != BlendMode::Normal || !matches!(draw_mode, DrawMode::Fill(_)));
         self.declined |= props.soft_mask.is_some();
@@ -1220,9 +1296,14 @@ impl<'a> Device<'a> for GroupDevice<'_> {
     fn draw_glyph_run(
         &mut self,
         run: &GlyphRun<'_, 'a>,
-        props: DrawProps<'a>,
+        mut props: DrawProps<'a>,
         draw_mode: &DrawMode,
     ) {
+        if self.open_mask(&mut props) {
+            self.draw_glyph_run(run, props, draw_mode);
+            self.painter.ctx.pop_layer();
+            return;
+        }
         #[cfg(feature = "unicode-fallback")]
         self.text_clip.glyphs(run, props.transform, draw_mode);
         self.declined |= self.in_mask || props.soft_mask.is_some();

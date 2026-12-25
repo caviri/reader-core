@@ -68,6 +68,20 @@ pub(crate) const FORM_DAG_FANOUT_THRESHOLD: u64 = 500;
 /// Minimum fanout for an individual top-level Form XObject to be baked.
 const HEAVY_FORM_THRESHOLD: u64 = 200;
 
+/// Placements per distinct form before textures are worth baking.
+const MIN_REUSE: u64 = 4;
+
+/// Whether forms are placed often enough, and share enough of their parts,
+/// for each to be drawn once and reused. `distinct` may count a form again at
+/// another depth, which only errs towards drawing it directly.
+pub(crate) fn is_shared_graph(placements: u64, distinct: usize) -> bool {
+    placements >= FORM_DAG_FANOUT_THRESHOLD && placements >= MIN_REUSE * distinct as u64
+}
+
+/// Largest graph to draw placement by placement if its textures do not fit.
+const MAX_RETRIED_FANOUT: u64 = 20_000;
+const CYCLE: &str = "cyclic form or mask";
+
 /// Maximum texture edge for a single baked Form XObject.
 const MAX_TEX_DIM: u32 = 1536;
 const MIN_TEX_DIM: u32 = 256;
@@ -604,10 +618,34 @@ pub(crate) fn try_render_form_dag(
     height: u32,
     settings: &InterpreterSettings,
 ) -> Result<Option<Raster>> {
+    let Some(content) = page.page_stream() else {
+        return Ok(None);
+    };
+    render_content(
+        content,
+        page.resources(),
+        xref,
+        base_transform,
+        (width, height),
+        settings,
+        None,
+    )
+}
+
+/// The same for any content, over an opaque RGBA backdrop if there is one.
+pub(crate) fn render_content(
+    page_stream: &[u8],
+    resources: &Resources<'_>,
+    xref: &XRef,
+    base_transform: Affine,
+    (width, height): (u32, u32),
+    settings: &InterpreterSettings,
+    backdrop: Option<&[u8]>,
+) -> Result<Option<Raster>> {
     let mut top_forms = HashSet::new();
     let mut placements = 0;
     let mut has_non_heavy_draw = false;
-    let mut iter = page.typed_operations();
+    let mut iter = TypedIter::new(page_stream);
     while let Some(op) = iter.next() {
         match op {
             TypedInstruction::XObject(x) => {
@@ -648,26 +686,30 @@ pub(crate) fn try_render_form_dag(
     let mut heavy_names: HashSet<Vec<u8>> = HashSet::new();
     let mut max_fanout = 0u64;
     for name in &top_forms {
-        let f = count_form_nodes(page.resources(), name, 0, &mut memo);
+        let f = count_form_nodes(resources, name, 0, &mut memo);
         max_fanout = max_fanout.max(f);
         if f >= HEAVY_FORM_THRESHOLD {
             heavy_names.insert(name.clone());
         }
     }
-    if max_fanout < FORM_DAG_FANOUT_THRESHOLD || heavy_names.is_empty() {
+    // A texture pays for itself when it is used again. A page assembled
+    // from hundreds of different forms is a list, not a graph.
+    if !is_shared_graph(max_fanout, memo.len()) || heavy_names.is_empty() {
         return Ok(None);
     }
-
-    let Some(page_stream) = page.page_stream() else {
-        return Ok(None);
-    };
 
     let w = width as usize;
     let h = height as usize;
     let mut tex_cache = BakeCache::default();
     tex_cache.reserve_pixels(width, height);
     tex_cache.check_limit()?;
-    let mut canvas = vec![[1.0f32, 1.0, 1.0, 1.0]; w * h];
+    let mut canvas = match backdrop {
+        Some(rgba) => rgba
+            .chunks_exact(4)
+            .map(|p| [p[0], p[1], p[2], p[3]].map(|v| f32::from(v) / 255.))
+            .collect(),
+        None => vec![[1.0f32, 1.0, 1.0, 1.0]; w * h],
+    };
 
     let mut state = CompGState {
         ctm: base_transform,
@@ -734,7 +776,7 @@ pub(crate) fn try_render_form_dag(
             }
             TypedInstruction::SetGraphicsState(gs) => {
                 apply_ext_gstate(
-                    (page.resources(), page.resources()),
+                    (resources, resources),
                     gs.0,
                     &mut state,
                     width,
@@ -751,9 +793,7 @@ pub(crate) fn try_render_form_dag(
                 let parsed = if painted_before || clipped || state.smask.is_some() {
                     None
                 } else {
-                    parse_ps_shading(page.resources(), sh.0, state.ctm)
-                        .ok()
-                        .flatten()
+                    parse_ps_shading(resources, sh.0, state.ctm).ok().flatten()
                 };
                 if parsed.is_none() {
                     has_non_heavy_draw = true;
@@ -787,13 +827,13 @@ pub(crate) fn try_render_form_dag(
                     painted_before = true;
                     continue;
                 }
-                let Some(xstream) = page.resources().get_x_object(x.0) else {
+                let Some(xstream) = resources.get_x_object(x.0) else {
                     continue;
                 };
                 tex_cache.declined |= clipped || painted_before;
                 if let Some(baked) = bake_form_for_ctm(
                     &xstream,
-                    page.resources(),
+                    resources,
                     &state,
                     width,
                     height,
@@ -809,6 +849,11 @@ pub(crate) fn try_render_form_dag(
         }
     }
 
+    // The scan counted every placement of a small graph, so the general
+    // renderer has a bounded amount of drawing to do without textures.
+    if tex_cache.limit.is_some_and(|reason| reason != CYCLE) && max_fanout <= MAX_RETRIED_FANOUT {
+        return Ok(None);
+    }
     tex_cache.check_limit()?;
     tex_cache.textures.clear();
     // The scan above has ruled out marks painted before the cached forms.
@@ -826,12 +871,7 @@ pub(crate) fn try_render_form_dag(
         let clip_bbox = Rect::new(0.0, 0.0, width as f64, height as f64);
         let mut ctx =
             InterpretContext::new(base_transform, clip_bbox, &cache, xref, settings.clone());
-        interpret(
-            TypedIter::new(&filtered),
-            page.resources(),
-            &mut ctx,
-            &mut device,
-        );
+        interpret(TypedIter::new(&filtered), resources, &mut ctx, &mut device);
         tex_cache.declined |= device.undrawn;
         let overlay = device.finish_premul();
         for (dst, src) in canvas.iter_mut().zip(overlay.iter()) {
@@ -1046,7 +1086,7 @@ fn bake_form_at_size<'a>(
         return Some(Arc::clone(hit));
     }
     if cache.active.contains(&source) {
-        cache.limit = Some("cyclic form or mask");
+        cache.limit = Some(CYCLE);
         return None;
     }
     if !cache.reserve_pixels(tw, th) {
@@ -1085,6 +1125,13 @@ fn bake_form_at_size<'a>(
         return None;
     }
 
+    // Without a group of its own, a form paints straight onto whatever is
+    // beneath it, and so do its children (§8.10.1). A blend mode there needs
+    // that backdrop, which a texture baked over nothing does not have.
+    let is_group = dict
+        .get::<Dict<'_>>(b"Group")
+        .is_some_and(|g| g.get::<Name<'_>>(b"S").as_deref() == Some(b"Transparency"));
+
     // Detect whether this Form invokes any child Form XObjects.
     let mut has_child_forms = false;
     {
@@ -1106,6 +1153,10 @@ fn bake_form_at_size<'a>(
         }
     }
 
+    if has_child_forms && separate_marks {
+        cache.declined = true;
+        return None;
+    }
     cache.active.insert(source);
     let mut layers = Vec::new();
     let premul = if has_child_forms {
@@ -1114,7 +1165,7 @@ fn bake_form_at_size<'a>(
             (&child_res, page_res),
             bbox,
             (tw, th),
-            inherited,
+            (inherited, is_group),
             cache,
             depth,
         )
@@ -1178,7 +1229,7 @@ fn bake_interior_form<'a>(
     (res, page_res): (&Resources<'a>, &Resources<'a>),
     bbox: Rect,
     (tw, th): (u32, u32),
-    marks: Marks,
+    (marks, is_group): (Marks, bool),
     cache: &mut BakeCache,
     depth: usize,
 ) -> Vec<[f32; 4]> {
@@ -1220,7 +1271,7 @@ fn bake_interior_form<'a>(
                 let Some(xstream) = res.get_x_object(x.0) else {
                     continue;
                 };
-                if !is_form(&xstream) {
+                if !is_form(&xstream) || (!is_group && state.blend_mode != PdfBlendMode::Normal) {
                     cache.declined = true;
                     continue;
                 }
@@ -1254,15 +1305,8 @@ fn apply_ext_gstate<'a>(
         return;
     };
     state.marks.set_graphics_state(&dict, cache);
-    let blend_name = dict
-        .get::<Name<'_>>(b"BM")
-        .map(|n| n.as_ref().to_vec())
-        .or_else(|| {
-            let first = dict.get::<Array<'_>>(b"BM")?.iter::<Name<'_>>().next()?;
-            Some(first.as_ref().to_vec())
-        });
-    if let Some(name) = blend_name {
-        match PdfBlendMode::from_name(&name) {
+    if let Some(name) = crate::pdf_fast::blend_mode(&dict) {
+        match PdfBlendMode::from_name(name) {
             Some(mode) => state.blend_mode = mode,
             None => cache.declined = true,
         }
@@ -1714,10 +1758,13 @@ fn render_axial_or_radial_shading<'a>(
         })
         .unwrap_or((false, false));
 
-    let color_comps = match sh_dict.get::<Name<'_>>(keys::COLORSPACE).as_deref() {
-        Some(b"DeviceGray") => 1usize,
-        Some(b"DeviceCMYK") => 4usize,
-        _ => 3usize,
+    // Components mean something else in a Separation, an ICC profile or a
+    // space the resources give a name to.
+    let color_comps = match sh_dict.get::<Name<'_>>(keys::COLORSPACE).as_deref()? {
+        b"DeviceGray" => 1usize,
+        b"DeviceRGB" => 3usize,
+        b"DeviceCMYK" => 4usize,
+        _ => return None,
     };
 
     let func = parse_1d_function(&sh_dict)?;

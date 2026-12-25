@@ -869,7 +869,7 @@ mod tests {
             sparse.render_fit(0, 5).unwrap(),
         ] {
             assert_eq!((tiny.width, tiny.height), (5, 2));
-            assert_eq!(sample(&tiny, 2, 1), [122, 122, 122, 255]);
+            assert_eq!(sample(&tiny, 2, 1), [128, 128, 128, 255]);
         }
     }
 

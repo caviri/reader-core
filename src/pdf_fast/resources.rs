@@ -107,6 +107,7 @@ impl<'a> XObjectWalk<'a> {
     // Do not recurse here. A font, pattern or soft mask can refer back
     // to its containing resource dictionary, possibly via an ordinary Form.
     pub(super) fn inspect_resources(&mut self, res: &Resources<'a>) -> Result<()> {
+        self.functions.check(res)?;
         let nested = &mut self.nested;
         if nested.first(keys::FONT, &res.fonts)? {
             for name in res.fonts.keys() {

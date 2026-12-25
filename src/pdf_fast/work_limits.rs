@@ -4,16 +4,125 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use hayro::hayro_syntax::content::{ops::TypedInstruction, TypedIter};
-use hayro::hayro_syntax::object::Name;
+use hayro::hayro_syntax::object::{dict::keys, Array, Dict, Name, Object};
 use hayro::hayro_syntax::page::Resources;
 use hayro::vello_cpu::kurbo::{Affine, BezPath, PathEl, Point, Rect, Vec2};
 
 use super::{max_scale_factor, subpixel_dash_alpha, GState};
+use crate::{ReaderError, Result};
 
 pub(super) fn may_expand(stream: &[u8]) -> bool {
     stream
         .windows(2)
         .any(|w| w == b"Tf" || w == b"gs" || (w[0] <= b' ' && w[1] == b'd'))
+}
+
+/// Functions in the trees that stitching functions make (§7.10.4). A function
+/// used in several places is loaded once for each, so a few levels of shared
+/// ones can stand for millions.
+#[derive(Default)]
+pub(super) struct Functions {
+    costs: HashMap<usize, usize>,
+}
+
+impl Functions {
+    const MAX_NODES: usize = 1 << 17;
+    const MAX_DEPTH: usize = 64;
+
+    /// The functions of every shading and tint in these resources.
+    pub(super) fn check(&mut self, resources: &Resources<'_>) -> Result<()> {
+        let mut fits = true;
+        for key in resources.shadings.keys() {
+            if let Some(shading) = resources.shadings.get::<Object<'_>>(key.as_ref()) {
+                fits &= self.shading(&shading);
+            }
+        }
+        for key in resources.patterns.keys() {
+            let shading = resources
+                .patterns
+                .get::<Dict<'_>>(key.as_ref())
+                .and_then(|pattern| pattern.get::<Object<'_>>(keys::SHADING));
+            if let Some(shading) = shading {
+                fits &= self.shading(&shading);
+            }
+        }
+        for key in resources.color_spaces.keys() {
+            if let Some(space) = resources.color_spaces.get::<Object<'_>>(key.as_ref()) {
+                fits &= self.space(&space, 0);
+            }
+        }
+        if fits {
+            Ok(())
+        } else {
+            Err(ReaderError::Pdf(
+                "stitching functions exceed safe work limit".into(),
+            ))
+        }
+    }
+
+    fn shading(&mut self, shading: &Object<'_>) -> bool {
+        let dict = match shading {
+            Object::Dict(dict) => dict,
+            Object::Stream(stream) => stream.dict(),
+            _ => return true,
+        };
+        let space = dict.get::<Object<'_>>(keys::COLORSPACE);
+        let function = dict.get::<Object<'_>>(keys::FUNCTION);
+        space.is_none_or(|space| self.space(&space, 0))
+            && function.is_none_or(|function| self.cost(&function, 0) <= Self::MAX_NODES)
+    }
+
+    /// A tint transform is the only function in a colour space.
+    fn space(&mut self, space: &Object<'_>, depth: usize) -> bool {
+        let Object::Array(parts) = space else {
+            return true;
+        };
+        depth > 4
+            || parts.iter::<Object<'_>>().take(8).all(|part| match &part {
+                Object::Array(_) => self.space(&part, depth + 1),
+                Object::Dict(_) => self.cost(&part, 0) <= Self::MAX_NODES,
+                _ => true,
+            })
+    }
+
+    fn cost(&mut self, function: &Object<'_>, depth: usize) -> usize {
+        let dict = match function {
+            Object::Dict(dict) => dict,
+            Object::Array(list) => {
+                return list
+                    .iter::<Object<'_>>()
+                    .take(256)
+                    .fold(0, |sum, f| sum.saturating_add(self.cost(&f, depth + 1)))
+            }
+            // A sampled function or a program is a leaf.
+            _ => return 1,
+        };
+        if dict.get::<i32>(keys::FUNCTION_TYPE) != Some(3) {
+            return 1;
+        }
+        if depth > Self::MAX_DEPTH {
+            return usize::MAX;
+        }
+        let id = dict.data().as_ptr() as usize;
+        if let Some(&known) = self.costs.get(&id) {
+            return known;
+        }
+        // Until it is known, one that contains itself is without end.
+        self.costs.insert(id, usize::MAX);
+        let mut sum = 1usize;
+        for part in dict
+            .get::<Array<'_>>(keys::FUNCTIONS)
+            .iter()
+            .flat_map(|parts| parts.iter::<Object<'_>>())
+        {
+            sum = sum.saturating_add(self.cost(&part, depth + 1));
+            if sum > Self::MAX_NODES {
+                break;
+            }
+        }
+        self.costs.insert(id, sum);
+        sum
+    }
 }
 
 // Hayro caches the parsed face, but each Tf still hashes the dictionary.
@@ -414,6 +523,43 @@ mod tests {
     }
 
     #[test]
+    fn shared_stitching_functions_are_counted_where_they_are_used() {
+        let leaf = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>";
+        let stitch = |child: usize, parts: usize| {
+            let bounds: Vec<_> = (1..parts)
+                .map(|i| format!("{:.4}", i as f64 / parts as f64))
+                .collect();
+            format!(
+                "<< /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{}] /Encode [{}] >>",
+                format!("{child} 0 R ").repeat(parts),
+                bounds.join(" "),
+                "0 1 ".repeat(parts)
+            )
+        };
+        let draw = |parts: usize| {
+            FastPdf::open(page(
+                "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                 /Function 5 0 R >> >>",
+                "/S sh",
+                &[
+                    stitch(6, parts),
+                    stitch(7, parts),
+                    stitch(8, parts),
+                    stitch(9, parts),
+                    leaf.into(),
+                ],
+            ))
+            .unwrap()
+            .render_fit(0, 100)
+        };
+        // Sixteen ramps from black to white, and a million.
+        let image = draw(2).unwrap();
+        let level = |x: usize| image.rgba[4 * x];
+        assert!(level(1) < level(4) && level(7) < level(4), "a new ramp");
+        assert!(draw(32).is_err());
+    }
+
+    #[test]
     fn an_off_page_dash_keeps_its_phase_through_the_viewport() {
         // The removed length is an integral number of cycles. An odd dash
         // array takes two passes to repeat. A new subpath resets the phase.
@@ -437,6 +583,28 @@ mod tests {
             .iter()
             .zip(&expected.rgba)
             .all(|(a, b)| a.abs_diff(*b) <= 3));
+    }
+
+    #[test]
+    fn a_translucent_form_cannot_hide_an_endless_dash() {
+        let draw = |length: i64| {
+            let form = format!("0 G 1 w [3 2] 0 d 20 40 m {length} 60 l S");
+            let doc = FastPdf::open(page(
+                "/ExtGState << /G << /ca .5 /CA .5 >> >> /XObject << /X 5 0 R >>",
+                "/G gs /X Do",
+                &[stream(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 500 500] /Resources << >>",
+                    &form,
+                )],
+            ))
+            .unwrap();
+            [120, 600].map(|side| doc.render_fit(0, side).unwrap())
+        };
+        for image in draw(1_000_000_000) {
+            // A grey line: neither missing nor painted over itself.
+            let darkest = image.rgba.chunks_exact(4).map(|p| p[0]).min().unwrap();
+            assert!((100..200).contains(&darkest), "{darkest}");
+        }
     }
 
     #[test]

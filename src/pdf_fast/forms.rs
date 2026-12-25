@@ -119,6 +119,41 @@ fn is_within(dict: &Dict<'_>, key: &[u8], low: f64, high: f64) -> bool {
         .is_some_and(|value| (low..=high).contains(&value))
 }
 
+/// The blend mode a graphics state asks for, if it asks for one. Of a list,
+/// that is the first name defined by the standard (§11.6.3), where Compatible
+/// is another word for Normal.
+pub(crate) fn blend_mode(dict: &Dict<'_>) -> Option<&'static [u8]> {
+    const MODES: [&[u8]; 17] = [
+        b"Normal",
+        b"Compatible",
+        b"Multiply",
+        b"Screen",
+        b"Overlay",
+        b"Darken",
+        b"Lighten",
+        b"ColorDodge",
+        b"ColorBurn",
+        b"HardLight",
+        b"SoftLight",
+        b"Difference",
+        b"Exclusion",
+        b"Hue",
+        b"Saturation",
+        b"Color",
+        b"Luminosity",
+    ];
+    let known = |name: Name<'_>| MODES.into_iter().find(|&mode| mode == name.as_ref());
+    let mode = match dict.get::<Object<'_>>(b"BM")? {
+        Object::Name(name) => known(name),
+        Object::Array(list) => list.iter::<Name<'_>>().take(64).find_map(known),
+        _ => None,
+    };
+    Some(match mode {
+        None | Some(b"Compatible") => b"Normal",
+        Some(mode) => mode,
+    })
+}
+
 /// `/Normal`, or an array holding only that name.
 fn is_normal_blend(dict: &Dict<'_>, key: &[u8]) -> bool {
     if let Some(modes) = dict.get::<Array<'_>>(key) {

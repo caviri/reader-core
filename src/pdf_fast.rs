@@ -31,6 +31,7 @@
 
 mod bands;
 mod canvas;
+mod elements;
 mod forms;
 mod graphics;
 mod identity_crypt;
@@ -122,7 +123,7 @@ use crate::settled::SettledContext;
 // Shared with the fast paths in the child modules and `form_cache`.
 #[allow(unused_imports)]
 pub(crate) use forms::{
-    ext_gstate_is_inert, gap_cap_alpha, plain_form, subpixel_dash_alpha, PlainForm,
+    blend_mode, ext_gstate_is_inert, gap_cap_alpha, plain_form, subpixel_dash_alpha, PlainForm,
 };
 
 /// Threshold (segments in a single filled path) above which we switch to the
@@ -263,6 +264,9 @@ pub enum RenderPath {
     FormDag,
     /// Technical paths, cap geometry and fine dashes.
     FastVector,
+    /// Plain geometry in order, with each heavy or unusual element painted
+    /// by the renderer that is best at it.
+    Elements,
     /// Knockout and non-isolated transparency groups.
     Groups,
     /// The session's own `vello_cpu` device.
@@ -550,9 +554,6 @@ impl FastPdf {
             }
             Ok(raster)
         };
-        if let Some(raster) = crate::pdf_thumb::try_render_page_thumb(page, width, height) {
-            return finish(raster);
-        }
 
         // Inspect the stream filters once before either reader can
         // materialize the contents. A declined parallel pass has not
@@ -576,10 +577,10 @@ impl FastPdf {
             if let Some(raster) = graphics::render(
                 page,
                 base_transform,
-                width,
-                height,
+                (width, height),
                 Some(source),
                 &self.settings,
+                true,
             )? {
                 persistent.last_path = Some(source.render_path());
                 return finish(raster);
@@ -1295,7 +1296,8 @@ fn try_render_page_fast_with_session(
         .page_stream()
         .is_some_and(|s| s.len() >= MASSIVE_STREAM_BYTES);
     if dense && !streamed {
-        if let Some(raster) = graphics::render(page, base_transform, width, height, None, settings)?
+        if let Some(raster) =
+            graphics::render(page, base_transform, (width, height), None, settings, true)?
         {
             return Ok(Some((raster, RenderPath::TrueCoverage)));
         }
@@ -1377,6 +1379,23 @@ fn try_render_page_fast_with_session(
             settings,
         )? {
             return Ok(Some((raster, RenderPath::FormDag)));
+        }
+    }
+
+    // What is heavy may be one element among others: a plot with its title
+    // and legend, or a map in its frame. Draw the page in order and give each
+    // element to the renderer that is best at it.
+    if !streamed
+        && !dense
+        && !appearances
+        && (max_form_nodes >= crate::form_cache::FORM_DAG_FANOUT_THRESHOLD
+            || ((has_shading || has_pattern || has_xobject)
+                && elements::page_holds_heavy_paint(page.resources())))
+    {
+        if let Some(raster) =
+            graphics::render(page, base_transform, (width, height), None, settings, true)?
+        {
+            return Ok(Some((raster, RenderPath::Elements)));
         }
     }
 
@@ -1688,6 +1707,7 @@ struct XObjectWalk<'a> {
     complete: HashSet<usize>,
     pending: Vec<(Stream<'a>, Dict<'a>)>,
     nested: resources::Nested<'a>,
+    functions: work_limits::Functions,
     transfer: crate::pdf_stream::transfer::Probe,
     image_edits: bool,
     programs: Option<programs::Programs<'a>>,
@@ -2338,6 +2358,55 @@ fn try_render_nested_tiling_pattern_cached(
     }
 }
 
+/// Paint content over `pixels`, sampling the cells of the nested patterns in
+/// its own resources. `false` if it uses none, or anything unsupported.
+fn paint_nested_tiling<'a>(
+    content: &[u8],
+    resources: &Resources<'a>,
+    xref: &'a hayro::hayro_syntax::xref::XRef,
+    origin: Affine,
+    settings: &InterpreterSettings,
+    pixels: &mut Pixmap,
+) -> Result<bool> {
+    let patterns = &resources.patterns;
+    let mut compiled = HashMap::new();
+    let mut names = HashSet::new();
+    let mut ops = TypedIter::new(content);
+    while let Some(op) = ops.next() {
+        let TypedInstruction::NonStrokeColorNamed(color) = op else {
+            continue;
+        };
+        let Some(name) = color.1 else { continue };
+        if !names.insert(name.as_ref().to_vec()) {
+            continue;
+        }
+        let cell = patterns.get::<Stream<'_>>(name.as_ref());
+        if let Some(entry) = cell.as_ref().and_then(DeepTilingEntry::compile) {
+            if let Some(key) = tiling::resolve_cell_key(patterns, name.as_ref(), xref) {
+                compiled.insert(key, entry);
+            }
+        }
+    }
+    if compiled.is_empty() {
+        return Ok(false);
+    }
+    let (w, h) = (pixels.width(), pixels.height());
+    let mut device = DeepPatternDevice::new(w, h, origin, &compiled);
+    crate::pdf::paint_patch(&mut device.ctx, 0., 0., pixels.clone());
+    let cache = InterpreterCache::new();
+    let bounds = Rect::new(0., 0., w.into(), h.into());
+    let mut ctx = InterpretContext::new(origin, bounds, &cache, xref, settings.clone());
+    hayro::hayro_interpret::interpret(TypedIter::new(content), resources, &mut ctx, &mut device);
+    device.ctx.flush();
+    if !device.used_deep_pattern || device.hit_unsupported {
+        return Ok(false);
+    }
+    device
+        .ctx
+        .render(pixels, &mut hayro::vello_cpu::Resources::new());
+    Ok(true)
+}
+
 pub(crate) fn to_peniko_blend(bm: BlendMode) -> PenikoBlendMode {
     let mix = match bm {
         BlendMode::Normal => PenikoMix::Normal,
@@ -2384,6 +2453,10 @@ pub(crate) struct DeepPatternDevice<'d> {
 }
 
 impl<'d> DeepPatternDevice<'d> {
+    fn bounds(&self) -> Rect {
+        Rect::new(0., 0., self.width.into(), self.height.into())
+    }
+
     fn compiled_cell(&self, t: &TilingPattern<'_>) -> Option<&'d DeepTilingEntry> {
         if self.deep_patterns.is_empty() {
             return None;
@@ -2605,12 +2678,35 @@ impl<'d> DeepPatternDevice<'d> {
         path: &'a BezPath,
         transform: Affine,
         props: &hayro::hayro_interpret::StrokeProps,
+        bounds: Rect,
     ) -> (std::borrow::Cow<'a, BezPath>, Affine, Stroke, f32) {
-        let (mut stroke, opacity) = Self::apply_stroke_props(props, transform);
-        if props.line_width != 0. {
-            return (std::borrow::Cow::Borrowed(path), transform, stroke, opacity);
+        let (mut stroke, mut opacity) = Self::apply_stroke_props(props, transform);
+        // Dashes far off the page are as much work as those on it.
+        let mut path = std::borrow::Cow::Borrowed(path);
+        if !stroke.dash_pattern.is_empty() {
+            let style = GState {
+                ctm: transform,
+                line_width: stroke.width,
+                miter_limit: stroke.miter_limit,
+                dash_array: stroke.dash_pattern.to_vec(),
+                ..GState::default()
+            };
+            let visible = work_limits::bounded_stroke(&path, &style, bounds)
+                .map(|(visible, _)| visible.into_owned());
+            if let Some(visible) = visible {
+                path = std::borrow::Cow::Owned(visible);
+            } else {
+                // More than can be drawn one by one, even here.
+                let cycle: f64 = stroke.dash_pattern.iter().sum();
+                let ink: f64 = stroke.dash_pattern.iter().step_by(2).sum();
+                opacity *= (ink / cycle) as f32;
+                stroke.dash_pattern.clear();
+            }
         }
-        let device_path = hairline_path(path, transform, stroke.dash_offset, &stroke.dash_pattern);
+        if props.line_width != 0. {
+            return (path, transform, stroke, opacity);
+        }
+        let device_path = hairline_path(&path, transform, stroke.dash_offset, &stroke.dash_pattern);
         stroke.width = 1.;
         stroke.dash_pattern.clear();
         (
@@ -2629,7 +2725,7 @@ impl<'d> DeepPatternDevice<'d> {
         stroke_props: &hayro::hayro_interpret::StrokeProps,
     ) {
         let (shape, transform, stroke, opacity) =
-            Self::stroke_geometry(path, transform, stroke_props);
+            Self::stroke_geometry(path, transform, stroke_props, self.bounds());
         let path = shape.as_ref();
         let expand = stroke.width * max_scale_factor(transform) + 2.0;
         if !self.set_paint_for_path(path, transform, paint, opacity, expand) {
@@ -3364,7 +3460,8 @@ fn try_render_fast_vector(
     // Use one path model for compact and streamed geometry. A form or
     // extended graphics state can still require the interpreter below.
     if try_graphics && scan.wants_graphics() {
-        if let Some(raster) = graphics::render(page, base_transform, width, height, None, settings)?
+        if let Some(raster) =
+            graphics::render(page, base_transform, (width, height), None, settings, false)?
         {
             return Ok(Some(raster));
         }
@@ -3387,6 +3484,15 @@ fn try_render_fast_vector(
         || estimate_form_fanout(page.resources(), &scan.form_names, scan.summaries) <= 20_000
     {
         return Ok(None);
+    }
+
+    // Thousands of stamps are still a page to read in order. Only a graph
+    // too large for that needs the reader below, which leaves out what is
+    // too small to see.
+    if let Some(raster) =
+        graphics::render(page, base_transform, (width, height), None, settings, true)?
+    {
+        return Ok(Some(raster));
     }
 
     let w_u16 = u16::try_from(width).map_err(|_| ReaderError::Other("width > u16".into()))?;
@@ -3828,6 +3934,7 @@ fn exec_fast_vector_stream<'a>(
                 let next_ctm = state.ctm * form_matrix;
 
                 // Viewport & sub-pixel LOD culling on Form `/BBox`!
+                let mut clipped = false;
                 if let Some(bbox) = dict.get::<PdfRect>(keys::BBOX) {
                     let corners = [
                         next_ctm * Point::new(bbox.x0, bbox.y0),
@@ -3859,6 +3966,15 @@ fn exec_fast_vector_stream<'a>(
                     if (max_x - min_x).max(max_y - min_y) < 2.0 {
                         continue;
                     }
+                    // What it draws beyond its box does not show (§8.10.2).
+                    let mut outline = BezPath::new();
+                    outline.move_to(corners[0]);
+                    corners[1..].iter().for_each(|&p| outline.line_to(p));
+                    outline.close_path();
+                    ctx.reset_transform();
+                    ctx.set_fill_rule(VelloFill::NonZero);
+                    ctx.push_clip_path(&outline);
+                    clipped = true;
                 }
 
                 // Only the decoded bytes are cached. Resolve their names
@@ -3893,6 +4009,9 @@ fn exec_fast_vector_stream<'a>(
                     viewport,
                     depth + 1,
                 );
+                if clipped {
+                    ctx.pop_clip();
+                }
                 *state = saved;
             }
             _ => {}
@@ -4212,6 +4331,7 @@ fn needs_geometry_device(
                 );
                 if subpixel_dash_alpha(&pen.dashes, max_scale_factor(pen.ctm)).is_some()
                     || (pen.dashes.is_empty() && length.broad(pen.width, close))
+                    || length.steps(&pen.dashes) > work_limits::MAX_DASH_STEPS
                     || (length.many_contours()
                         && !matches!(
                             op,
@@ -4886,7 +5006,7 @@ mod plain_form_tests {
             assert_eq!(check.bounded, bounded, "{content}");
             assert_eq!(
                 page_needs_geometry_device(p, Affine::IDENTITY),
-                fine,
+                fine || bounded,
                 "{content}"
             );
         }
