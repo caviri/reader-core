@@ -539,10 +539,17 @@ trailer << /Root 1 0 R /Size 5 >>
         let render = |source| {
             let page = &pdf.pages()[0];
             let base = super::super::page_to_device_affine(page, 1., 1.);
-            super::super::graphics::render(page, base, 100, 100, source, &crate::fonts::settings())
-                .unwrap()
-                .unwrap()
-                .rgba
+            super::super::graphics::render(
+                page,
+                base,
+                (100, 100),
+                source,
+                &crate::fonts::settings(),
+                false,
+            )
+            .unwrap()
+            .unwrap()
+            .rgba
         };
         let actual = render(Some(&input));
         assert!(actual == render(None));

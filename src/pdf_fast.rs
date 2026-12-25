@@ -31,6 +31,7 @@
 
 mod bands;
 mod canvas;
+mod elements;
 mod forms;
 mod graphics;
 mod identity_crypt;
@@ -122,7 +123,8 @@ use crate::settled::SettledContext;
 // Shared with the fast paths in the child modules and `form_cache`.
 #[allow(unused_imports)]
 pub(crate) use forms::{
-    ext_gstate_is_inert, gap_cap_alpha, plain_form, subpixel_dash_alpha, PlainForm,
+    blend_mode, ext_gstate_is_inert, gap_cap_alpha, is_inert_entry, plain_form,
+    subpixel_dash_alpha, PlainForm,
 };
 
 /// Threshold (segments in a single filled path) above which we switch to the
@@ -263,6 +265,9 @@ pub enum RenderPath {
     FormDag,
     /// Technical paths, cap geometry and fine dashes.
     FastVector,
+    /// Plain geometry in order, with each heavy or unusual element painted
+    /// by the renderer that is best at it.
+    Elements,
     /// Knockout and non-isolated transparency groups.
     Groups,
     /// The session's own `vello_cpu` device.
@@ -550,9 +555,6 @@ impl FastPdf {
             }
             Ok(raster)
         };
-        if let Some(raster) = crate::pdf_thumb::try_render_page_thumb(page, width, height) {
-            return finish(raster);
-        }
 
         // Inspect the stream filters once before either reader can
         // materialize the contents. A declined parallel pass has not
@@ -576,10 +578,10 @@ impl FastPdf {
             if let Some(raster) = graphics::render(
                 page,
                 base_transform,
-                width,
-                height,
+                (width, height),
                 Some(source),
                 &self.settings,
+                true,
             )? {
                 persistent.last_path = Some(source.render_path());
                 return finish(raster);
@@ -643,6 +645,10 @@ impl FastPdf {
             Some(&mut persistent.no_deep_pat_res),
         )? {
             persistent.last_path = Some(path);
+            if path == RenderPath::Elements && has_appearances(page) {
+                // Its annotations are on it already.
+                return Ok(raster);
+            }
             return finish(raster);
         }
 
@@ -1295,7 +1301,8 @@ fn try_render_page_fast_with_session(
         .page_stream()
         .is_some_and(|s| s.len() >= MASSIVE_STREAM_BYTES);
     if dense && !streamed {
-        if let Some(raster) = graphics::render(page, base_transform, width, height, None, settings)?
+        if let Some(raster) =
+            graphics::render(page, base_transform, (width, height), None, settings, true)?
         {
             return Ok(Some((raster, RenderPath::TrueCoverage)));
         }
@@ -1380,6 +1387,29 @@ fn try_render_page_fast_with_session(
         }
     }
 
+    // What is heavy may be one element among others: a plot with its title
+    // and legend, or a map in its frame. Draw the page in order and give each
+    // element to the renderer that is best at it.
+    if !streamed
+        && !dense
+        && (max_form_nodes >= crate::form_cache::FORM_DAG_FANOUT_THRESHOLD
+            || ((has_shading || has_pattern || has_xobject)
+                && elements::page_holds_heavy_paint(page.resources())))
+    {
+        if let Some(raster) =
+            graphics::render_content(page, base_transform, (width, height), None, settings, true)?
+        {
+            let raster = if appearances {
+                annotate(page, base_transform, raster, settings)
+            } else {
+                Some(raster)
+            };
+            if let Some(raster) = raster {
+                return Ok(Some((raster, RenderPath::Elements)));
+            }
+        }
+    }
+
     // Fast-Path 3: Sub-pixel dash duty-cycle OR giant path (>40k segments)
     // OR deep recursive Form XObject LOD culling.
     let maybe_fast_vector = max_form_nodes > 20_000
@@ -1410,6 +1440,33 @@ fn try_render_page_fast_with_session(
     }
 
     Ok(None)
+}
+
+/// Whether annotations bring artwork that has to be painted with the page.
+/// Marks that the reader makes up itself go on top of any raster.
+fn has_appearances(page: &Page<'_>) -> bool {
+    page.raw().contains_key(keys::ANNOTS)
+        && (crate::pdf::annotations::needs_ordered_appearances(page)
+            || crate::pdf::normal_appearances(page).next().is_some())
+}
+
+/// Paint the annotations of a page over a picture of its content.
+fn annotate(
+    page: &Page<'_>,
+    base: Affine,
+    raster: Raster,
+    settings: &InterpreterSettings,
+) -> Option<Raster> {
+    let size = (
+        u16::try_from(raster.width).ok()?,
+        u16::try_from(raster.height).ok()?,
+    );
+    let mut content = Pixmap::new(size.0, size.1);
+    content.data_as_u8_slice_mut().copy_from_slice(&raster.rgba);
+    let cache = InterpreterCache::new();
+    crate::groups::over_page(page, &cache, settings, base, size, |ctx| {
+        crate::pdf::paint_patch(ctx, 0., 0., content);
+    })
 }
 
 /// Filter only. Text and comments can produce false positives. Inspect
@@ -1688,6 +1745,7 @@ struct XObjectWalk<'a> {
     complete: HashSet<usize>,
     pending: Vec<(Stream<'a>, Dict<'a>)>,
     nested: resources::Nested<'a>,
+    functions: work_limits::Functions,
     transfer: crate::pdf_stream::transfer::Probe,
     image_edits: bool,
     programs: Option<programs::Programs<'a>>,
@@ -2338,6 +2396,55 @@ fn try_render_nested_tiling_pattern_cached(
     }
 }
 
+/// Paint content over `pixels`, sampling the cells of the nested patterns in
+/// its own resources. `false` if it uses none, or anything unsupported.
+fn paint_nested_tiling<'a>(
+    content: &[u8],
+    resources: &Resources<'a>,
+    xref: &'a hayro::hayro_syntax::xref::XRef,
+    origin: Affine,
+    settings: &InterpreterSettings,
+    pixels: &mut Pixmap,
+) -> Result<bool> {
+    let patterns = &resources.patterns;
+    let mut compiled = HashMap::new();
+    let mut names = HashSet::new();
+    let mut ops = TypedIter::new(content);
+    while let Some(op) = ops.next() {
+        let TypedInstruction::NonStrokeColorNamed(color) = op else {
+            continue;
+        };
+        let Some(name) = color.1 else { continue };
+        if !names.insert(name.as_ref().to_vec()) {
+            continue;
+        }
+        let cell = patterns.get::<Stream<'_>>(name.as_ref());
+        if let Some(entry) = cell.as_ref().and_then(DeepTilingEntry::compile) {
+            if let Some(key) = tiling::resolve_cell_key(patterns, name.as_ref(), xref) {
+                compiled.insert(key, entry);
+            }
+        }
+    }
+    if compiled.is_empty() {
+        return Ok(false);
+    }
+    let (w, h) = (pixels.width(), pixels.height());
+    let mut device = DeepPatternDevice::new(w, h, origin, &compiled);
+    crate::pdf::paint_patch(&mut device.ctx, 0., 0., pixels.clone());
+    let cache = InterpreterCache::new();
+    let bounds = Rect::new(0., 0., w.into(), h.into());
+    let mut ctx = InterpretContext::new(origin, bounds, &cache, xref, settings.clone());
+    hayro::hayro_interpret::interpret(TypedIter::new(content), resources, &mut ctx, &mut device);
+    device.ctx.flush();
+    if !device.used_deep_pattern || device.hit_unsupported {
+        return Ok(false);
+    }
+    device
+        .ctx
+        .render(pixels, &mut hayro::vello_cpu::Resources::new());
+    Ok(true)
+}
+
 pub(crate) fn to_peniko_blend(bm: BlendMode) -> PenikoBlendMode {
     let mix = match bm {
         BlendMode::Normal => PenikoMix::Normal,
@@ -2384,6 +2491,10 @@ pub(crate) struct DeepPatternDevice<'d> {
 }
 
 impl<'d> DeepPatternDevice<'d> {
+    fn bounds(&self) -> Rect {
+        Rect::new(0., 0., self.width.into(), self.height.into())
+    }
+
     fn compiled_cell(&self, t: &TilingPattern<'_>) -> Option<&'d DeepTilingEntry> {
         if self.deep_patterns.is_empty() {
             return None;
@@ -2605,12 +2716,35 @@ impl<'d> DeepPatternDevice<'d> {
         path: &'a BezPath,
         transform: Affine,
         props: &hayro::hayro_interpret::StrokeProps,
+        bounds: Rect,
     ) -> (std::borrow::Cow<'a, BezPath>, Affine, Stroke, f32) {
-        let (mut stroke, opacity) = Self::apply_stroke_props(props, transform);
-        if props.line_width != 0. {
-            return (std::borrow::Cow::Borrowed(path), transform, stroke, opacity);
+        let (mut stroke, mut opacity) = Self::apply_stroke_props(props, transform);
+        // Dashes far off the page are as much work as those on it.
+        let mut path = std::borrow::Cow::Borrowed(path);
+        if !stroke.dash_pattern.is_empty() {
+            let style = GState {
+                ctm: transform,
+                line_width: stroke.width,
+                miter_limit: stroke.miter_limit,
+                dash_array: stroke.dash_pattern.to_vec(),
+                ..GState::default()
+            };
+            let visible = work_limits::bounded_stroke(&path, &style, bounds)
+                .map(|(visible, _)| visible.into_owned());
+            if let Some(visible) = visible {
+                path = std::borrow::Cow::Owned(visible);
+            } else {
+                // More than can be drawn one by one, even here.
+                let cycle: f64 = stroke.dash_pattern.iter().sum();
+                let ink: f64 = stroke.dash_pattern.iter().step_by(2).sum();
+                opacity *= (ink / cycle) as f32;
+                stroke.dash_pattern.clear();
+            }
         }
-        let device_path = hairline_path(path, transform, stroke.dash_offset, &stroke.dash_pattern);
+        if props.line_width != 0. {
+            return (path, transform, stroke, opacity);
+        }
+        let device_path = hairline_path(&path, transform, stroke.dash_offset, &stroke.dash_pattern);
         stroke.width = 1.;
         stroke.dash_pattern.clear();
         (
@@ -2629,7 +2763,7 @@ impl<'d> DeepPatternDevice<'d> {
         stroke_props: &hayro::hayro_interpret::StrokeProps,
     ) {
         let (shape, transform, stroke, opacity) =
-            Self::stroke_geometry(path, transform, stroke_props);
+            Self::stroke_geometry(path, transform, stroke_props, self.bounds());
         let path = shape.as_ref();
         let expand = stroke.width * max_scale_factor(transform) + 2.0;
         if !self.set_paint_for_path(path, transform, paint, opacity, expand) {
@@ -3286,7 +3420,7 @@ impl<'a> VectorScan<'a> {
         let identity = FormIdentity::new(open.stream.dict(), resources);
         let [a, b, c, d, _, _] = pen.ctm.as_coeffs();
         let signature = [a, b, c, d, pen.width, pen.font_size];
-        let eligible = identity.inherited_objects.is_none() && pen.dashes.is_empty();
+        let eligible = pen.dashes.is_empty();
         self.font_reads.change_scope();
         if eligible {
             if let Some(scan) = self
@@ -3319,14 +3453,16 @@ impl<'a> VectorScan<'a> {
         inner.ctm *= open.form.matrix;
         self.read(TypedIter::new(&content), &open.resources, inner, depth + 1);
         self.font_reads.change_scope();
-        // With private resources the entire subtree resolves independently
-        // of the caller. Replay the full call count, never hide clipping,
-        // font charges or fine geometry.
+        // A legacy Form can inherit a different /Font or /ExtGState with
+        // the same /XObject dictionary. Without a slash there is no name
+        // operand at all, so this scan cannot consult those dictionaries.
+        // A slash in a string or comment merely prevents reuse.
         if eligible
             && !self.declined
             && !self.has_fine_geometry()
             && clips == self.clip_count
             && bytes == self.font_reads.charged_bytes()
+            && (identity.inherited_objects.is_none() || !content.contains(&b'/'))
         {
             if let Some(summary) = self.summaries.get_mut(&identity) {
                 summary.scan = Some(Box::new(FormScan {
@@ -3362,7 +3498,8 @@ fn try_render_fast_vector(
     // Use one path model for compact and streamed geometry. A form or
     // extended graphics state can still require the interpreter below.
     if try_graphics && scan.wants_graphics() {
-        if let Some(raster) = graphics::render(page, base_transform, width, height, None, settings)?
+        if let Some(raster) =
+            graphics::render(page, base_transform, (width, height), None, settings, false)?
         {
             return Ok(Some(raster));
         }
@@ -3382,9 +3519,18 @@ fn try_render_fast_vector(
         || scan.form_names.is_empty()
         || crate::pdf::annotations::needs_ordered_appearances(page)
         || crate::pdf::normal_appearances(page).next().is_some()
-        || estimate_form_fanout(page.resources(), &scan.form_names) <= 20_000
+        || estimate_form_fanout(page.resources(), &scan.form_names, scan.summaries) <= 20_000
     {
         return Ok(None);
+    }
+
+    // Thousands of stamps are still a page to read in order. Only a graph
+    // too large for that needs the reader below, which leaves out what is
+    // too small to see.
+    if let Some(raster) =
+        graphics::render(page, base_transform, (width, height), None, settings, true)?
+    {
+        return Ok(Some(raster));
     }
 
     let w_u16 = u16::try_from(width).map_err(|_| ReaderError::Other("width > u16".into()))?;
@@ -3433,11 +3579,22 @@ fn try_render_fast_vector(
     Ok(Some(Raster::from_rgba(width, height, rgba)))
 }
 
-fn estimate_form_fanout<'a>(resources: &Resources<'a>, names: &[Vec<u8>]) -> u64 {
+fn estimate_form_fanout(
+    resources: &Resources<'_>,
+    names: &[Vec<u8>],
+    summaries: &HashMap<FormIdentity, FormSummary>,
+) -> u64 {
     let mut memo = HashMap::new();
     let mut total = 0u64;
     for name in names {
-        total = total.saturating_add(count_form_nodes(resources, name, 0, &mut memo));
+        // The resource walk already counted each top-level Form at
+        // depth zero. Charge every invocation, including repeated names.
+        let nodes = resources
+            .get_x_object(&Name::new_unescaped(name))
+            .and_then(|s| summaries.get(&FormIdentity::new(s.dict(), resources)))
+            .map(|summary| summary.expanded_nodes)
+            .unwrap_or_else(|| count_form_nodes(resources, name, 0, &mut memo));
+        total = total.saturating_add(nodes);
         if total > 100_000 {
             return total;
         }
@@ -3815,6 +3972,7 @@ fn exec_fast_vector_stream<'a>(
                 let next_ctm = state.ctm * form_matrix;
 
                 // Viewport & sub-pixel LOD culling on Form `/BBox`!
+                let mut clipped = false;
                 if let Some(bbox) = dict.get::<PdfRect>(keys::BBOX) {
                     let corners = [
                         next_ctm * Point::new(bbox.x0, bbox.y0),
@@ -3846,6 +4004,15 @@ fn exec_fast_vector_stream<'a>(
                     if (max_x - min_x).max(max_y - min_y) < 2.0 {
                         continue;
                     }
+                    // What it draws beyond its box does not show (§8.10.2).
+                    let mut outline = BezPath::new();
+                    outline.move_to(corners[0]);
+                    corners[1..].iter().for_each(|&p| outline.line_to(p));
+                    outline.close_path();
+                    ctx.reset_transform();
+                    ctx.set_fill_rule(VelloFill::NonZero);
+                    ctx.push_clip_path(&outline);
+                    clipped = true;
                 }
 
                 // Only the decoded bytes are cached. Resolve their names
@@ -3880,6 +4047,9 @@ fn exec_fast_vector_stream<'a>(
                     viewport,
                     depth + 1,
                 );
+                if clipped {
+                    ctx.pop_clip();
+                }
                 *state = saved;
             }
             _ => {}
@@ -4096,7 +4266,9 @@ pub(crate) fn page_needs_fast_raster(page: &Page<'_>) -> bool {
             }
         }
     }
-    if !form_names.is_empty() && estimate_form_fanout(page.resources(), &form_names) > 20_000 {
+    if !form_names.is_empty()
+        && estimate_form_fanout(page.resources(), &form_names, &HashMap::new()) > 20_000
+    {
         return true;
     }
     false
@@ -4197,6 +4369,7 @@ fn needs_geometry_device(
                 );
                 if subpixel_dash_alpha(&pen.dashes, max_scale_factor(pen.ctm)).is_some()
                     || (pen.dashes.is_empty() && length.broad(pen.width, close))
+                    || length.steps(&pen.dashes) > work_limits::MAX_DASH_STEPS
                     || (length.many_contours()
                         && !matches!(
                             op,
@@ -4266,91 +4439,81 @@ fn scan_parse_f64(buf: &[u8], pos: &mut usize) -> Option<f64> {
         }
         _ => false,
     };
+    // Check the length once per operand, not once per digit. Both
+    // accumulators are discarded on the long-number path, so wrapping
+    // never changes a coordinate that reaches the renderer.
+    let integer_start = i;
     let mut int_part: u64 = 0;
-    let mut digits = 0u32;
     while i < n {
         let d = buf[i].wrapping_sub(b'0');
-        if d < 10 {
-            int_part = int_part.wrapping_mul(10).wrapping_add(u64::from(d));
-            digits += 1;
-            i += 1;
-            if digits > 17 {
-                while i < n
-                    && buf[i] > b' '
-                    && !matches!(
-                        buf[i],
-                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
-                    )
-                {
-                    i += 1;
-                }
-                *pos = i;
-                return std::str::from_utf8(&buf[start..i])
-                    .ok()?
-                    .parse::<f64>()
-                    .ok();
-            }
-        } else {
+        if d >= 10 {
             break;
         }
+        int_part = int_part.wrapping_mul(10).wrapping_add(u64::from(d));
+        i += 1;
     }
-    let mut val = int_part as f64;
+    let digits = i - integer_start;
+    let mut frac: u64 = 0;
+    let mut fdigits = 0;
     if i < n && buf[i] == b'.' {
         i += 1;
-        let mut frac: u64 = 0;
         let fraction_start = i;
-        let mut fdigits = 0usize;
         while i < n {
             let d = buf[i].wrapping_sub(b'0');
-            if d < 10 {
-                if fdigits < 15 {
-                    frac = frac.wrapping_mul(10).wrapping_add(u64::from(d));
-                    fdigits += 1;
-                }
-                digits += 1;
-                i += 1;
-            } else {
+            if d >= 10 {
                 break;
             }
+            frac = frac.wrapping_mul(10).wrapping_add(u64::from(d));
+            i += 1;
         }
-        if i - fraction_start > 15 {
-            *pos = i;
-            return std::str::from_utf8(&buf[start..i])
-                .ok()?
-                .parse::<f64>()
-                .ok();
-        }
-        if fdigits > 0 {
-            val += (frac as f64) * POW10_INV[fdigits];
-        }
+        fdigits = i - fraction_start;
     }
-    if i < n
+    let numeric_end = i;
+    while i < n
         && buf[i] > b' '
         && !matches!(
             buf[i],
             b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
         )
     {
-        while i < n
-            && buf[i] > b' '
-            && !matches!(
-                buf[i],
-                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
-            )
-        {
-            i += 1;
-        }
-        *pos = i;
+        i += 1;
+    }
+    *pos = i;
+    if digits > 17 || fdigits >= POW10_INV.len() || i != numeric_end {
         return std::str::from_utf8(&buf[start..i])
             .ok()?
             .parse::<f64>()
             .ok();
     }
-    *pos = i;
-    if digits == 0 {
+    if digits == 0 && fdigits == 0 {
         return None;
     }
+    let mut val = int_part as f64;
+    if fdigits != 0 {
+        val += (frac as f64) * POW10_INV[fdigits];
+    }
     Some(if neg { -val } else { val })
+}
+
+#[test]
+fn decimal_scanner_preserves_long_coordinates_and_token_boundaries() {
+    for token in [
+        "+.125",
+        "-0.",
+        "99999999999999999",
+        "-184467440737095516160000000000.5",
+        ".00000000000000000000000000000001",
+        "0.01234567890123456789",
+    ] {
+        let data = format!("x{token}/Next");
+        let mut at = 1;
+        let value = scan_parse_f64(data.as_bytes(), &mut at).unwrap();
+        assert_eq!(value.to_bits(), token.parse::<f64>().unwrap().to_bits());
+        assert_eq!(&data[at..], "/Next");
+    }
+    for token in [".", "-.", "+", "1.2.3", ".00000000000000001bad"] {
+        assert!(fast_parse_f64(token.as_bytes()).is_none());
+    }
 }
 
 #[inline(always)]
@@ -4729,7 +4892,8 @@ mod plain_form_tests {
             (ordinary, "0 0 8 8 re W n", false),
             (ordinary, ".1 w 0 0 8 8 re S", false),
             (ordinary, "BT 1 Tr (A) Tj ET", true),
-            ("", "0 0 8 8 re f", false),
+            ("", "0 0 8 8 re f", true),
+            ("", "/Local gs 0 0 8 8 re S", false),
             (&large, "BT /Map 12 Tf (A) Tj ET", false),
             (
                 "/Resources << /XObject << /Child 6 0 R >> >>",
@@ -4739,7 +4903,7 @@ mod plain_form_tests {
         ] {
             let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100]";
             let doc = FastPdf::open(page(
-                "/XObject << /F 5 0 R >>",
+                "/XObject << /F 5 0 R >> /ExtGState << /Local << /CA 1 >> >>",
                 "/F Do 1 0 0 1 32 0 cm /F Do",
                 &[
                     stream(&format!("{form} {entries}"), drawing),
@@ -4880,7 +5044,7 @@ mod plain_form_tests {
             assert_eq!(check.bounded, bounded, "{content}");
             assert_eq!(
                 page_needs_geometry_device(p, Affine::IDENTITY),
-                fine,
+                fine || bounded,
                 "{content}"
             );
         }

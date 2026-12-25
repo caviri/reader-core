@@ -57,8 +57,88 @@ struct Key {
 
 enum Entry {
     Cold,
-    Ready(Arc<Pixmap>),
+    Ready(Vec<Patch>),
     Unsupported,
+}
+
+struct Patch {
+    x: u16,
+    y: u16,
+    pixels: Arc<Pixmap>,
+}
+
+/// A border or letterhead often declares the entire sheet as its BBox.
+/// Keep the same device pixels, but don't sample a full sheet of transparent
+/// black on every page turn. Bound the number of extra drawing commands.
+fn patches(image: Pixmap) -> Vec<Patch> {
+    const TILE: usize = 32;
+    const MAX_PATCHES: usize = 32;
+    let w = usize::from(image.width());
+    let h = usize::from(image.height());
+    let whole = |pixels| {
+        vec![Patch {
+            x: 0,
+            y: 0,
+            pixels: Arc::new(pixels),
+        }]
+    };
+    if w * h < TILE * TILE * 16 {
+        return whole(image);
+    }
+    let stride = 4 * w;
+    let bytes = image.data_as_u8_slice();
+    let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut kept = 0;
+    for y in (0..h).step_by(TILE) {
+        let bottom = (y + TILE).min(h);
+        let rows = &bytes[y * stride..bottom * stride];
+        let mut start = None;
+        // The sentinel at w closes the final run, including a partial tile.
+        for x in (0..w).step_by(TILE).chain([w]) {
+            let right = (x + TILE).min(w);
+            if x < w
+                && rows
+                    .chunks_exact(stride)
+                    .any(|row| row[x * 4..right * 4] != [0; TILE * 4][..(right - x) * 4])
+            {
+                start.get_or_insert(x);
+            } else if let Some(left) = start.take() {
+                kept += (x - left) * (bottom - y);
+                if kept > w * h / 2 {
+                    return whole(image);
+                }
+                if let Some(prev) = rects
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.0 == left && r.2 == x && r.3 == y)
+                {
+                    prev.3 = bottom;
+                } else if rects.len() < MAX_PATCHES {
+                    rects.push((left, y, x, bottom));
+                } else {
+                    return whole(image);
+                }
+            }
+        }
+    }
+    rects
+        .into_iter()
+        .map(|(x, y, right, bottom)| {
+            let mut part = Pixmap::new((right - x) as u16, (bottom - y) as u16);
+            for (dst, src) in part
+                .data_as_u8_slice_mut()
+                .chunks_exact_mut((right - x) * 4)
+                .zip(bytes[y * stride..bottom * stride].chunks_exact(stride))
+            {
+                dst.copy_from_slice(&src[4 * x..4 * right]);
+            }
+            Patch {
+                x: x as u16,
+                y: y as u16,
+                pixels: Arc::new(part),
+            }
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -152,20 +232,25 @@ impl FormCache {
         prefix: &[u8],
         call: &[u8],
         settings: &InterpreterSettings,
-    ) -> Option<Arc<Pixmap>> {
-        match self.entries.get(&key) {
-            Some(Entry::Ready(pixmap)) => return Some(Arc::clone(pixmap)),
-            Some(Entry::Unsupported) => return None,
-            Some(Entry::Cold) => {}
-            None => {
-                if self.entries.len() < MAX_ENTRIES {
-                    self.entries.insert(key, Entry::Cold);
+    ) -> Option<&[Patch]> {
+        use std::collections::hash_map::Entry as Slot;
+        let can_insert = self.entries.len() < MAX_ENTRIES;
+        let [x, y, w, h] = key.bounds;
+        let entry = match self.entries.entry(key) {
+            Slot::Occupied(slot) => slot.into_mut(),
+            Slot::Vacant(slot) => {
+                if can_insert {
+                    slot.insert(Entry::Cold);
                 }
                 return None;
             }
+        };
+        match entry {
+            Entry::Ready(parts) => return Some(parts),
+            Entry::Unsupported => return None,
+            Entry::Cold => {}
         }
 
-        let [x, y, w, h] = key.bounds;
         let pixels = usize::from(w) * usize::from(h);
         if self.pixels + pixels > MAX_PIXELS {
             return None;
@@ -188,7 +273,7 @@ impl FormCache {
             &mut device,
         );
         if device.hit_unsupported {
-            self.entries.insert(key, Entry::Unsupported);
+            *entry = Entry::Unsupported;
             return None;
         }
         let mut pixels_out = Pixmap::new(w, h);
@@ -196,10 +281,15 @@ impl FormCache {
         device
             .ctx
             .render(&mut pixels_out, &mut hayro::vello_cpu::Resources::new());
-        let pixmap = Arc::new(pixels_out);
-        self.pixels += pixels;
-        self.entries.insert(key, Entry::Ready(Arc::clone(&pixmap)));
-        Some(pixmap)
+        let parts = patches(pixels_out);
+        for part in &parts {
+            self.pixels += usize::from(part.pixels.width()) * usize::from(part.pixels.height());
+        }
+        *entry = Entry::Ready(parts);
+        let Entry::Ready(parts) = entry else {
+            unreachable!()
+        };
+        Some(parts)
     }
 
     pub(super) fn draw<'a>(
@@ -289,16 +379,18 @@ impl FormCache {
                     if replayed > 1024 * 1024 {
                         break;
                     }
-                    if let Some(pixmap) =
+                    if let Some(parts) =
                         self.lookup(key, page, device.base_transform, &state, raw, settings)
                     {
                         segment(&mut prefix, &data[cursor..start], resources, ctx, device);
-                        crate::pdf::paint_patch(
-                            &mut device.ctx,
-                            f64::from(x),
-                            f64::from(y),
-                            pixmap,
-                        );
+                        for part in parts {
+                            crate::pdf::paint_patch(
+                                &mut device.ctx,
+                                f64::from(x + part.x),
+                                f64::from(y + part.y),
+                                Arc::clone(&part.pixels),
+                            );
+                        }
                         prefix.extend_from_slice(&state);
                         cursor = end;
                     }
@@ -346,6 +438,53 @@ mod tests {
         test_pdf::{document, page, stream},
         FastPdf, FastSessionCache,
     };
+
+    #[test]
+    fn empty_forms_cost_no_pixels_and_fragmented_forms_stay_one_image() {
+        let mut image = Pixmap::new(512, 512);
+        assert!(patches(Pixmap::new(512, 512)).is_empty());
+        // A checkerboard of isolated marks would need 128 patches.
+        for y in 0..16 {
+            for x in 0..16 {
+                if (x + y) % 2 == 0 {
+                    image.data_as_u8_slice_mut()[4 * (y * 32 * 512 + x * 32) + 3] = 1;
+                }
+            }
+        }
+        let parts = patches(image);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].pixels.width(), 512);
+        assert_eq!(parts[0].pixels.height(), 512);
+    }
+
+    #[test]
+    fn sparse_page_furniture_keeps_its_edges_and_inherited_colors() {
+        let doc = FastPdf::open(document(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 513 499] \
+             /Resources << /XObject << /Trim 7 0 R >> >> >>"
+                .into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>".into(),
+            stream("", "0 1 0 rg .25 G q /Trim Do Q 210 210 10 10 re f"),
+            stream("", "0 0 1 rg .75 G q /Trim Do Q 210 210 10 10 re f"),
+            stream(
+                "/Subtype /Form /BBox [0 0 513 499]",
+                "0 0 513 4 re f 0 490 513 9 re f 3 0 5 499 re f 510 0 3 499 re f \
+                 2 w 0 32 m 513 32 l S 95.75 243.25 4 6 re f",
+            ),
+        ]))
+        .unwrap();
+        let mut session = FastSessionCache::new();
+        let cold = [0, 1].map(|i| doc.render_fit_with_session(i, 513, &mut session).unwrap());
+        assert_ne!(cold[0].rgba, cold[1].rgba);
+        for i in [1, 0, 0, 1] {
+            let hot = doc.render_fit_with_session(i, 513, &mut session).unwrap();
+            assert!(hot.rgba == cold[i].rgba);
+        }
+        let retained = session.persistent.form_raster_cache.pixels;
+        assert!(retained > 0 && retained < 513 * 499, "{retained}");
+    }
 
     #[test]
     fn a_shared_letterhead_is_cached_after_two_uses() {
@@ -448,6 +587,20 @@ mod tests {
         assert_eq!(count_form_nodes(resources, b"Left", 0, &mut memo), 2);
         assert_eq!(count_form_nodes(resources, b"Right", 0, &mut memo), 5);
         assert_eq!(count_form_nodes(resources, b"Alias#41", 0, &mut memo), 5);
+        let p = &doc.pdf.pages()[0];
+        let mut cache = HashMap::new();
+        super::super::inspect_page_xobjects_cached(
+            p,
+            &p.raw().get::<Dict<'_>>(keys::RESOURCES).unwrap(),
+            resources,
+            &mut cache,
+            None,
+        );
+        let names = ["Left", "Right", "Left", "Alias#41"].map(|name| name.as_bytes().to_vec());
+        assert_eq!(
+            super::super::estimate_form_fanout(resources, &names, &cache),
+            14
+        );
     }
 
     #[test]

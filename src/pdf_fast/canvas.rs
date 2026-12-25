@@ -200,6 +200,38 @@ impl Canvas {
         }
     }
 
+    /// Hand over the page as it stands, and take back what `paint` makes of
+    /// it wherever the clip allows. Along the edge of the clip that is a mix
+    /// of the two pictures in proportion to its coverage. `paint` returns
+    /// whether it changed anything.
+    pub(super) fn repaint<E>(
+        &mut self,
+        paint: impl FnOnce(&mut Pixmap) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        self.flush_type();
+        self.flush_marks();
+        self.settle_covers();
+        self.rewind(0);
+        self.composite();
+        self.ctx.reset();
+        self.queued = 0;
+        self.dash_steps = 0;
+        let Some(page) = self.pixels.as_mut() else {
+            return Ok(false);
+        };
+        if self.clips.is_empty() {
+            return paint(page);
+        }
+        let mut picture = page.clone();
+        if !paint(&mut picture)? {
+            return Ok(false);
+        }
+        self.apply_clips();
+        let bytes = crate::pdf::paint_patch(&mut self.ctx, 0., 0., picture);
+        self.charge(bytes.div_ceil(size_of::<PathEl>()));
+        Ok(true)
+    }
+
     fn flush_marks(&mut self) {
         let n = self.bands.flush(&mut self.ctx);
         if n != 0 {

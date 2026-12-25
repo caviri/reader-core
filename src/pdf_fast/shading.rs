@@ -269,6 +269,27 @@ pub(super) fn try_render_ps_shading(
     width: u32,
     height: u32,
 ) -> Result<Option<Raster>> {
+    let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
+    let ops = page.typed_operations();
+    Ok(paint_over(
+        ops,
+        page.resources(),
+        base_transform,
+        (width, height),
+        &mut rgba,
+    )?
+    .then(|| Raster::from_rgba(width, height, rgba)))
+}
+
+/// Paint content that consists of function-based shadings onto `rgba`.
+/// `false`, with nothing painted, if there is anything else in it.
+pub(super) fn paint_over(
+    ops: TypedIter<'_>,
+    resources: &Resources<'_>,
+    base_transform: Affine,
+    (width, height): (u32, u32),
+    rgba: &mut [u8],
+) -> Result<bool> {
     // Any other paint, arbitrary paths or transparency need the general
     // compositor. A rectangular clip must keep its fractional coverage.
     let mut scan = PsShadingScan {
@@ -277,20 +298,11 @@ pub(super) fn try_render_ps_shading(
         forms_left: MAX_PLAIN_FORMS,
         functions: Functions::new(),
     };
-    if !scan.read(
-        page.typed_operations(),
-        page.resources(),
-        base_transform,
-        scan.viewport,
-        0,
-    )? || scan.shadings.is_empty()
-    {
-        return Ok(None);
+    if !scan.read(ops, resources, base_transform, scan.viewport, 0)? || scan.shadings.is_empty() {
+        return Ok(false);
     }
-    let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
-    render_shadings_into(&scan.shadings, width, height, &mut rgba);
-
-    Ok(Some(Raster::from_rgba(width, height, rgba)))
+    render_shadings_into(&scan.shadings, width, height, rgba);
+    Ok(true)
 }
 
 pub(crate) fn parse_ps_shading(

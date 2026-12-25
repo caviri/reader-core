@@ -53,6 +53,48 @@ fn a_subpixel_border_has_bounded_average_coverage() {
 }
 
 #[test]
+fn unstyled_links_do_not_frame_page_content() {
+    let content = "0 0 1 rg 15 37 85 1 re f";
+    for side in [120, 360] {
+        let plain = draw("", content, &[], side);
+        for style in ["", "/BS null /Border null /C null", "/Border [0 0 0]"] {
+            let data = document(&[
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 120] /Contents 4 0 R \
+                 /Annots [5 0 R] >>"
+                    .into(),
+                stream("", content),
+                format!("<< /Subtype /Link /Rect [14 36 101 51] /Dest [3 0 R /Fit] {style} >>"),
+            ]);
+            let direct = FastPdf::open(data.clone())
+                .unwrap()
+                .render_fit(0, side)
+                .unwrap();
+            let streamed = crate::StreamingPdf::from_bytes(data)
+                .unwrap()
+                .render_fit(0, side)
+                .unwrap();
+            assert!(
+                direct.rgba == plain.rgba && streamed.rgba == plain.rgba,
+                "{style}"
+            );
+        }
+    }
+    for style in ["/C [1 0 0]", "/Border [0 0 1]", "/BS << >>"] {
+        let r = draw(
+            "",
+            content,
+            &[&format!(
+                "<< /Subtype /Link /Rect [14 36 101 51] {style} >>"
+            )],
+            120,
+        );
+        assert_eq!(pixel(&r, 30, 69)[1], 0, "{style}");
+    }
+}
+
+#[test]
 fn visible_link_borders_stay_inside_and_use_the_requested_style() {
     let link = |spec: &str| {
         draw(

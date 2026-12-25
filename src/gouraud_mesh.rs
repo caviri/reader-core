@@ -14,9 +14,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::rc::Rc;
 
 use hayro::hayro_syntax::content::ops::TypedInstruction;
+use hayro::hayro_syntax::content::TypedIter;
 use hayro::hayro_syntax::object::dict::keys;
 use hayro::hayro_syntax::object::{Array, Dict, Name, Object, Stream};
-use hayro::hayro_syntax::page::Page;
+use hayro::hayro_syntax::page::{Page, Resources};
 use hayro::vello_cpu::kurbo::{Affine, Rect};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
@@ -757,14 +758,10 @@ fn parse_smask_form_shading(form: &Stream<'_>) -> Option<(Vec<u8>, Affine)> {
     found
 }
 
-fn has_defaults(resources: &Dict<'_>) -> bool {
-    resources
-        .get::<Dict<'_>>(keys::COLORSPACE)
-        .is_some_and(|spaces| {
-            [b"DefaultGray".as_slice(), b"DefaultRGB", b"DefaultCMYK"]
-                .iter()
-                .any(|name| spaces.contains_key(name))
-        })
+fn has_defaults(spaces: &Dict<'_>) -> bool {
+    [b"DefaultGray".as_slice(), b"DefaultRGB", b"DefaultCMYK"]
+        .iter()
+        .any(|name| spaces.contains_key(name))
 }
 
 impl<'a> MeshMask<'a> {
@@ -807,7 +804,11 @@ impl<'a> MeshMask<'a> {
         let [x0, y0, x1, y1] = dict.get::<[f64; 4]>(keys::BBOX)?;
         let bounds = base.transform_rect_bbox(Rect::new(x0, y0, x1, y1).abs());
         let resources = dict.get::<Dict<'_>>(keys::RESOURCES)?;
-        if !bounds.is_finite() || has_defaults(&resources) {
+        if !bounds.is_finite()
+            || resources
+                .get::<Dict<'_>>(keys::COLORSPACE)
+                .is_some_and(|spaces| has_defaults(&spaces))
+        {
             return None;
         }
         let (name, inner) = parse_smask_form_shading(&form)?;
@@ -856,29 +857,38 @@ pub(crate) fn try_render_gouraud_mesh_page(
     width: u32,
     height: u32,
 ) -> Result<Option<Raster>> {
-    let Some(res_dict) = crate::pdf::inherited::<Dict<'_>>(page, keys::RESOURCES) else {
-        return Ok(None);
-    };
-    let Some(shadings_dict) = res_dict.get::<Dict<'_>>(keys::SHADING) else {
-        return Ok(None);
-    };
+    render_content(
+        page.typed_operations(),
+        page.resources(),
+        base_transform,
+        (width, height),
+        None,
+    )
+}
 
-    // Small CMYK meshes need the same §10.3.5 conversion as large ones.
-    if has_defaults(&res_dict) {
-        return Ok(None);
-    }
-    let mut has_large_type5 = false;
-    for key in shadings_dict.keys() {
-        if let Some(Object::Stream(s)) = shadings_dict.get::<Object<'_>>(key.as_ref()) {
-            if let Some(spec) = parse_type5_spec(s.dict()) {
-                if spec.vpr >= STREAMING_MESH_MIN_VPR || spec.cs == MeshColorSpace::Cmyk {
-                    has_large_type5 = true;
-                    break;
-                }
-            }
-        }
-    }
-    if !has_large_type5 {
+/// Whether a shading is a lattice that the interpreter would expand at
+/// length, or whose colours it would convert differently (§10.3.5).
+pub(crate) fn is_streamed(dict: &Dict<'_>) -> bool {
+    parse_type5_spec(dict)
+        .is_some_and(|spec| spec.vpr >= STREAMING_MESH_MIN_VPR || spec.cs == MeshColorSpace::Cmyk)
+}
+
+/// The same for any content, over an opaque RGBA backdrop if there is one.
+pub(crate) fn render_content(
+    mut iter: TypedIter<'_>,
+    resources: &Resources<'_>,
+    base_transform: Affine,
+    (width, height): (u32, u32),
+    backdrop: Option<&[u8]>,
+) -> Result<Option<Raster>> {
+    let shadings_dict = &resources.shadings;
+    if has_defaults(&resources.color_spaces)
+        || !shadings_dict.keys().any(|key| {
+            shadings_dict
+                .get::<Stream<'_>>(key.as_ref())
+                .is_some_and(|s| is_streamed(s.dict()))
+        })
+    {
         return Ok(None);
     }
 
@@ -896,7 +906,6 @@ pub(crate) fn try_render_gouraud_mesh_page(
     let mut stack = Vec::new();
     let mut draws = Vec::new();
 
-    let mut iter = page.typed_operations();
     while let Some(op) = iter.next() {
         match op {
             TypedInstruction::SaveState(_) => stack.push((ctm, gs.clone())),
@@ -916,7 +925,7 @@ pub(crate) fn try_render_gouraud_mesh_page(
                 ]);
             }
             TypedInstruction::SetGraphicsState(name) => {
-                let Some(dict) = page.resources().get_ext_g_state(name.0) else {
+                let Some(dict) = resources.get_ext_g_state(name.0) else {
                     return Ok(None);
                 };
                 if gs.apply(&dict, ctm).is_none() {
@@ -981,8 +990,12 @@ pub(crate) fn try_render_gouraud_mesh_page(
     // §11.4.7. Composite the isolated page group onto paper last.
     // For Normal alone, source-over is associative and paper can be
     // included directly without storing intermediate alpha.
-    let isolated = draws.iter().any(|d| d.gs.bm != MeshBlendMode::Normal);
-    let mut canvas = vec![if isolated { 0 } else { 255 }; w * h * 4];
+    // Over a backdrop, that is what the first mesh blends with.
+    let isolated = backdrop.is_none() && draws.iter().any(|d| d.gs.bm != MeshBlendMode::Normal);
+    let mut canvas = match backdrop {
+        Some(rgba) => rgba.to_vec(),
+        None => vec![if isolated { 0 } else { 255 }; w * h * 4],
+    };
 
     let mut layers = Layers::new(w, h);
     let view = Rect::new(0., 0., f64::from(width), f64::from(height));

@@ -3,8 +3,12 @@
 //! but needs function objects in a four-component array. Expand only
 //! those names in the temporary page, leaving other functions (including
 //! indirect streams), graphics state scoping and the original PDF intact.
+//!
+//! Table 58 also lets `/BM` list several modes, the first of which that the
+//! reader knows is the one to use. The interpreter does not know Compatible
+//! and goes on to the next, so such a list becomes the mode it stands for.
 use super::{dictionary_entries, parse_single_ref, skip_pdf_value, skip_ws};
-use hayro::hayro_syntax::object::{Array, Dict, Name, Object};
+use hayro::hayro_syntax::object::{Array, Dict, FromBytes, Name, Object};
 
 #[derive(Default)]
 pub(crate) struct Probe {
@@ -23,11 +27,10 @@ impl Probe {
                 continue;
             };
             let value = state.get::<Object<'_>>(b"TR2").or_else(|| state.get(b"TR"));
-            if let Some(Object::Array(a)) = value {
-                if has_identity(&a) {
-                    self.needed = true;
-                    return;
-                }
+            self.needed = matches!(value, Some(Object::Array(a)) if has_identity(&a))
+                || matches!(state.get::<Object<'_>>(b"BM"), Some(Object::Array(a)) if has_compatible(&a));
+            if self.needed {
+                return;
             }
         }
     }
@@ -37,6 +40,22 @@ fn has_identity(a: &Array<'_>) -> bool {
     a.iter::<Object<'_>>()
         .take(4)
         .any(|v| matches!(v, Object::Name(n) if n.as_ref() == b"Identity"))
+}
+
+fn has_compatible(a: &Array<'_>) -> bool {
+    a.iter::<Name<'_>>()
+        .take(64)
+        .any(|name| name.as_ref() == b"Compatible")
+}
+
+fn blend<'a>(value: &[u8], lookup: impl Fn(u32) -> Option<&'a [u8]>) -> Option<Vec<u8>> {
+    let list = parse_single_ref(value).and_then(lookup).unwrap_or(value);
+    if list.len() > 4096 || !list.starts_with(b"[") {
+        return None;
+    }
+    let state = [b"<< /BM ".as_slice(), list, b" >>"].concat();
+    let mode = crate::pdf_fast::blend_mode(&Dict::from_bytes(&state)?)?;
+    Some([b"/", mode].concat())
 }
 
 const IDENTITY: &[u8] = b"<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [0] /C1 [1] >>";
@@ -89,7 +108,9 @@ pub(super) fn normalize<'a>(
 ) -> Option<Vec<u8>> {
     if body.len() > 4 << 20
         || !body.starts_with(b"<<")
-        || (memchr::memmem::find(body, b"/TR").is_none() && !body.contains(&b'#'))
+        || (memchr::memmem::find(body, b"/TR").is_none()
+            && memchr::memmem::find(body, b"/BM").is_none()
+            && !body.contains(&b'#'))
     {
         return None;
     }
@@ -101,14 +122,17 @@ pub(super) fn normalize<'a>(
         for (key, _, start, end) in dictionary_entries(dict) {
             left = left.checked_sub(1)?;
             let value = &dict[start..end];
-            if matches!(key.as_ref(), b"TR" | b"TR2") {
-                if let Some(new) = array(value, lookup) {
-                    extra += new.len().saturating_sub(value.len());
-                    if extra > (*remaining).min(1 << 20) {
-                        return None;
-                    }
-                    edits.push((offset + start, offset + end, new));
+            let new = match key.as_ref() {
+                b"TR" | b"TR2" => array(value, lookup),
+                b"BM" => blend(value, lookup),
+                _ => None,
+            };
+            if let Some(new) = new {
+                extra += new.len().saturating_sub(value.len());
+                if extra > (*remaining).min(1 << 20) {
+                    return None;
                 }
+                edits.push((offset + start, offset + end, new));
             }
             if depth < 16 && value.starts_with(b"<<") {
                 pending.push((offset + start, value, depth + 1));

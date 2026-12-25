@@ -66,12 +66,10 @@ fn plain_states(states: &Dict<'_>) -> Option<(Vec<u8>, bool)> {
                     write!(bytes, "/{} {v} ", key.as_str()).ok()?;
                 }
                 b"BM" => {
-                    let mode = d.get::<Name<'_>>(&key)?;
-                    if !mode.iter().all(u8::is_ascii_alphabetic) || mode.len() > 32 {
-                        return None;
-                    }
-                    blends |= !matches!(mode.as_ref(), b"Normal" | b"Compatible");
-                    write!(bytes, "/BM /{}", mode.as_str()).ok()?;
+                    let mode = super::blend_mode(&d)?;
+                    blends |= mode != b"Normal";
+                    bytes.extend_from_slice(b"/BM /");
+                    bytes.extend_from_slice(mode);
                 }
                 b"SMask" if d.get::<Name<'_>>(&key).as_deref() == Some(b"None") => {}
                 _ => return None,
