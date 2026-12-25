@@ -9,6 +9,8 @@ pub(crate) mod kr;
 mod outline;
 #[cfg(feature = "unicode-fallback")]
 pub(crate) mod substitute;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod system;
 #[cfg(feature = "unicode-fallback")]
 pub(crate) mod vertical;
 
@@ -40,7 +42,8 @@ struct Face {
 impl CjkFont {
     /// Use a TrueType or OpenType font, or one face in a font collection.
     /// The face index is zero for a standalone font. Limit input to 64 MiB.
-    /// The reader never searches the operating system or downloads fonts.
+    /// The reader never downloads fonts. It looks for installed ones only when
+    /// asked to with [`EngineDoc::with_system_fonts`](crate::EngineDoc::with_system_fonts).
     pub fn new(data: Vec<u8>, index: u32) -> Result<Self> {
         if data.len() > 64 << 20 {
             return Err(ReaderError::Other("substitute font exceeds 64 MiB".into()));

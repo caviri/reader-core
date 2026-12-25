@@ -109,8 +109,26 @@ impl EngineDoc {
     /// A font can be shared by several documents without copying its bytes.
     pub fn with_cjk_font(mut self, font: &CjkFont) -> Self {
         match &mut self {
-            Self::InMemory(doc) => doc.settings = font.settings(),
+            Self::InMemory(doc) => {
+                doc.settings = font.settings();
+                #[cfg(not(target_arch = "wasm32"))]
+                doc.watch_fonts();
+            }
             Self::Streaming(doc) => doc.settings = font.settings(),
+        }
+        self
+    }
+
+    /// Draw fonts that the document names but does not carry with the faces of
+    /// that very name installed on this computer. Without this the result is
+    /// the same everywhere. The standard 14 fonts always keep the bundled
+    /// programs. Encrypted documents and those read a page at a time, or over
+    /// 64 MiB, keep the usual substitutes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_system_fonts(mut self) -> Self {
+        if let Self::InMemory(doc) = &mut self {
+            doc.installed = Some(Default::default());
+            doc.watch_fonts();
         }
         self
     }
@@ -125,7 +143,7 @@ impl EngineDoc {
             ));
         }
         match self {
-            Self::InMemory(d) => d.layer_zoom = zoom,
+            Self::InMemory(d) => d.set_layer_zoom(zoom),
             Self::Streaming(d) => d.layer_zoom = zoom,
         }
         Ok(())
