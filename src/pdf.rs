@@ -242,11 +242,25 @@ pub(crate) fn box_geometry(r: Rect, rotation: Rotation) -> (f64, f64, Affine) {
 /// with opaque paper behind the marks. Composite any residual transparency
 /// over that same white. Intermediate masks and textures retain their alpha.
 pub(crate) fn finish_page(mut rgba: Vec<u8>) -> Vec<u8> {
-    for pixel in rgba.chunks_exact_mut(4) {
-        if pixel[3] != 255 {
-            let white = 255 - pixel[3];
-            for channel in pixel {
-                *channel = channel.saturating_add(white);
+    // Most of a page is already opaque. Test a cache line at a time
+    // without branching on each pixel or writing back unchanged paper.
+    const ALPHA: u128 = 0xff000000_ff000000_ff000000_ff000000;
+    for block in rgba.chunks_mut(64) {
+        if let [a, b, c, d] = block.as_chunks::<16>().0 {
+            let common = u128::from_le_bytes(*a)
+                & u128::from_le_bytes(*b)
+                & u128::from_le_bytes(*c)
+                & u128::from_le_bytes(*d);
+            if common & ALPHA == ALPHA {
+                continue;
+            }
+        }
+        for pixel in block.chunks_exact_mut(4) {
+            if pixel[3] != 255 {
+                let white = 255 - pixel[3];
+                for channel in pixel {
+                    *channel = channel.saturating_add(white);
+                }
             }
         }
     }
@@ -304,6 +318,19 @@ fn finish_page_composites_premultiplied_channels_over_paper() {
         finish_page(bytes),
         [12, 34, 55, 255, 127, 169, 255, 255, 255, 255, 255, 255]
     );
+}
+
+#[test]
+fn finish_page_checks_every_alpha_lane_and_the_partial_block() {
+    for len in 16..=33 {
+        for index in 0..len {
+            let mut input = [12, 23, 34, 255].repeat(len);
+            input[index * 4 + 3] = 100;
+            let mut expected = [12, 23, 34, 255].repeat(len);
+            expected[index * 4..][..4].copy_from_slice(&[167, 178, 189, 255]);
+            assert_eq!(finish_page(input), expected);
+        }
+    }
 }
 
 #[cfg(test)]

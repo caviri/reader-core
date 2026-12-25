@@ -43,6 +43,14 @@ impl Border {
             };
         }
         let Some(border) = annot.get::<Array<'_>>(b"Border") else {
+            // Screen policy: exporters often put a bare link hit area
+            // over text that is already styled on the page. Don't add
+            // a black frame. A supplied color still gets the default pen.
+            if annot.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Link")
+                && annot.get::<Array<'_>>(b"C").is_none()
+            {
+                return Self::default();
+            }
             return Self {
                 width: 1.,
                 ..Self::default()

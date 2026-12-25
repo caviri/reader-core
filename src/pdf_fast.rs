@@ -3286,7 +3286,7 @@ impl<'a> VectorScan<'a> {
         let identity = FormIdentity::new(open.stream.dict(), resources);
         let [a, b, c, d, _, _] = pen.ctm.as_coeffs();
         let signature = [a, b, c, d, pen.width, pen.font_size];
-        let eligible = identity.inherited_objects.is_none() && pen.dashes.is_empty();
+        let eligible = pen.dashes.is_empty();
         self.font_reads.change_scope();
         if eligible {
             if let Some(scan) = self
@@ -3319,14 +3319,16 @@ impl<'a> VectorScan<'a> {
         inner.ctm *= open.form.matrix;
         self.read(TypedIter::new(&content), &open.resources, inner, depth + 1);
         self.font_reads.change_scope();
-        // With private resources the entire subtree resolves independently
-        // of the caller. Replay the full call count, never hide clipping,
-        // font charges or fine geometry.
+        // A legacy Form can inherit a different /Font or /ExtGState with
+        // the same /XObject dictionary. Without a slash there is no name
+        // operand at all, so this scan cannot consult those dictionaries.
+        // A slash in a string or comment merely prevents reuse.
         if eligible
             && !self.declined
             && !self.has_fine_geometry()
             && clips == self.clip_count
             && bytes == self.font_reads.charged_bytes()
+            && (identity.inherited_objects.is_none() || !content.contains(&b'/'))
         {
             if let Some(summary) = self.summaries.get_mut(&identity) {
                 summary.scan = Some(Box::new(FormScan {
@@ -3382,7 +3384,7 @@ fn try_render_fast_vector(
         || scan.form_names.is_empty()
         || crate::pdf::annotations::needs_ordered_appearances(page)
         || crate::pdf::normal_appearances(page).next().is_some()
-        || estimate_form_fanout(page.resources(), &scan.form_names) <= 20_000
+        || estimate_form_fanout(page.resources(), &scan.form_names, scan.summaries) <= 20_000
     {
         return Ok(None);
     }
@@ -3433,11 +3435,22 @@ fn try_render_fast_vector(
     Ok(Some(Raster::from_rgba(width, height, rgba)))
 }
 
-fn estimate_form_fanout<'a>(resources: &Resources<'a>, names: &[Vec<u8>]) -> u64 {
+fn estimate_form_fanout(
+    resources: &Resources<'_>,
+    names: &[Vec<u8>],
+    summaries: &HashMap<FormIdentity, FormSummary>,
+) -> u64 {
     let mut memo = HashMap::new();
     let mut total = 0u64;
     for name in names {
-        total = total.saturating_add(count_form_nodes(resources, name, 0, &mut memo));
+        // The resource walk already counted each top-level Form at
+        // depth zero. Charge every invocation, including repeated names.
+        let nodes = resources
+            .get_x_object(&Name::new_unescaped(name))
+            .and_then(|s| summaries.get(&FormIdentity::new(s.dict(), resources)))
+            .map(|summary| summary.expanded_nodes)
+            .unwrap_or_else(|| count_form_nodes(resources, name, 0, &mut memo));
+        total = total.saturating_add(nodes);
         if total > 100_000 {
             return total;
         }
@@ -4096,7 +4109,9 @@ pub(crate) fn page_needs_fast_raster(page: &Page<'_>) -> bool {
             }
         }
     }
-    if !form_names.is_empty() && estimate_form_fanout(page.resources(), &form_names) > 20_000 {
+    if !form_names.is_empty()
+        && estimate_form_fanout(page.resources(), &form_names, &HashMap::new()) > 20_000
+    {
         return true;
     }
     false
@@ -4266,91 +4281,81 @@ fn scan_parse_f64(buf: &[u8], pos: &mut usize) -> Option<f64> {
         }
         _ => false,
     };
+    // Check the length once per operand, not once per digit. Both
+    // accumulators are discarded on the long-number path, so wrapping
+    // never changes a coordinate that reaches the renderer.
+    let integer_start = i;
     let mut int_part: u64 = 0;
-    let mut digits = 0u32;
     while i < n {
         let d = buf[i].wrapping_sub(b'0');
-        if d < 10 {
-            int_part = int_part.wrapping_mul(10).wrapping_add(u64::from(d));
-            digits += 1;
-            i += 1;
-            if digits > 17 {
-                while i < n
-                    && buf[i] > b' '
-                    && !matches!(
-                        buf[i],
-                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
-                    )
-                {
-                    i += 1;
-                }
-                *pos = i;
-                return std::str::from_utf8(&buf[start..i])
-                    .ok()?
-                    .parse::<f64>()
-                    .ok();
-            }
-        } else {
+        if d >= 10 {
             break;
         }
+        int_part = int_part.wrapping_mul(10).wrapping_add(u64::from(d));
+        i += 1;
     }
-    let mut val = int_part as f64;
+    let digits = i - integer_start;
+    let mut frac: u64 = 0;
+    let mut fdigits = 0;
     if i < n && buf[i] == b'.' {
         i += 1;
-        let mut frac: u64 = 0;
         let fraction_start = i;
-        let mut fdigits = 0usize;
         while i < n {
             let d = buf[i].wrapping_sub(b'0');
-            if d < 10 {
-                if fdigits < 15 {
-                    frac = frac.wrapping_mul(10).wrapping_add(u64::from(d));
-                    fdigits += 1;
-                }
-                digits += 1;
-                i += 1;
-            } else {
+            if d >= 10 {
                 break;
             }
+            frac = frac.wrapping_mul(10).wrapping_add(u64::from(d));
+            i += 1;
         }
-        if i - fraction_start > 15 {
-            *pos = i;
-            return std::str::from_utf8(&buf[start..i])
-                .ok()?
-                .parse::<f64>()
-                .ok();
-        }
-        if fdigits > 0 {
-            val += (frac as f64) * POW10_INV[fdigits];
-        }
+        fdigits = i - fraction_start;
     }
-    if i < n
+    let numeric_end = i;
+    while i < n
         && buf[i] > b' '
         && !matches!(
             buf[i],
             b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
         )
     {
-        while i < n
-            && buf[i] > b' '
-            && !matches!(
-                buf[i],
-                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
-            )
-        {
-            i += 1;
-        }
-        *pos = i;
+        i += 1;
+    }
+    *pos = i;
+    if digits > 17 || fdigits >= POW10_INV.len() || i != numeric_end {
         return std::str::from_utf8(&buf[start..i])
             .ok()?
             .parse::<f64>()
             .ok();
     }
-    *pos = i;
-    if digits == 0 {
+    if digits == 0 && fdigits == 0 {
         return None;
     }
+    let mut val = int_part as f64;
+    if fdigits != 0 {
+        val += (frac as f64) * POW10_INV[fdigits];
+    }
     Some(if neg { -val } else { val })
+}
+
+#[test]
+fn decimal_scanner_preserves_long_coordinates_and_token_boundaries() {
+    for token in [
+        "+.125",
+        "-0.",
+        "99999999999999999",
+        "-184467440737095516160000000000.5",
+        ".00000000000000000000000000000001",
+        "0.01234567890123456789",
+    ] {
+        let data = format!("x{token}/Next");
+        let mut at = 1;
+        let value = scan_parse_f64(data.as_bytes(), &mut at).unwrap();
+        assert_eq!(value.to_bits(), token.parse::<f64>().unwrap().to_bits());
+        assert_eq!(&data[at..], "/Next");
+    }
+    for token in [".", "-.", "+", "1.2.3", ".00000000000000001bad"] {
+        assert!(fast_parse_f64(token.as_bytes()).is_none());
+    }
 }
 
 #[inline(always)]
@@ -4729,7 +4734,8 @@ mod plain_form_tests {
             (ordinary, "0 0 8 8 re W n", false),
             (ordinary, ".1 w 0 0 8 8 re S", false),
             (ordinary, "BT 1 Tr (A) Tj ET", true),
-            ("", "0 0 8 8 re f", false),
+            ("", "0 0 8 8 re f", true),
+            ("", "/Local gs 0 0 8 8 re S", false),
             (&large, "BT /Map 12 Tf (A) Tj ET", false),
             (
                 "/Resources << /XObject << /Child 6 0 R >> >>",
@@ -4739,7 +4745,7 @@ mod plain_form_tests {
         ] {
             let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100]";
             let doc = FastPdf::open(page(
-                "/XObject << /F 5 0 R >>",
+                "/XObject << /F 5 0 R >> /ExtGState << /Local << /CA 1 >> >>",
                 "/F Do 1 0 0 1 32 0 cm /F Do",
                 &[
                     stream(&format!("{form} {entries}"), drawing),

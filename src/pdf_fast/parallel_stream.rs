@@ -1446,11 +1446,10 @@ fn deposit_contour(
             if !(rect.width() < 1. && rect.height() < 1.) {
                 return false;
             }
-            if let Some(clip) = clip {
-                if !clip.contains_rect(rect) {
-                    return clip.intersect(rect).area() == 0.;
-                }
-            }
+            // The intersection remains an axis-aligned rectangle. In
+            // particular a crop through a subpixel cell should leave only
+            // its visible ink, not flush the batch to the vector rasterizer.
+            let rect = clip.map_or(rect, |clip| clip.intersect(rect));
             deposit(rect, rect.area(), width, height, put);
             return true;
         }
@@ -1529,6 +1528,26 @@ fn deposit_contour(
     }
     let (x0, y0) = (bbox.x0.floor(), bbox.y0.floor());
     let (split_x, split_y) = (x0 + 1., y0 + 1.);
+    // A whole contour in one pixel needs only the signed area. Work in
+    // pixel-local coordinates, just as in the split integral below, to
+    // retain the precision of very small marks far from the origin.
+    if bbox.x1 <= split_x && bbox.y1 <= split_y {
+        if x0 >= 0. && y0 >= 0. && x0 < width.into() && y0 < height.into() {
+            let origin = Vec2::new(x0, y0);
+            let mut a = points[n - 1] - origin;
+            let mut twice = 0.;
+            for &p in points {
+                let b = p - origin;
+                twice += (a.x + b.x) * (b.y - a.y);
+                a = b;
+            }
+            let coverage = (0.5 * twice.abs()).min(1.) as f32;
+            if coverage > 0. {
+                put(y0 as u32 * u32::from(width) + x0 as u32, coverage);
+            }
+        }
+        return true;
+    }
     // The area left of, above, and both, by Green's theorem: the integral of
     // min(x, split_x) dy around the part of the contour above split_y.
     let [mut all, mut left, mut above, mut corner] = [0.; 4];
@@ -5682,6 +5701,25 @@ mod tests {
         let rgba = painter.finish().unwrap().rgba;
         assert_eq!(at(&rgba, 20.1, 20.1), [109, 0, 146]);
         assert_eq!(at(&rgba, 21., 21.), WHITE);
+    }
+
+    #[test]
+    fn clipped_cells_and_rotated_single_pixel_marks_keep_their_ink() {
+        let mut marks = Vec::new();
+        for (transform, clip) in [
+            (Affine::IDENTITY, Some(Rect::new(8.25, 7.25, 9., 8.))),
+            (Affine::new([0.5, 0.5, -0.5, 0.5, 8., 0.]), None),
+        ] {
+            assert!(deposit_contour(
+                &[FastPathOp::Rect(8., 7., 0.5, 0.5)],
+                transform,
+                clip,
+                10,
+                10,
+                |pixel, coverage| marks.push((pixel, coverage)),
+            ));
+        }
+        assert_eq!(marks, [(78, 0.0625), (78, 0.125)]);
     }
 
     #[test]
