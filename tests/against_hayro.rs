@@ -807,24 +807,30 @@ fn mixed_content_streams_carry_operands_paths_and_cancellation() {
 
     // Stored DEFLATE blocks force a streaming read without an enormous
     // test file. Split a number at a window edge and an operand list and
-    // a contour across streams. A late image requires a full retry.
+    // a contour across streams. A late image is painted where it stands,
+    // and late outlined text requires a full retry.
     let mut data = vec![b' '; 3 * 256 * 1024 - 1];
     data.extend_from_slice(b"40.5 40 l 140 140 l 40 140 l");
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::none());
     encoder.write_all(&data).unwrap();
     let compressed = encoder.finish().unwrap();
-    for (filter, with_image) in [
-        ("/Filter [/FlateDecode]", false),
-        ("/Filter [/FlateDecode] /DecodeParms [null]", false),
+    for (filter, with_image, retried) in [
+        ("/Filter [/FlateDecode]", false, false),
+        ("/Filter [/FlateDecode] /DecodeParms [null]", false, false),
         (
             "/Filter /FlateDecode /DecodeParms << /Predictor 1 >>",
             false,
+            false,
         ),
-        ("/Filter /FlateDecode /DecodeParms << >>", true),
+        ("/Filter /FlateDecode /DecodeParms << >>", true, false),
+        ("/Filter /FlateDecode /DecodeParms << >>", true, true),
     ] {
         let mut last = String::from("h f Q 0 .6 0 rg 155 115 20 20 re f");
         if with_image {
             last.push_str(" q 20 0 0 20 155 50 cm /Im Do Q");
+        }
+        if retried {
+            last.push_str(" q BT 1 Tr ET Q");
         }
         let pdf = document(vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -842,7 +848,7 @@ fn mixed_content_streams_carry_operands_paths_and_cancellation() {
         let drawn = draw(&pdf, 400);
         assert_eq!(
             drawn.path == Some(RenderPath::MassiveFlate),
-            !with_image,
+            !retried,
             "{filter}"
         );
         assert_near(drawn.at((70., 110.), SQUARE), BLUE, "open contour");
